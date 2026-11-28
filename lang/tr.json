@@ -204,7 +204,9 @@
     "btn_uptodate": "Güncel ✓",
     "not_installed": "Yüklü Değil",
     "autostart_toggle": "Sistem açılışında Linux AI Studio'yu otomatik başlat",
-    "autostart_min_toggle": "Açılışta sistem tepsisinde (arka planda gizli) başlat"
+    "start_in_tray_toggle": "Uygulamayı sistem tepsisinde (arka planda gizli) başlat",
+    "auto_update_toggle": "Açılışta yeni uygulama sürümlerini otomatik denetle",
+    "check_app_update_btn": "Uygulama Güncellemesini Denetle"
   },
   "llm_card": {
     "title": "◆ DİL MODELİ (LLM)",

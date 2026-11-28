@@ -63,6 +63,7 @@ jobs:
 
           cp -r main.py run.sh requirements.txt core ui lang assets "$BUILD_DIR/opt/linux-ai-studio/"
           cp engines/Music_TTS/repos.json "$BUILD_DIR/opt/linux-ai-studio/engines/Music_TTS/"
+          echo "${PKG_VER}" > "$BUILD_DIR/opt/linux-ai-studio/VERSION"
           chmod 0755 "$BUILD_DIR/opt/linux-ai-studio/run.sh"
           ln -s /opt/linux-ai-studio/run.sh "$BUILD_DIR/usr/bin/linux-ai-studio"
 
@@ -109,6 +110,7 @@ jobs:
 
           cp -r main.py run.sh requirements.txt core ui lang assets "$STAGE/opt/linux-ai-studio/"
           cp engines/Music_TTS/repos.json "$STAGE/opt/linux-ai-studio/engines/Music_TTS/"
+          echo "${PKG_VER}" > "$STAGE/opt/linux-ai-studio/VERSION"
           chmod 0755 "$STAGE/opt/linux-ai-studio/run.sh"
           ln -s /opt/linux-ai-studio/run.sh "$STAGE/usr/bin/linux-ai-studio"
           cp packaging/linux-ai-studio.desktop "$STAGE/usr/share/applications/"

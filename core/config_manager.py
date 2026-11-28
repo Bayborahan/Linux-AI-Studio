@@ -47,7 +47,9 @@ class ConfigManager:
             "font_sizes": dict(DEFAULT_FONT_SIZES),
             "minimize_to_tray": True,
             "autostart": False,
-            "autostart_minimized": True,
+            "start_in_tray": False,
+            "auto_check_updates": True,
+            "skipped_update_version": "",
             "paths": {
                 "llm": os.path.join(base, "LLM"),
                 "photo": os.path.join(base, "Photo"),
@@ -116,7 +118,7 @@ def get_autostart_file() -> Path:
     return Path(cfg_home) / "autostart" / "linux-ai-studio.desktop"
 
 
-def sync_autostart_entry(enabled: bool, minimized: bool = True) -> tuple:
+def sync_autostart_entry(enabled: bool, minimized: bool = False) -> tuple:
     """XDG standardına uygun ~/.config/autostart/linux-ai-studio.desktop dosyasını oluşturur veya kaldırır."""
     dst = get_autostart_file()
     try:
@@ -137,27 +139,18 @@ def sync_autostart_entry(enabled: bool, minimized: bool = True) -> tuple:
             if svg_local.is_file():
                 icon_val = str(svg_local)
 
-        content = (
-            "[Desktop Entry]
-"
-            "Type=Application
-"
-            "Name=Linux AI Studio
-"
-            "Comment=Native Local AI Studio for Linux
-"
-            f"Exec={exec_cmd}
-"
-            f"Icon={icon_val}
-"
-            "Terminal=false
-"
-            "Categories=Development;Science;Utility;
-"
-            "X-GNOME-Autostart-enabled=true
-"
-        )
-        dst.write_text(content, encoding="utf-8")
+        lines = [
+            "[Desktop Entry]",
+            "Type=Application",
+            "Name=Linux AI Studio",
+            "Comment=Native Local AI Studio for Linux",
+            f"Exec={exec_cmd}",
+            f"Icon={icon_val}",
+            "Terminal=false",
+            "Categories=Development;Science;Utility;",
+            "X-GNOME-Autostart-enabled=true",
+        ]
+        dst.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return True, str(dst)
     except Exception as e:
         return False, str(e)

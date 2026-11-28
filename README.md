@@ -68,7 +68,7 @@ linux-ai-studio
 
 ### Option 3: Run from Source
 ```bash
-git clone https://github.com/<your-username>/linux-ai-studio.git
+git clone https://github.com/Bayborahan/Linux-AI-Studio.git
 cd linux-ai-studio
 ./run.sh
 ```

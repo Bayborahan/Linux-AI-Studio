@@ -38,6 +38,7 @@ from core.tray_manager import TrayManager
 from core.hardware_detector import HardwareDetector
 from core.engine_installer import has_any_engine_installed, get_missing_engines_for_task, ENGINES_CATALOG
 from ui.widgets.engine_setup_dialog import EngineSetupDialog
+from ui.widgets.app_update_dialog import UpdateCheckThread, AppUpdateDialog
 
 
 def detect_linux_theme(app: QApplication) -> str:
@@ -153,6 +154,9 @@ class LinuxAIStudio(QMainWindow):
         self.api_gateway.start()
         # Kurulu motor yoksa ilk açılış motor kurulum sihirbazını göster
         QTimer.singleShot(500, self._check_first_run_engines)
+        self._app_update_thread = None
+        self._app_update_dlg = None
+        QTimer.singleShot(3500, self._check_app_updates_on_startup)
 
     def _sync_ui_translator_filter(self):
         app = QApplication.instance()
@@ -213,6 +217,33 @@ class LinuxAIStudio(QMainWindow):
     def _jump_to_hf_downloads(self):
         self.sidebar._handle_click(5)
         self.hf_view.main_tabs.setCurrentIndex(self.hf_view.downloads_tab_idx)
+
+    def _check_app_updates_on_startup(self):
+        if not self.config.get("auto_check_updates", True):
+            return
+        self._app_update_thread = UpdateCheckThread(self)
+        self._app_update_thread.checked.connect(self._on_startup_app_update_checked, Qt.ConnectionType.QueuedConnection)
+        self._app_update_thread.start()
+
+    @pyqtSlot(dict)
+    def _on_startup_app_update_checked(self, info: dict):
+        if hasattr(self, "settings_view") and hasattr(self.settings_view, "apply_app_update_info"):
+            self.settings_view.apply_app_update_info(info)
+        if not info.get("ok") or not info.get("update_available"):
+            return
+        latest = info.get("latest_version", "")
+        if latest and self.config.get("skipped_update_version", "") == latest:
+            return
+        if self.isVisible():
+            self._app_update_dlg = AppUpdateDialog(info, startup_prompt=True, parent=self)
+            self._app_update_dlg.show()
+        elif hasattr(self, "tray_manager") and self.tray_manager.tray_icon:
+            self.tray_manager.tray_icon.showMessage(
+                "Linux AI Studio",
+                i18n.pick(f"Yeni sürüm yayınlandı: v{latest}. Ayarlardan güncelleyebilirsiniz.", f"New version released: v{latest}. Update from Settings."),
+                self.tray_manager.tray_icon.MessageIcon.Information,
+                5000
+            )
 
     def _check_first_run_engines(self):
         if has_any_engine_installed() or self.config.get("skip_engine_wizard", False):
@@ -431,8 +462,24 @@ def main():
 
     window = LinuxAIStudio()
     app.aboutToQuit.connect(window.models_view.flush_pending_saves)
-    start_min = any(a in ("--minimized", "--tray", "-m") for a in sys.argv[1:])
-    if not start_min:
+    start_min = (
+        any(a in ("--minimized", "--tray", "-m") for a in sys.argv[1:])
+        or bool(window.config.get("start_in_tray", False))
+    )
+    if start_min:
+        QTimer.singleShot(
+            500,
+            lambda: window.tray_manager.tray_icon.showMessage(
+                "Linux AI Studio",
+                i18n.pick(
+                    "Linux AI Studio sistem tepsisinde başlatıldı.",
+                    "Linux AI Studio started in the system tray."
+                ),
+                window.tray_manager.tray_icon.MessageIcon.Information,
+                2500
+            )
+        )
+    else:
         window.show()
     sys.exit(app.exec())
 

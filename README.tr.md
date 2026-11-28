@@ -44,7 +44,7 @@ linux-ai-studio
 
 ### Kaynak Koddan Çalıştırma
 ```bash
-git clone https://github.com/<kullanici-adin>/linux-ai-studio.git
+git clone https://github.com/Bayborahan/Linux-AI-Studio.git
 cd linux-ai-studio
 ./run.sh
 ```

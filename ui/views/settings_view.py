@@ -13,6 +13,8 @@ from core.hardware_detector import HardwareDetector
 from core.engine_updater import EngineUpdater
 from core.engine_installer import ENGINES_CATALOG
 from ui.widgets.engine_setup_dialog import EngineSetupDialog
+from core.app_updater import get_current_version, detect_install_mode
+from ui.widgets.app_update_dialog import UpdateCheckThread, AppUpdateDialog
 
 class EngineCard(QFrame):
     def __init__(self, eng_id: str, meta: dict, on_update_callback):
@@ -177,17 +179,37 @@ class SettingsView(QWidget):
         self.tray_chk.setChecked(self.config.get("minimize_to_tray", True))
         g.addWidget(self.tray_chk)
 
+        self.start_in_tray_chk = QCheckBox()
+        self.start_in_tray_chk.setChecked(bool(self.config.get("start_in_tray", False)))
+        self.start_in_tray_chk.stateChanged.connect(self._on_autostart_toggled)
+        g.addWidget(self.start_in_tray_chk)
+
         self.autostart_chk = QCheckBox()
         self.autostart_chk.setChecked(bool(self.config.get("autostart", False)))
         self.autostart_chk.stateChanged.connect(self._on_autostart_toggled)
         g.addWidget(self.autostart_chk)
 
-        self.autostart_min_chk = QCheckBox()
-        self.autostart_min_chk.setChecked(bool(self.config.get("autostart_minimized", True)))
-        self.autostart_min_chk.setEnabled(self.autostart_chk.isChecked())
-        self.autostart_min_chk.setContentsMargins(20, 0, 0, 0)
-        self.autostart_min_chk.stateChanged.connect(self._on_autostart_toggled)
-        g.addWidget(self.autostart_min_chk)
+        self.auto_update_chk = QCheckBox()
+        self.auto_update_chk.setChecked(bool(self.config.get("auto_check_updates", True)))
+        self.auto_update_chk.stateChanged.connect(lambda: self.config.set("auto_check_updates", self.auto_update_chk.isChecked()))
+        g.addWidget(self.auto_update_chk)
+
+        upd_row = QHBoxLayout()
+        upd_row.setSpacing(8)
+        self._latest_app_release = None
+        self._app_upd_thread = None
+        self.app_version_lbl = QLabel()
+        self.app_version_lbl.setProperty("role", "muted")
+        upd_row.addWidget(self.app_version_lbl, 1)
+        self.app_update_check_btn = QPushButton()
+        self.app_update_check_btn.clicked.connect(self._check_app_update_manual)
+        upd_row.addWidget(self.app_update_check_btn)
+        self.app_update_install_btn = QPushButton()
+        self.app_update_install_btn.setProperty("class", "primary-btn")
+        self.app_update_install_btn.setVisible(False)
+        self.app_update_install_btn.clicked.connect(self._open_app_update_dialog)
+        upd_row.addWidget(self.app_update_install_btn)
+        g.addLayout(upd_row)
         layout.addWidget(group)
 
         # Bölgesel Yazı Boyutları Grubu
@@ -265,13 +287,47 @@ class SettingsView(QWidget):
             self.config.set("language", lang)
             i18n.set_language(lang)
 
+    def _check_app_update_manual(self):
+        if self._app_upd_thread and self._app_upd_thread.isRunning():
+            return
+        self.app_update_check_btn.setEnabled(False)
+        self.app_version_lbl.setText(i18n.pick("GitHub Releases kontrol ediliyor...", "Checking GitHub Releases..."))
+        self._app_upd_thread = UpdateCheckThread(self)
+        self._app_upd_thread.checked.connect(self._on_app_update_checked_manual, Qt.ConnectionType.QueuedConnection)
+        self._app_upd_thread.start()
+
+    def _on_app_update_checked_manual(self, info: dict):
+        self.app_update_check_btn.setEnabled(True)
+        self.apply_app_update_info(info)
+        if info.get("ok") and info.get("update_available"):
+            self._open_app_update_dialog()
+
+    def apply_app_update_info(self, info: dict):
+        self._latest_app_release = info
+        cur = info.get("current_version") or get_current_version()
+        if not info.get("ok"):
+            err = info.get("error", "")
+            self.app_version_lbl.setText(i18n.pick(f"Sürüm v{cur} — Kontrol başarısız: {err}", f"Version v{cur} — Check failed: {err}"))
+            self.app_update_install_btn.setVisible(False)
+            return
+        if info.get("update_available"):
+            nv = info.get("latest_version", "")
+            self.app_version_lbl.setText(i18n.pick(f"Sürüm v{cur} → Yeni sürüm hazır: v{nv}", f"Version v{cur} → New version available: v{nv}"))
+            self.app_update_install_btn.setText(i18n.pick(f"⬇ v{nv} Güncelle", f"⬇ Update to v{nv}"))
+            self.app_update_install_btn.setVisible(True)
+        else:
+            self.app_version_lbl.setText(i18n.pick(f"Sürüm v{cur} — Uygulama güncel ✓", f"Version v{cur} — Up to date ✓"))
+            self.app_update_install_btn.setVisible(False)
+
+    def _open_app_update_dialog(self):
+        if not self._latest_app_release:
+            return
+        dlg = AppUpdateDialog(self._latest_app_release, startup_prompt=False, parent=self)
+        dlg.exec()
+
     def _on_autostart_toggled(self):
         enabled = self.autostart_chk.isChecked()
-        minimized = self.autostart_min_chk.isChecked()
-        self.autostart_min_chk.setEnabled(enabled)
-        self.config.set("autostart", enabled)
-        self.config.set("autostart_minimized", minimized)
-        sync_autostart_entry(enabled, minimized)
+        start_tray = self.start_in_tray_chk.isChecked()
 
     def _on_appearance_live(self):
         theme = self.theme_combo.currentData()
@@ -598,6 +654,12 @@ class SettingsView(QWidget):
             self.font_labels[r].setText(i18n.tr(f"settings.font_{r}", r))
 
         self.tray_chk.setText(i18n.tr("settings.tray_toggle", "Kapatıldığında sistem tepsisine küçült"))
+        self.start_in_tray_chk.setText(i18n.tr("settings.start_in_tray_toggle", "Uygulamayı sistem tepsisinde (gizli) başlat"))
+        self.autostart_chk.setText(i18n.tr("settings.autostart_toggle", "Sistem açılışında otomatik başlat"))
+        self.auto_update_chk.setText(i18n.tr("settings.auto_update_toggle", "Açılışta yeni uygulama sürümlerini otomatik denetle"))
+        self.app_update_check_btn.setText(i18n.tr("settings.check_app_update_btn", "Uygulama Güncellemesini Denetle"))
+        if not self._latest_app_release:
+            self.app_version_lbl.setText(i18n.pick(f"Uygulama Sürümü: v{get_current_version()} ({detect_install_mode()})", f"App Version: v{get_current_version()} ({detect_install_mode()})"))
         self.lbl_hw_title.setText(i18n.tr("settings.sys_info_title", "Algılanan Sistem Donanımı"))
         self.lbl_hw_info.setText(i18n.tr("settings.hw_info", ""))
         self.lbl_engines_title.setText(i18n.tr("settings.engines_title", "Kurulu Motorlar"))
@@ -622,9 +684,10 @@ class SettingsView(QWidget):
         self.config.set("theme", self.theme_combo.currentData())
         self.config.set("font_sizes", self._current_font_sizes())
         self.config.set("minimize_to_tray", self.tray_chk.isChecked())
+        self.config.set("start_in_tray", self.start_in_tray_chk.isChecked())
         self.config.set("autostart", self.autostart_chk.isChecked())
-        self.config.set("autostart_minimized", self.autostart_min_chk.isChecked())
-        sync_autostart_entry(self.autostart_chk.isChecked(), self.autostart_min_chk.isChecked())
+        self.config.set("auto_check_updates", self.auto_update_chk.isChecked())
+        sync_autostart_entry(self.autostart_chk.isChecked(), self.start_in_tray_chk.isChecked())
 
         new_paths = {k: lbl.text() for k, lbl in self.path_inputs.items()}
         self.config.set("paths", new_paths)
