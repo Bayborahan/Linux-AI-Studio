@@ -1,0 +1,32 @@
+# Python & Virtual Environments
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Compiled Native Engines (installed on-demand via Setup Wizard / Settings)
+engines/*
+!engines/import_native_bins.sh
+!engines/Music_TTS/
+engines/Music_TTS/*
+!engines/Music_TTS/repos.json
+
+# Runtime Version Cache & Build Artifacts
+config/engine_versions.json
+dist/
+build/
+*.deb
+*.rpm
+context_*.md
+
+# Temp / OS / Logs
+*.part
+*.tmp
+*.log
+.DS_Store
+
+# Dev helpers & generated icons
+generate_full_context.sh
+packaging/icons/

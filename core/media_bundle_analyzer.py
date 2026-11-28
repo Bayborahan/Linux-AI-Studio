@@ -1,0 +1,796 @@
+import os
+import re
+from pathlib import Path
+import requests
+from PyQt6.QtCore import QThread, pyqtSignal
+from core.gguf_metadata import format_size_bytes, infer_quant_from_name
+from core.hf_hub_manager import HF_API, get_hf_headers
+
+# Format rozeti haritası
+FORMAT_MAP = {
+    ".gguf": "GGUF",
+    ".cmf": "CMF",
+    ".safetensors": "SafeTensors",
+    ".onnx": "ONNX",
+    ".onnx_data": "ONNX",
+    ".pt": "PyTorch",
+    ".pth": "PyTorch",
+    ".bin": "BIN",
+    ".ckpt": "CKPT",
+}
+
+# Eksik bileşenler için doğrulanmış Hugging Face varyasyon kataloğu
+COMPANION_VARIATIONS = {
+    "flux_vae": {
+        "role_label": "VAE (Autoencoder)",
+        "desc_en": "Required Variational Autoencoder (ae.safetensors) to decode latent tensors into final RGB images.",
+        "variations": [
+            {"label": "ae.safetensors (BF16 / Official)", "quant": "BF16", "format": "SafeTensors", "size": "335 MB", "repo_id": "ffxvs/vae-flux", "rpath": "ae.safetensors"},
+            {"label": "ae.safetensors (Comfy Mirror)", "quant": "BF16", "format": "SafeTensors", "size": "335 MB", "repo_id": "Comfy-Org/Lumina_Image_2.0_Repackaged", "rpath": "split_files/vae/ae.safetensors"},
+        ]
+    },
+    "clip_l": {
+        "role_label": "CLIP-L Text Encoder",
+        "desc_en": "Required CLIP ViT-L/14 text encoder for pooled semantic prompt guidance.",
+        "variations": [
+            {"label": "clip_l.safetensors (FP16)", "quant": "FP16", "format": "SafeTensors", "size": "246 MB", "repo_id": "comfyanonymous/flux_text_encoders", "rpath": "clip_l.safetensors"},
+        ]
+    },
+    "clip_g": {
+        "role_label": "CLIP-G Text Encoder",
+        "desc_en": "OpenCLIP ViT-bigG text encoder required by SD 3.5 for detailed visual semantics.",
+        "variations": [
+            {"label": "clip_g.safetensors (FP16)", "quant": "FP16", "format": "SafeTensors", "size": "1.39 GB", "repo_id": "Comfy-Org/stable-diffusion-3.5-fp8", "rpath": "text_encoders/clip_g.safetensors"},
+        ]
+    },
+    "t5_xxl": {
+        "role_label": "T5-XXL Text Encoder",
+        "desc_en": "Required T5-XXL encoder for complex prompt comprehension (choose quantization based on your VRAM/RAM).",
+        "variations": [
+            {"label": "t5-v1_1-xxl-encoder-Q4_K_M.gguf (Light)", "quant": "Q4_K_M", "format": "GGUF", "size": "2.90 GB", "repo_id": "city96/t5-v1_1-xxl-encoder-gguf", "rpath": "t5-v1_1-xxl-encoder-Q4_K_M.gguf"},
+            {"label": "t5-v1_1-xxl-encoder-Q5_K_M.gguf (Balanced)", "quant": "Q5_K_M", "format": "GGUF", "size": "3.45 GB", "repo_id": "city96/t5-v1_1-xxl-encoder-gguf", "rpath": "t5-v1_1-xxl-encoder-Q5_K_M.gguf"},
+            {"label": "t5-v1_1-xxl-encoder-Q8_0.gguf (High Quality)", "quant": "Q8_0", "format": "GGUF", "size": "5.06 GB", "repo_id": "city96/t5-v1_1-xxl-encoder-gguf", "rpath": "t5-v1_1-xxl-encoder-Q8_0.gguf"},
+            {"label": "t5xxl_fp8_e4m3fn.safetensors (FP8)", "quant": "FP8", "format": "SafeTensors", "size": "4.89 GB", "repo_id": "comfyanonymous/flux_text_encoders", "rpath": "t5xxl_fp8_e4m3fn.safetensors"},
+            {"label": "t5xxl_fp16.safetensors (Full FP16)", "quant": "FP16", "format": "SafeTensors", "size": "9.79 GB", "repo_id": "comfyanonymous/flux_text_encoders", "rpath": "t5xxl_fp16.safetensors"},
+        ]
+    },
+    "qwen_image_vae": {
+        "role_label": "Qwen-Image VAE",
+        "desc_en": "Required VAE to decode Qwen-Image diffusion latents into final pixels.",
+        "variations": [
+            {"label": "qwen_image_vae.safetensors (BF16)", "quant": "BF16", "format": "SafeTensors", "size": "254 MB", "repo_id": "Comfy-Org/Qwen-Image_ComfyUI", "rpath": "split_files/vae/qwen_image_vae.safetensors"},
+        ]
+    },
+    "qwen_vl_enc": {
+        "role_label": "Qwen2.5-VL-7B Text Encoder",
+        "desc_en": "Required multimodal LLM text encoder for Qwen-Image prompt and typography understanding.",
+        "variations": [
+            {"label": "qwen_2.5_vl_7b_fp8_scaled.safetensors (FP8)", "quant": "FP8", "format": "SafeTensors", "size": "9.38 GB", "repo_id": "Comfy-Org/Qwen-Image_ComfyUI", "rpath": "split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors"},
+            {"label": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf (Light)", "quant": "Q4_K_M", "format": "GGUF", "size": "4.68 GB", "repo_id": "unsloth/Qwen2.5-VL-7B-Instruct-GGUF", "rpath": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf"},
+            {"label": "Qwen2.5-VL-7B-Instruct-Q8_0.gguf (High Quality)", "quant": "Q8_0", "format": "GGUF", "size": "8.10 GB", "repo_id": "unsloth/Qwen2.5-VL-7B-Instruct-GGUF", "rpath": "Qwen2.5-VL-7B-Instruct-Q8_0.gguf"},
+        ]
+    },
+    "qwen3_4b_enc": {
+        "role_label": "Qwen3-4B Text Encoder",
+        "desc_en": "Required Qwen3-4B language encoder used by Z-Image for prompt conditioning.",
+        "variations": [
+            {"label": "Qwen3-4B-Q4_K_M.gguf (Light)", "quant": "Q4_K_M", "format": "GGUF", "size": "2.50 GB", "repo_id": "unsloth/Qwen3-4B-GGUF", "rpath": "Qwen3-4B-Q4_K_M.gguf"},
+            {"label": "Qwen3-4B-Q8_0.gguf (High Quality)", "quant": "Q8_0", "format": "GGUF", "size": "4.28 GB", "repo_id": "unsloth/Qwen3-4B-GGUF", "rpath": "Qwen3-4B-Q8_0.gguf"},
+        ]
+    },
+    "wan_vae": {
+        "role_label": "Wan 2.1 / 2.2 Video VAE",
+        "desc_en": "Required 3D causal video VAE to decode spatio-temporal latents into video frames.",
+        "variations": [
+            {"label": "wan_2.1_vae.safetensors (Wan 2.1 / 2.2-14B)", "quant": "BF16", "format": "SafeTensors", "size": "254 MB", "repo_id": "Comfy-Org/Wan_2.1_ComfyUI_repackaged", "rpath": "split_files/vae/wan_2.1_vae.safetensors"},
+            {"label": "wan2.2_vae.safetensors (Wan 2.2-5B)", "quant": "BF16", "format": "SafeTensors", "size": "1.41 GB", "repo_id": "Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "rpath": "split_files/vae/wan2.2_vae.safetensors"},
+        ]
+    },
+    "umt5_xxl": {
+        "role_label": "UMT5-XXL Text Encoder",
+        "desc_en": "Required multilingual UMT5-XXL text encoder for Wan 2.1 / Wan 2.2 video generation.",
+        "variations": [
+            {"label": "umt5-xxl-encoder-Q4_K_M.gguf (Light)", "quant": "Q4_K_M", "format": "GGUF", "size": "3.16 GB", "repo_id": "city96/umt5-xxl-encoder-gguf", "rpath": "umt5-xxl-encoder-Q4_K_M.gguf"},
+            {"label": "umt5-xxl-encoder-Q5_K_M.gguf (Balanced)", "quant": "Q5_K_M", "format": "GGUF", "size": "3.85 GB", "repo_id": "city96/umt5-xxl-encoder-gguf", "rpath": "umt5-xxl-encoder-Q5_K_M.gguf"},
+            {"label": "umt5-xxl-encoder-Q8_0.gguf (High Quality)", "quant": "Q8_0", "format": "GGUF", "size": "5.97 GB", "repo_id": "city96/umt5-xxl-encoder-gguf", "rpath": "umt5-xxl-encoder-Q8_0.gguf"},
+            {"label": "umt5_xxl_fp8_e4m3fn_scaled.safetensors (FP8)", "quant": "FP8", "format": "SafeTensors", "size": "6.74 GB", "repo_id": "Comfy-Org/Wan_2.1_ComfyUI_repackaged", "rpath": "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors"},
+        ]
+    },
+    "clip_vision_h": {
+        "role_label": "CLIP Vision H (I2V)",
+        "desc_en": "Required visual encoder for Image-to-Video (I2V) conditioning in Wan 2.1/2.2.",
+        "variations": [
+            {"label": "clip_vision_h.safetensors (FP16)", "quant": "FP16", "format": "SafeTensors", "size": "1.26 GB", "repo_id": "Comfy-Org/Wan_2.1_ComfyUI_repackaged", "rpath": "split_files/clip_vision/clip_vision_h.safetensors"},
+        ]
+    },
+    "hunyuan_vae": {
+        "role_label": "HunyuanVideo VAE",
+        "desc_en": "Required 3D video VAE for decoding HunyuanVideo latents into video frames.",
+        "variations": [
+            {"label": "hunyuan_video_vae_bf16.safetensors (BF16)", "quant": "BF16", "format": "SafeTensors", "size": "493 MB", "repo_id": "Comfy-Org/HunyuanVideo_repackaged", "rpath": "split_files/vae/hunyuan_video_vae_bf16.safetensors"},
+        ]
+    },
+    "hunyuan_llm_enc": {
+        "role_label": "LLaVA-Llama-3 Text Encoder",
+        "desc_en": "Required Llama-3 based text encoder for HunyuanVideo prompt conditioning.",
+        "variations": [
+            {"label": "llava_llama3_fp8_scaled.safetensors (FP8)", "quant": "FP8", "format": "SafeTensors", "size": "9.09 GB", "repo_id": "Comfy-Org/HunyuanVideo_repackaged", "rpath": "split_files/text_encoders/llava_llama3_fp8_scaled.safetensors"},
+        ]
+    },
+    "sdxl_vae": {
+        "role_label": "SDXL Fix VAE (Optional)",
+        "desc_en": "Recommended FP16-fixed VAE to prevent NaN/black-image artifacts on SDXL checkpoints.",
+        "variations": [
+            {"label": "sdxl_vae.safetensors (FP16 Fix)", "quant": "FP16", "format": "SafeTensors", "size": "335 MB", "repo_id": "madebyollin/sdxl-vae-fp16-fix", "rpath": "sdxl_vae.safetensors"},
+        ]
+    },
+    "flux3_klein_vae": {
+        "role_label": "FLUX-3 Klein 32-Ch VAE",
+        "desc_en": "Required 32-channel Autoencoder (flux2-vae.safetensors) for FLUX-3 Klein image decoding.",
+        "variations": [
+            {"label": "flux2-vae.safetensors (32-Ch BF16 Official)", "quant": "BF16", "format": "SafeTensors", "size": "335 MB", "repo_id": "Comfy-Org/flux2-dev", "rpath": "split_files/vae/flux2-vae.safetensors"},
+        ]
+    },
+    "qwen_image_21_vae": {
+        "role_label": "Qwen-Image 2.1 VAE",
+        "desc_en": "Required Qwen-Image 2.1 VAE (qwen_image_2.1_vae_bf16.safetensors) to decode Qwen-Image 2.1 latents.",
+        "variations": [
+            {"label": "qwen_image_2.1_vae_bf16.safetensors (BF16)", "quant": "BF16", "format": "SafeTensors", "size": "644 MB", "repo_id": "Comfy-Org/Qwen-Image-2.1", "rpath": "vae/qwen_image_2.1_vae_bf16.safetensors"},
+            {"label": "qwen_image_vae.safetensors (Qwen-Image 1.0 Fallback)", "quant": "BF16", "format": "SafeTensors", "size": "254 MB", "repo_id": "Comfy-Org/Qwen-Image_ComfyUI", "rpath": "split_files/vae/qwen_image_vae.safetensors"},
+        ]
+    },
+    "qwen3_vl_8b_enc": {
+        "role_label": "Qwen3-VL-8B Text Encoder",
+        "desc_en": "Required Qwen3-VL-8B multimodal text encoder for Qwen-Image 2.1 prompt & layout comprehension.",
+        "variations": [
+            {"label": "Qwen3-VL-8B-Instruct-Q4_K_M.gguf (Balanced)", "quant": "Q4_K_M", "format": "GGUF", "size": "5.03 GB", "repo_id": "unsloth/Qwen3-VL-8B-Instruct-GGUF", "rpath": "Qwen3-VL-8B-Instruct-Q4_K_M.gguf"},
+            {"label": "Qwen3-VL-8B-Instruct-Q6_K.gguf (High Quality)", "quant": "Q6_K", "format": "GGUF", "size": "6.73 GB", "repo_id": "unsloth/Qwen3-VL-8B-Instruct-GGUF", "rpath": "Qwen3-VL-8B-Instruct-Q6_K.gguf"},
+            {"label": "Qwen3-VL-8B-Instruct-Q8_0.gguf (Max Precision)", "quant": "Q8_0", "format": "GGUF", "size": "8.71 GB", "repo_id": "unsloth/Qwen3-VL-8B-Instruct-GGUF", "rpath": "Qwen3-VL-8B-Instruct-Q8_0.gguf"},
+        ]
+    },
+    "qwen3_vl_4b_enc": {
+        "role_label": "Qwen3-VL-4B Text Encoder",
+        "desc_en": "Required Qwen3-VL-4B language encoder used by FLUX-3 Klein for prompt conditioning.",
+        "variations": [
+            {"label": "Qwen3-VL-4B-Instruct-Q4_K_M.gguf (Light)", "quant": "Q4_K_M", "format": "GGUF", "size": "2.50 GB", "repo_id": "unsloth/Qwen3-VL-4B-Instruct-GGUF", "rpath": "Qwen3-VL-4B-Instruct-Q4_K_M.gguf"},
+            {"label": "Qwen3-VL-4B-Instruct-Q8_0.gguf (High Quality)", "quant": "Q8_0", "format": "GGUF", "size": "4.28 GB", "repo_id": "unsloth/Qwen3-VL-4B-Instruct-GGUF", "rpath": "Qwen3-VL-4B-Instruct-Q8_0.gguf"},
+        ]
+    },
+    "ace_step_vae": {
+        "role_label": "ACE-Step 1.5 Audio VAE",
+        "desc_en": "Required Audio VAE (vae-BF16.gguf) to decode ACE-Step 1.5 music latents into 48 kHz stereo audio.",
+        "variations": [
+            {"label": "vae-BF16.gguf (Official Serveurperso)", "quant": "BF16", "format": "GGUF", "size": "322 MB", "repo_id": "Serveurperso/ACE-Step-1.5-GGUF", "rpath": "vae-BF16.gguf"},
+        ]
+    },
+    "ace_step_emb": {
+        "role_label": "ACE-Step Text Embedding (Qwen3-0.6B)",
+        "desc_en": "Required Qwen3-Embedding-0.6B text encoder used by ACE-Step 1.5 to understand your style prompt.",
+        "variations": [
+            {"label": "Qwen3-Embedding-0.6B-BF16.gguf (Official)", "quant": "BF16", "format": "GGUF", "size": "1.11 GB", "repo_id": "Serveurperso/ACE-Step-1.5-GGUF", "rpath": "Qwen3-Embedding-0.6B-BF16.gguf"},
+            {"label": "Qwen3-Embedding-0.6B-Q8_0.gguf (Light)", "quant": "Q8_0", "format": "GGUF", "size": "640 MB", "repo_id": "Serveurperso/ACE-Step-1.5-GGUF", "rpath": "Qwen3-Embedding-0.6B-Q8_0.gguf"},
+        ]
+    },
+    "yue2_vae": {
+        "role_label": "YuE 2 Audio VAE",
+        "desc_en": "Required Audio VAE to reconstruct YuE 2 discrete tokens into playable audio.",
+        "variations": [
+            {"label": "YuE2-Vae-F32.gguf (Official)", "quant": "F32", "format": "GGUF", "size": "506 MB", "repo_id": "Serveurperso/YuE2-3B-GGUF", "rpath": "YuE2-Vae-F32.gguf"},
+        ]
+    },
+    "music_codec": {
+        "role_label": "Audio Codec / Vocoder",
+        "desc_en": "Required neural audio codec / vocoder to synthesize discrete audio tokens into playable WAV waveforms. Use 'Scan HF Repo' to fetch the exact matching codec for this music architecture.",
+        "variations": []
+    },
+    "music_lm": {
+        "role_label": "Music Planner / Lyrics LM",
+        "desc_en": "Companion language / planning model for song structure and lyrics alignment. Use 'Scan HF Repo' to fetch the matching file from Hugging Face.",
+        "variations": []
+    },
+}
+
+
+def classify_cortiq_cmf_category(filepath: str) -> str:
+    """Cortiq klasöründeki bir .cmf dosyasını adına göre otomatik kategoriye (llm/photo/music/video) yönlendirir."""
+    low = str(filepath).lower()
+    if any(k in low for k in ("wan2", "wan-", "ltx", "hunyuanvideo", "animate", "video", "t2v", "i2v", "cogvideo")):
+        return "video"
+    if any(k in low for k in ("flux", "sdxl", "sd3", "qwen-image", "qwen_image", "z-image", "z_image", "chroma", "imagine", "image", "photo")):
+        return "photo"
+    if any(k in low for k in ("ace-step", "acestep", "yue", "heartmula", "levo", "music", "audio", "tts", "whisper", "kokoro")):
+        return "music"
+    return "llm"
+
+
+def classify_media_file(filepath: str, size_bytes: int, category: str) -> dict:
+    """Bir model klasöründeki tekil dosyanın rolünü, formatını, quant'ını ve İngilizce açıklamasını belirler."""
+    p = Path(filepath)
+    fname = p.name
+    low = fname.lower()
+    rel_parent = p.parent.name.lower()
+    ext = p.suffix.lower()
+    fmt = FORMAT_MAP.get(ext, ext.lstrip(".").upper() or "FILE")
+    quant = infer_quant_from_name(fname) or infer_quant_from_name(rel_parent)
+
+    role_key = "main"
+    role_label = "Main Weights"
+    desc_en = "Primary model weights file."
+    is_primary = False
+
+    is_named_image_dit = any(m in low for m in ("qwen-image", "qwen_image", "z-image", "z_image", "flux", "sdxl", "sd3", "chroma", "wan2", "wan-2", "wan_2", "ltx", "hunyuan", "cogvideo"))
+
+    if ext == ".cmf":
+        role_key = "cmf_all"
+        role_label = "All-in-One CMF"
+        desc_en = "Self-contained Cortiq CMF bundle (weights, encoder, VAE, and tokenizer in a single mmap-ready file)."
+        is_primary = True
+    elif ext in (".json", ".txt", ".model", ".tiktoken"):
+        role_key = "config"
+        role_label = "Config / Tokenizer"
+        desc_en = "Architecture configuration or tokenizer vocabulary metadata."
+    elif any(k in low for k in ("lora", "lycoris", "dora", "adapter")) or rel_parent in ("lora", "loras", "adapters"):
+        role_key = "lora"
+        role_label = "LoRA / Adapter"
+        desc_en = "Low-Rank Adaptation weights that inject custom styles, subjects, or motion dynamics without replacing base weights."
+    elif any(k in low for k in ("controlnet", "ip-adapter", "ip_adapter", "redux", "depth", "canny")) or rel_parent == "controlnet":
+        role_key = "controlnet"
+        role_label = "ControlNet / Guide"
+        desc_en = "Structural conditioning module (pose, depth, edge, or reference control) for guided generation."
+    elif any(k in low for k in ("upscale", "esrgan", "realesrgan", "refiner")) or rel_parent in ("upscale", "upscaler"):
+        role_key = "upscaler"
+        role_label = "Upscaler / Refiner"
+        desc_en = "Super-resolution or latent refinement weights to enhance final visual sharpness."
+    elif "clip_vision" in low or "clip-vision" in low or "siglip" in low or rel_parent == "clip_vision":
+        role_key = "clip_vision"
+        role_label = "CLIP Vision"
+        desc_en = "Visual feature encoder required for Image-to-Video (I2V) or reference-image conditioning."
+    elif any(k in low for k in ("umt5", "t5xxl", "t5-xxl", "t5_xxl", "t5-v1", "flan-t5", "pile-t5")) or ("t5" in low and "enc" in low) or rel_parent in ("t5", "umt5"):
+        role_key = "t5"
+        role_label = "Text Encoder (T5 / UMT5)"
+        desc_en = "T5 / UMT5 text encoder that converts long natural-language prompts into rich conditioning embeddings."
+    elif "clip_g" in low or "clip-g" in low or "open_clip" in low or rel_parent == "clip_g":
+        role_key = "clip_g"
+        role_label = "Text Encoder (CLIP-G)"
+        desc_en = "OpenCLIP ViT-bigG text encoder providing secondary style and composition embeddings."
+    elif "clip_l" in low or "clip-l" in low or "clip-vit" in low or low.startswith("clip") or rel_parent in ("clip", "clip_l"):
+        role_key = "clip_l"
+        role_label = "Text Encoder (CLIP)"
+        desc_en = "CLIP text encoder that maps prompt keywords into pooled semantic conditioning vectors."
+    elif "vae" in low or re.match(r"^ae([._-]|$)", low) or "dcae" in low or rel_parent in ("vae", "ae", "audio_vae"):
+        role_key = "vae"
+        role_label = "VAE (Autoencoder)"
+        if category == "video":
+            desc_en = "3D causal Video VAE that decodes spatio-temporal latent tensors into playable video frames."
+        elif category == "music":
+            desc_en = "Audio Autoencoder (DCAE / VAE) that transforms latent spectrograms into audio waveforms."
+        else:
+            desc_en = "Variational Autoencoder (VAE) that decodes diffusion latents into final RGB pixels."
+    elif (category in ("photo", "video") and (not is_named_image_dit) and (
+        any(k in low for k in ("llava", "llama3", "llama-3", "qwen2.5", "qwen_2.5", "qwen2vl", "qwen3", "qwen_3", "qwen3vl", "gemma-3", "gemma_3", "gemma3", "gemma-2", "gemma_2", "text_encoder", "text-encoder"))
+        or rel_parent.startswith("text_encoder")
+    )):
+        role_key = "vlm_encoder"
+        role_label = "LLM / VLM Text Encoder"
+        desc_en = "LLM / VLM text encoder responsible for parsing complex prompts, spatial layout, and rendered text."
+    elif any(k in low for k in ("codec", "vocoder", "xcodec", "encodec", "mimi", "dac", "bigvgan", "hifigan", "mp3-codec", "neural-codec")) or rel_parent in ("codec", "vocoder", "neural_codec"):
+        role_key = "audio_codec"
+        role_label = "Audio Codec / Vocoder"
+        desc_en = "Neural audio codec / vocoder that reconstructs discrete acoustic tokens into high-fidelity WAV audio."
+    elif category == "music" and any(k in low for k in ("embedding", "qwen3-emb", "condition_encoder", "mert", "sheetsage", "tokenizer")):
+        role_key = "text_embedding"
+        role_label = "Text / Audio Encoder"
+        desc_en = "Companion text or audio feature encoder required for prompt / melody conditioning."
+    elif category == "music" and any(k in low for k in ("lm", "planner", "plan", "stage1", "stage-1", "lyrics", "cantor", "understand")):
+        role_key = "music_lm"
+        role_label = "Music Planner / LM"
+        desc_en = "Language / planning model that generates song structure, lyric timing, and semantic music tokens."
+        is_primary = True
+    else:
+        is_primary = True
+        if category == "photo":
+            role_key = "main_dit"
+            role_label = "Main Model (DiT / UNet)"
+            desc_en = "Core image diffusion weights (DiT / UNet) responsible for denoising latents into the target image."
+        elif category == "video":
+            role_key = "main_dit"
+            role_label = "Main Video DiT"
+            desc_en = "Core spatio-temporal video diffusion transformer weights responsible for motion and scene synthesis."
+        elif category == "music":
+            role_key = "main_music"
+            role_label = "Main Synthesizer"
+            desc_en = "Primary music / audio synthesis weights responsible for generating melodies, instruments, or vocals."
+        else:
+            role_key = "main"
+            role_label = "Main Model"
+            desc_en = "Primary model weights file."
+
+    return {
+        "filename": fname,
+        "path": str(p),
+        "format": fmt,
+        "quant": quant or fmt,
+        "size_bytes": size_bytes,
+        "size_str": format_size_bytes(size_bytes),
+        "role_key": role_key,
+        "role_label": role_label,
+        "desc_en": desc_en,
+        "is_primary": is_primary,
+    }
+
+
+def detect_media_family(folder_name: str, filenames: list, category: str) -> tuple:
+    """Dizin adı ve dosya adlarından (family_name, engine_hint, family_id) üçlüsünü çıkarır."""
+    blob = (folder_name + " " + " ".join(filenames)).lower()
+    if any(f.lower().endswith(".cmf") for f in filenames):
+        return "Cortiq CMF", "Cortiq Runtime", "cortiq_cmf"
+
+    if category == "photo":
+        if any(k in blob for k in ("flux-3", "flux3", "flux_3", "klein")):
+            return "FLUX-3 Klein", "sd.cpp", "flux3_klein"
+        if "flux" in blob:
+            return "Flux Diffusion", "sd.cpp", "flux"
+        if "qwen-image" in blob or "qwen_image" in blob or ("qwen" in blob and "image" in blob):
+            return "Qwen-Image", "sd.cpp", "qwen_image"
+        if "z-image" in blob or "z_image" in blob:
+            return "Z-Image", "sd.cpp", "z_image"
+        if "sd3.5" in blob or "sd-3.5" in blob or "sd3_5" in blob or "stable-diffusion-3" in blob:
+            return "SD 3.5", "sd.cpp", "sd35"
+        if "chroma" in blob:
+            return "Chroma", "sd.cpp", "chroma"
+        if "sdxl" in blob or "pony" in blob or "illustrious" in blob:
+            return "SDXL", "sd.cpp", "sdxl"
+        if "sd1.5" in blob or "sd-1.5" in blob or "v1-5" in blob:
+            return "SD 1.5", "sd.cpp", "sd15"
+        return "Image Diffusion", "sd.cpp", "generic_photo"
+
+    if category == "video":
+        if "wan2.2" in blob or "wan-2.2" in blob or "wan_2.2" in blob:
+            return "Wan 2.2", "sd.cpp Video", "wan22"
+        if "wan2.1" in blob or "wan-2.1" in blob or "wan_2.1" in blob or "wan2" in blob:
+            return "Wan 2.1", "sd.cpp Video", "wan21"
+        if "ltx" in blob:
+            return "LTX-Video / LTX-2", "ltx.cpp / sd.cpp", "ltx"
+        if "hunyuan" in blob:
+            return "HunyuanVideo", "sd.cpp Video", "hunyuan_video"
+        if "cogvideo" in blob:
+            return "CogVideoX", "sd.cpp Video", "cogvideo"
+        return "Video Diffusion", "sd.cpp Video", "generic_video"
+
+    if category == "music":
+        if "ace-step" in blob or "acestep" in blob or "ace_step" in blob:
+            return "ACE-Step 1.5", "acestep.cpp", "ace_step"
+        if "yue" in blob:
+            return "YuE 2", "yue2.cpp", "yue2"
+        if "heartmula" in blob or "mula" in blob:
+            return "HeartMuLa", "audio.cpp", "heartmula"
+        if "levo" in blob or "songgeneration" in blob:
+            return "LeVo 2", "LeVo2.cpp", "levo2"
+        if "minimax" in blob:
+            return "MiniMax Music 3", "minimaxmusic.cpp", "minimax_music"
+        if "kokoro" in blob or "tts" in blob or "whisper" in blob:
+            return "Audio / TTS", "audio.cpp", "audio_tts"
+        return "Music / Audio", "Native Audio", "generic_music"
+
+    return "Model", "Native", "generic"
+
+
+
+def validate_companion_compatibility(family_id: str, category: str, file_info: dict, folder_name: str = "") -> tuple:
+    """
+    Herhangi bir görsel, video veya müzik model klasöründeki ek bileşenin (VAE, Text Encoder,
+    CLIP, Audio Codec, Beste LLM vb.) o model mimarisiyle uyumlu olup olmadığını denetler.
+    Dönüş: (is_compatible: bool, reason_msg: str)
+    """
+    rk = file_info.get("role_key", "")
+    fn = str(file_info.get("filename") or "").lower()
+    fld = (folder_name or "").lower()
+
+    # Ana model, CMF, config, upscaler, controlnet her zaman uyumlu kabul edilir
+    if file_info.get("is_primary") or rk in ("cmf_all", "main_dit", "main_music", "main", "config", "upscaler", "controlnet", "lora"):
+        return True, ""
+    if family_id in ("cortiq_cmf", "generic", "generic_photo", "generic_video", "generic_music", "audio_tts"):
+        return True, ""
+
+    def _msg(tr_s: str, en_s: str) -> str:
+        try:
+            from core.i18n import i18n
+            return i18n.pick(tr_s, en_s)
+        except Exception:
+            return tr_s
+
+    # ---- GÖRSEL (PHOTO) AİLELERİ ----
+    if family_id == "z_image":
+        if rk == "vae":
+            if any(bad in fn for bad in ("qwen", "sdxl", "sd3", "sd15", "wan", "hunyuan", "ltx", "klein", "flux2", "flux3", "32ch")):
+                return False, _msg(
+                    "Z-Image bu VAE ile uyumsuz — FLUX 16-kanal VAE (ae.safetensors) gerektirir.",
+                    "Incompatible with Z-Image — requires FLUX 16-channel VAE (ae.safetensors)."
+                )
+        elif rk in ("vlm_encoder", "t5", "clip_l", "clip_g"):
+            is_qwen3_4b = ("qwen3" in fn or "qwen_3" in fn) and "4b" in fn and "vl" not in fn
+            if not is_qwen3_4b:
+                return False, _msg(
+                    "Z-Image bu metin kodlayıcıyla uyumsuz — Qwen3-4B (VL olmayan 4B) gerektirir.",
+                    "Incompatible with Z-Image — requires Qwen3-4B (non-VL 4B) text encoder."
+                )
+
+    elif family_id == "flux3_klein":
+        if rk == "vae":
+            if any(bad in fn for bad in ("qwen", "sdxl", "sd3", "sd15", "wan", "hunyuan", "ltx")):
+                return False, _msg(
+                    "FLUX-3 Klein bu VAE ile uyumsuz — 32-kanal Klein VAE (flux2-vae / flux3_klein_vae) gerektirir.",
+                    "Incompatible with FLUX-3 Klein — requires 32-channel Klein VAE (flux2-vae / flux3_klein_vae)."
+                )
+            if fn in ("ae.safetensors", "ae.gguf"):
+                return False, _msg(
+                    "ae.safetensors 16-kanal FLUX.1 VAE'sidir; FLUX-3 Klein 32-kanal VAE (flux2-vae / flux3_klein_vae) gerektirir.",
+                    "ae.safetensors is 16-channel FLUX.1 VAE; FLUX-3 Klein requires 32-channel VAE (flux2-vae / flux3_klein_vae)."
+                )
+        elif rk in ("t5", "vlm_encoder", "clip_g"):
+            if "pup" in fn:
+                return False, _msg(
+                    "Prompt Upsampler (-pup-) metin kodlayıcı soketine takılmaz; Qwen3-VL-4B Encoder seçin.",
+                    "Prompt Upsampler (-pup-) is not a text encoder; use Qwen3-VL-4B Encoder."
+                )
+            if any(bad in fn for bad in ("t5", "umt5", "qwen2.5", "qwen_2.5", "8b", "7b", "14b", "llava", "llama", "gemma")) or rk == "clip_g":
+                return False, _msg(
+                    "FLUX-3 Klein bu kodlayıcıyla uyumsuz — Qwen3-VL-4B / Qwen3-4B gerektirir.",
+                    "Incompatible with FLUX-3 Klein — requires Qwen3-VL-4B / Qwen3-4B text encoder."
+                )
+
+    elif family_id in ("flux", "chroma"):
+        if rk == "vae":
+            if any(bad in fn for bad in ("qwen", "sdxl", "sd3", "sd15", "wan", "hunyuan", "ltx", "klein", "flux2", "flux3")):
+                return False, _msg(
+                    "FLUX.1 / Chroma bu VAE ile uyumsuz — ae.safetensors (16-kanal FLUX VAE) gerektirir.",
+                    "Incompatible with FLUX.1 / Chroma — requires ae.safetensors (16-channel FLUX VAE)."
+                )
+        elif rk in ("vlm_encoder", "t5", "clip_g"):
+            if rk == "vlm_encoder" or "umt5" in fn or rk == "clip_g":
+                return False, _msg(
+                    "FLUX.1 / Chroma bu kodlayıcıyla uyumsuz — T5-XXL (t5xxl / t5-v1_1-xxl) + CLIP-L gerektirir.",
+                    "Incompatible with FLUX.1 / Chroma — requires T5-XXL + CLIP-L."
+                )
+
+    elif family_id == "qwen_image":
+        is_v21 = ("2.1" in fld or "2_1" in fld or "2.1" in fn)
+        if rk == "vae":
+            if "qwen" not in fn:
+                return False, _msg(
+                    "Qwen-Image bu VAE ile uyumsuz — qwen_image_vae / qwen_image_2.1_vae gerektirir.",
+                    "Incompatible with Qwen-Image — requires qwen_image_vae / qwen_image_2.1_vae."
+                )
+        elif rk in ("t5", "vlm_encoder", "clip_l", "clip_g"):
+            if rk in ("t5", "clip_l", "clip_g") or any(bad in fn for bad in ("t5", "umt5", "llava", "llama", "gemma", "4b")):
+                return False, _msg(
+                    "Qwen-Image bu kodlayıcıyla uyumsuz — Qwen3-VL-8B (v2.1) veya Qwen2.5-VL-7B (v1.0) gerektirir.",
+                    "Incompatible with Qwen-Image — requires Qwen3-VL-8B (v2.1) or Qwen2.5-VL-7B (v1.0)."
+                )
+            if is_v21 and ("qwen2.5" in fn or "qwen_2.5" in fn or "qwen2vl" in fn):
+                return False, _msg(
+                    "Qwen-Image 2.1 için Qwen2.5-VL-7B eski kalır — Qwen3-VL-8B gerektirir.",
+                    "Qwen-Image 2.1 requires Qwen3-VL-8B instead of Qwen2.5-VL-7B."
+                )
+
+    elif family_id == "sd35":
+        if rk == "vae" and any(bad in fn for bad in ("qwen", "wan", "hunyuan", "ltx", "klein", "flux2", "flux3")):
+            return False, _msg("SD 3.5 bu VAE ile uyumsuz.", "Incompatible VAE for SD 3.5.")
+        if rk in ("vlm_encoder", "t5") and (rk == "vlm_encoder" or "umt5" in fn):
+            return False, _msg("SD 3.5 için T5-XXL + CLIP-L + CLIP-G gerekir.", "SD 3.5 requires T5-XXL + CLIP-L + CLIP-G.")
+
+    elif family_id in ("sdxl", "sd15"):
+        if rk == "vae" and any(bad in fn for bad in ("ae.", "flux", "qwen", "wan", "hunyuan", "ltx", "klein")):
+            return False, _msg("SDXL / SD 1.5 bu VAE ile uyumsuz (sdxl_vae veya dahili VAE kullanın).", "Incompatible VAE for SDXL / SD 1.5.")
+        if rk in ("t5", "vlm_encoder"):
+            return False, _msg("SDXL / SD 1.5 harici T5 veya LLM metin kodlayıcı kullanmaz.", "SDXL / SD 1.5 does not use external T5 or LLM text encoders.")
+
+    # ---- VIDEO AİLELERİ ----
+    elif family_id in ("wan21", "wan22"):
+        if rk == "vae" and "wan" not in fn:
+            return False, _msg("Wan 2.1/2.2 bu VAE ile uyumsuz — wan_2.1_vae / wan2.2_vae gerektirir.", "Incompatible with Wan 2.1/2.2 — requires Wan Video VAE.")
+        if rk in ("t5", "vlm_encoder", "clip_l", "clip_g") and "umt5" not in fn:
+            return False, _msg("Wan 2.1/2.2 bu kodlayıcıyla uyumsuz — UMT5-XXL gerektirir.", "Incompatible with Wan 2.1/2.2 — requires UMT5-XXL.")
+
+    elif family_id == "hunyuan_video":
+        if rk == "vae" and "hunyuan" not in fn:
+            return False, _msg("HunyuanVideo bu VAE ile uyumsuz — hunyuan_video_vae gerektirir.", "Incompatible with HunyuanVideo — requires HunyuanVideo VAE.")
+        if rk in ("t5", "vlm_encoder") and not any(ok in fn for ok in ("llava", "llama")):
+            return False, _msg("HunyuanVideo bu kodlayıcıyla uyumsuz — LLaVA-Llama-3 gerektirir.", "Incompatible with HunyuanVideo — requires LLaVA-Llama-3.")
+
+    elif family_id == "ltx":
+        if rk == "vae" and any(bad in fn for bad in ("wan", "hunyuan", "qwen", "sdxl", "ae.")):
+            return False, _msg("LTX-Video bu VAE ile uyumsuz.", "Incompatible VAE for LTX-Video.")
+        if rk in ("t5", "vlm_encoder") and any(bad in fn for bad in ("umt5", "qwen", "llava", "llama")):
+            return False, _msg("LTX-Video bu kodlayıcıyla uyumsuz — T5-XXL veya Gemma gerektirir.", "Incompatible encoder for LTX-Video — requires T5-XXL or Gemma.")
+
+    # ---- MÜZİK AİLELERİ ----
+    elif family_id == "ace_step":
+        if any(bad in fn for bad in ("yue", "levo", "minimax", "heartmula", "qwen_image", "sdxl", "flux", "wan")):
+            return False, _msg("ACE-Step 1.5 başka bir model ailesinin ek dosyasını kullanamaz.", "File belongs to a different model family (incompatible with ACE-Step 1.5).")
+    elif family_id == "yue2":
+        if any(bad in fn for bad in ("acestep", "ace-step", "levo", "minimax", "heartmula", "qwen")):
+            return False, _msg("YuE 2 başka bir model ailesinin ek dosyasını kullanamaz.", "File belongs to a different model family (incompatible with YuE 2).")
+    elif family_id == "minimax_music":
+        if any(bad in fn for bad in ("acestep", "ace-step", "yue", "levo", "heartmula", "qwen")):
+            return False, _msg("MiniMax Music 3 başka bir model ailesinin ek dosyasını kullanamaz.", "File belongs to a different model family (incompatible with MiniMax Music 3).")
+    elif family_id == "levo2":
+        if any(bad in fn for bad in ("acestep", "ace-step", "yue", "minimax", "heartmula", "qwen")):
+            return False, _msg("LeVo 2 başka bir model ailesinin ek dosyasını kullanamaz.", "File belongs to a different model family (incompatible with LeVo 2).")
+    elif family_id == "heartmula":
+        if any(bad in fn for bad in ("acestep", "ace-step", "yue", "levo", "minimax", "qwen")):
+            return False, _msg("HeartMuLa başka bir model ailesinin ek dosyasını kullanamaz.", "File belongs to a different model family (incompatible with HeartMuLa).")
+
+    return True, ""
+
+
+def _compute_missing_components(family_id: str, category: str, classified_files: list, folder_name: str) -> list:
+    """Mimariye göre klasörde eksik kalan zorunlu bileşenleri ve indirme varyasyonlarını döndürür."""
+    roles = {f["role_key"] for f in classified_files if f.get("compatible", True)}
+    formats = {f["format"] for f in classified_files}
+    blob = (folder_name + " " + " ".join(f["filename"] for f in classified_files)).lower()
+
+    # Tek dosya Cortiq CMF her şeyi içinde barındırır -> eksik yok!
+    if "cmf_all" in roles or family_id == "cortiq_cmf":
+        return []
+
+    # Saf LoRA / VAE eklenti klasörü ise ana model bileşeni zorunlu sayılmaz
+    non_cfg = [f for f in classified_files if f["role_key"] != "config"]
+    if non_cfg and all(f["role_key"] in ("lora", "vae", "controlnet", "upscaler") for f in non_cfg):
+        return []
+
+    missing_keys = []
+
+    if family_id == "flux3_klein":
+        # FLUX-3 Klein: VAE + Qwen3-VL-4B (veya T5) yeterlidir; eski FLUX.1 T5-XXL zorunlu değildir!
+        if "vae" not in roles:
+            missing_keys.append("flux3_klein_vae")
+        if "vlm_encoder" not in roles and "t5" not in roles:
+            missing_keys.append("qwen3_vl_4b_enc")
+
+    elif family_id == "flux":
+        # Flux.1 tekil paket değilse (GGUF veya split safetensors): VAE + CLIP-L + T5-XXL gerekir
+        is_all_in_one = ("SafeTensors" in formats) and any(f["size_bytes"] > 20 * (1024 ** 3) for f in classified_files)
+        if not is_all_in_one:
+            if "vae" not in roles:
+                missing_keys.append("flux_vae")
+            if "clip_l" not in roles:
+                missing_keys.append("clip_l")
+            if "t5" not in roles and "vlm_encoder" not in roles:
+                missing_keys.append("t5_xxl")
+
+    elif family_id == "chroma":
+        if "vae" not in roles:
+            missing_keys.append("flux_vae")
+        if "t5" not in roles:
+            missing_keys.append("t5_xxl")
+
+    elif family_id == "qwen_image":
+        is_q21 = ("2.1" in blob or "2_1" in blob)
+        if "vae" not in roles:
+            missing_keys.append("qwen_image_21_vae" if is_q21 else "qwen_image_vae")
+        if "vlm_encoder" not in roles:
+            missing_keys.append("qwen3_vl_8b_enc" if is_q21 else "qwen_vl_enc")
+
+    elif family_id == "z_image":
+        if "vae" not in roles:
+            missing_keys.append("flux_vae")
+        if "vlm_encoder" not in roles and "clip_l" not in roles:
+            missing_keys.append("qwen3_4b_enc")
+
+    elif family_id == "sd35":
+        if "clip_l" not in roles:
+            missing_keys.append("clip_l")
+        if "clip_g" not in roles:
+            missing_keys.append("clip_g")
+        if "t5" not in roles:
+            missing_keys.append("t5_xxl")
+
+    elif family_id in ("wan21", "wan22"):
+        if "vae" not in roles:
+            missing_keys.append("wan_vae")
+        if "t5" not in roles:
+            missing_keys.append("umt5_xxl")
+        if ("i2v" in blob or "flf2v" in blob) and "clip_vision" not in roles:
+            missing_keys.append("clip_vision_h")
+
+    elif family_id == "ltx":
+        if "t5" not in roles and "vlm_encoder" not in roles:
+            missing_keys.append("t5_xxl")
+
+    elif family_id == "hunyuan_video":
+        if "vae" not in roles:
+            missing_keys.append("hunyuan_vae")
+        if "vlm_encoder" not in roles:
+            missing_keys.append("hunyuan_llm_enc")
+        if "clip_l" not in roles:
+            missing_keys.append("clip_l")
+
+    elif family_id == "ace_step":
+        if "vae" not in roles and "audio_codec" not in roles:
+            missing_keys.append("ace_step_vae")
+        if "text_embedding" not in roles and "vlm_encoder" not in roles and "t5" not in roles:
+            missing_keys.append("ace_step_emb")
+
+    elif family_id == "yue2":
+        if "vae" not in roles and "audio_codec" not in roles:
+            missing_keys.append("yue2_vae")
+
+    elif family_id in ("heartmula", "levo2", "minimax_music"):
+        if "audio_codec" not in roles and "vae" not in roles and len(non_cfg) == 1:
+            missing_keys.append("music_codec")
+
+    out = []
+    for key in missing_keys:
+        spec = COMPANION_VARIATIONS.get(key)
+        if spec:
+            out.append({
+                "key": key,
+                "role_label": spec["role_label"],
+                "desc_en": spec["desc_en"],
+                "variations": list(spec["variations"]),
+            })
+    return out
+
+
+def analyze_media_bundle(
+    folder_path: str,
+    files_with_sizes: list,
+    category: str,
+    publisher: str = "",
+    model_folder: str = "",
+    is_single_root_file: bool = False
+) -> dict:
+    """
+    Müzik, Görsel veya Video kategorisindeki bir model klasörünü tek bir paket (bundle) olarak analiz eder.
+    """
+    classified = [classify_media_file(str(fp), sz, category) for fp, sz in files_with_sizes]
+
+    # Parçalı dosyaları (-00001-of-00004) temiz grupla ama hepsini boyuta dahil et
+    total_bytes = sum(f["size_bytes"] for f in classified)
+
+    # Öncelikli ana dosyayı bul (Stüdyoda Aç için)
+    prim_cands = [f for f in classified if f["is_primary"]]
+    if prim_cands:
+        prim_cands.sort(key=lambda x: (x["format"] != "CMF", -x["size_bytes"]))
+        primary_file = prim_cands[0]
+    else:
+        classified.sort(key=lambda x: -x["size_bytes"])
+        primary_file = classified[0]
+
+    # Format listesi (belirgin ve tekil, öncelik sırasıyla)
+    fmt_order = ("CMF", "GGUF", "SafeTensors", "ONNX", "PyTorch", "BIN", "CKPT")
+    found_fmts = {f["format"] for f in classified if f["role_key"] != "config"}
+    formats = [x for x in fmt_order if x in found_fmts] or [primary_file["format"]]
+
+    generic_dirs = {"photo", "video", "music", "music_tts", "models", "diffusion_models", "checkpoints", "unet", "gguf", "safetensors", "weights"}
+    raw_folder_name = model_folder or Path(folder_path).name
+    clean_primary_stem = re.sub(r"-\d{4,5}-of-\d{4,5}$", "", Path(primary_file["path"]).stem, flags=re.IGNORECASE)
+    if is_single_root_file or not raw_folder_name or raw_folder_name.lower() in generic_dirs:
+        display_name = clean_primary_stem
+    else:
+        display_name = raw_folder_name
+    fnames = [f["filename"] for f in classified]
+    family_name, engine_hint, family_id = detect_media_family(display_name, fnames, category)
+
+    incompatible_files = []
+    for fi in classified:
+        ok_c, reason_c = validate_companion_compatibility(family_id, category, fi, folder_name=display_name)
+        fi["compatible"] = ok_c
+        fi["compat_reason"] = reason_c
+        if not ok_c:
+            incompatible_files.append(fi)
+
+    missing = _compute_missing_components(family_id, category, classified, display_name)
+
+    # Dosyaları role göre düzenli sırala: Ana -> VAE -> Text Encoder -> Codec -> LoRA -> Config
+    role_rank = {
+        "cmf_all": 0, "main_dit": 1, "main_music": 1, "main": 1,
+        "music_lm": 2, "vae": 3, "audio_codec": 3, "t5": 4, "vlm_encoder": 4,
+        "clip_l": 5, "clip_g": 5, "clip_vision": 6, "controlnet": 7, "lora": 8, "upscaler": 9, "config": 10
+    }
+    classified.sort(key=lambda x: (not x.get("compatible", True), role_rank.get(x["role_key"], 99), -x["size_bytes"], x["filename"].lower()))
+
+    # Muhtemel HF repo tahmini (publisher/model_folder)
+    guessed_repo = f"{publisher}/{model_folder}" if (publisher and model_folder) else ""
+
+    return {
+        "is_bundle": True,
+        "name": display_name,
+        "publisher": publisher,
+        "model_folder": model_folder,
+        "guessed_repo": guessed_repo,
+        "folder_path": str(folder_path),
+        "path": primary_file["path"],
+        "primary_filename": primary_file["filename"],
+        "category": category,
+        "format": primary_file["format"],
+        "formats": formats,
+        "quant": primary_file.get("quant") or primary_file["format"],
+        "family": family_name,
+        "family_id": family_id,
+        "engine_hint": engine_hint,
+        "size": format_size_bytes(total_bytes),
+        "size_bytes": total_bytes,
+        "file_count": len(classified),
+        "files": classified,
+        "missing_components": missing,
+        "missing_count": len(missing),
+        "incompatible_files": incompatible_files,
+        "incompatible_count": len(incompatible_files),
+        "is_ready": len(missing) == 0,
+    }
+
+
+class HFBundleCompanionWorker(QThread):
+    """Klasörün olası HF deposunu veya bileşen aramasını canlı tarayıp indirilebilir ek dosyaları getirir."""
+    companions_ready = pyqtSignal(str, list, str)  # (folder_path, list_of_variations, err)
+
+    def __init__(self, folder_path: str, guessed_repo: str, search_hint: str, existing_names: set, parent=None):
+        super().__init__(parent)
+        self.folder_path = folder_path
+        self.guessed_repo = guessed_repo
+        self.search_hint = search_hint
+        self.existing_names = {n.lower() for n in existing_names}
+
+    def run(self):
+        headers = get_hf_headers()
+        sess = requests.Session()
+        results = []
+        target_repos = []
+
+        try:
+            # 1) Önce klasör publisher/model_folder olarak HF'de birebir var mı kontrol et
+            if self.guessed_repo and "/" in self.guessed_repo:
+                r = sess.get(f"{HF_API}/models/{self.guessed_repo}/tree/main", params={"recursive": "true"}, headers=headers, timeout=14)
+                if r.status_code == 200 and isinstance(r.json(), list):
+                    target_repos.append((self.guessed_repo, r.json()))
+
+            # 2) Birebir depo bulunamadıysa model adıyla en alakalı ilk 2 HF deposunu bul
+            if not target_repos and self.search_hint:
+                r_s = sess.get(
+                    f"{HF_API}/models",
+                    params={"search": self.search_hint, "sort": "downloads", "direction": "-1", "limit": "4"},
+                    headers=headers,
+                    timeout=14
+                )
+                if r_s.status_code == 200 and isinstance(r_s.json(), list):
+                    for item in r_s.json()[:2]:
+                        rid = item.get("id") or item.get("modelId")
+                        if not rid:
+                            continue
+                        rt = sess.get(f"{HF_API}/models/{rid}/tree/main", params={"recursive": "true"}, headers=headers, timeout=14)
+                        if rt.status_code == 200 and isinstance(rt.json(), list):
+                            target_repos.append((rid, rt.json()))
+
+            valid_exts = (".gguf", ".safetensors", ".onnx", ".cmf", ".pt", ".pth")
+            for rid, tree in target_repos:
+                for entry in tree:
+                    if not isinstance(entry, dict) or entry.get("type") != "file":
+                        continue
+                    rpath = str(entry.get("path") or "")
+                    fname = os.path.basename(rpath)
+                    low = fname.lower()
+                    if not any(low.endswith(e) for e in valid_exts):
+                        continue
+                    if low in self.existing_names:
+                        continue
+                    lfs = entry.get("lfs") if isinstance(entry.get("lfs"), dict) else {}
+                    sz = int(lfs.get("size") or entry.get("size") or 0)
+                    ext = Path(fname).suffix.lower()
+                    fmt = FORMAT_MAP.get(ext, ext.lstrip(".").upper())
+                    q = infer_quant_from_name(fname) or fmt
+                    results.append({
+                        "label": f"{fname}  ({rid})",
+                        "quant": q,
+                        "format": fmt,
+                        "size": format_size_bytes(sz) if sz > 0 else "—",
+                        "size_bytes": sz,
+                        "repo_id": rid,
+                        "rpath": rpath,
+                    })
+
+            results.sort(key=lambda x: (x["size_bytes"] == 0, x["size_bytes"]))
+            self.companions_ready.emit(self.folder_path, results[:25], "")
+        except Exception as e:
+            self.companions_ready.emit(self.folder_path, [], str(e))

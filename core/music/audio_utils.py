@@ -1,0 +1,240 @@
+import os
+import math
+import wave
+import array
+import shutil
+import subprocess
+from pathlib import Path
+from core.config_manager import ConfigManager
+
+DEFAULT_MUSIC_OUTPUT_DIR = Path(os.path.expanduser("~/Music/LinuxAIStudio"))
+WAVEFORM_BARS = 240
+
+
+def get_music_output_dir() -> Path:
+    custom = ConfigManager().get("music_output_dir", "")
+    out = Path(custom) if custom else DEFAULT_MUSIC_OUTPUT_DIR
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
+def _normalize_waveform_bins(vals: list) -> list:
+    if not vals:
+        return [0.15] * WAVEFORM_BARS
+    s = sorted(vals)
+    ref = s[min(len(s) - 1, int(len(s) * 0.97))] or max(s) or 1.0
+    out = []
+    for v in vals:
+        r = min(1.0, max(0.0, v / ref))
+        shaped = 0.06 + 0.94 * (r ** 1.15)
+        out.append(round(shaped, 3))
+    return out
+
+
+def extract_waveform_and_duration(audio_path: str, num_bars: int = WAVEFORM_BARS) -> tuple:
+    """Yüksek çözünürlüklü (240 çubuk) dinamik RMS+Peak harmanlı dalga formu ve gerçek süre döndürür."""
+    if not audio_path or not os.path.isfile(audio_path):
+        return [0.18] * num_bars, 0.0
+
+    ext = Path(audio_path).suffix.lower()
+    duration_sec = 0.0
+
+    if ext == ".wav":
+        try:
+            with wave.open(audio_path, "rb") as wf:
+                nch = max(1, wf.getnchannels())
+                sw = wf.getsampwidth()
+                fr = wf.getframerate() or 44100
+                nframes = wf.getnframes()
+                duration_sec = nframes / float(fr)
+                if sw == 2 and nframes >= num_bars:
+                    seg_frames = nframes // num_bars
+                    sample_frames = min(seg_frames, 3072)
+                    bins = []
+                    for i in range(num_bars):
+                        wf.setpos(i * seg_frames)
+                        raw = wf.readframes(sample_frames)
+                        if not raw:
+                            bins.append(0.0)
+                            continue
+                        arr = array.array("h")
+                        arr.frombytes(raw[: len(raw) - (len(raw) % 2)])
+                        mono = arr[::nch]
+                        if not mono:
+                            bins.append(0.0)
+                            continue
+                        sq_sum = 0.0
+                        peak = 0
+                        for x in mono:
+                            ax = -x if x < 0 else x
+                            if ax > peak:
+                                peak = ax
+                            sq_sum += ax * ax
+                        rms = math.sqrt(sq_sum / len(mono)) / 32768.0
+                        pk = peak / 32768.0
+                        bins.append(0.62 * rms + 0.38 * pk)
+                    return _normalize_waveform_bins(bins), round(duration_sec, 2)
+        except Exception:
+            pass
+
+    if shutil.which("ffmpeg"):
+        try:
+            cmd = ["ffmpeg", "-v", "error", "-i", audio_path, "-ac", "1", "-ar", "4000", "-f", "s16le", "-"]
+            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=14)
+            if len(out) >= num_bars * 2:
+                arr = array.array("h")
+                arr.frombytes(out[: len(out) - (len(out) % 2)])
+                if duration_sec <= 0.0:
+                    duration_sec = len(arr) / 4000.0
+                bin_sz = max(1, len(arr) // num_bars)
+                bins = []
+                for i in range(num_bars):
+                    seg = arr[i * bin_sz : (i + 1) * bin_sz]
+                    if not seg:
+                        bins.append(0.0)
+                        continue
+                    sq_sum = 0.0
+                    peak = 0
+                    for x in seg:
+                        ax = -x if x < 0 else x
+                        if ax > peak:
+                            peak = ax
+                        sq_sum += ax * ax
+                    rms = math.sqrt(sq_sum / len(seg)) / 32768.0
+                    pk = peak / 32768.0
+                    bins.append(0.62 * rms + 0.38 * pk)
+                return _normalize_waveform_bins(bins), round(duration_sec, 2)
+        except Exception:
+            pass
+
+    seed_val = sum(ord(c) for c in os.path.basename(audio_path))
+    fallback = [round(0.14 + 0.72 * abs(math.sin((i * 0.19) + seed_val) * math.cos(i * 0.07)), 3) for i in range(num_bars)]
+    return fallback, round(duration_sec, 2)
+
+
+def export_audio_format(src_path: str, dst_path: str, target_fmt: str, normalize: bool = False) -> tuple:
+    """Ses dosyasını WAV, MP3 (320k), Mastered MP3 (-14 LUFS), OGG (Vorbis) veya FLAC olarak dışa aktarır."""
+    fmt = target_fmt.lower().strip().lstrip(".")
+    if not src_path or not os.path.isfile(src_path):
+        return False, "Kaynak ses dosyası bulunamadı."
+
+    src_ext = Path(src_path).suffix.lower().lstrip(".")
+    if src_ext == fmt and not normalize:
+        try:
+            shutil.copy2(src_path, dst_path)
+            return True, f"{fmt.upper()} olarak kaydedildi: {Path(dst_path).name}"
+        except Exception as e:
+            return False, str(e)
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return False, "Dönüştürme / mastering için sistemde 'ffmpeg' kurulu olmalıdır (sudo apt install ffmpeg)."
+
+    cmd = [ffmpeg_bin, "-y", "-v", "error", "-i", src_path]
+    if normalize:
+        cmd.extend(["-af", "loudnorm=I=-14:TP=-1.0:LRA=11"])
+    if fmt == "mp3":
+        cmd.extend(["-codec:a", "libmp3lame", "-b:a", "320k"])
+    elif fmt == "ogg":
+        cmd.extend(["-codec:a", "libvorbis", "-q:a", "9"])
+    elif fmt == "flac":
+        cmd.extend(["-codec:a", "flac", "-compression_level", "5"])
+    else:
+        cmd.extend(["-codec:a", "pcm_s16le"])
+    cmd.append(dst_path)
+
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+        if proc.returncode == 0 and os.path.isfile(dst_path):
+            tag = f"{fmt.upper()} Mastered (-14 LUFS)" if normalize else fmt.upper()
+            return True, f"{tag} olarak dışa aktarıldı: {Path(dst_path).name}"
+        return False, f"ffmpeg hatası: {(proc.stderr or '').strip()[:200]}"
+    except Exception as e:
+        return False, str(e)
+
+
+def eliminate_mid_track_silent_gaps(audio_path: str, max_silence_sec: float = 2.8, silence_db: float = -54.0, crossfade_sec: float = 0.30) -> bool:
+    """
+    Parça ortasında oluşan uzun ölü dijital sessizlikleri (-54 dB altı) tespit edip
+    giriş/çıkışa dokunmadan crossfade ile temizce birleştirir (WAV 16-bit doğrudan işlenir).
+    """
+    if not audio_path or not os.path.isfile(audio_path):
+        return False
+    if Path(audio_path).suffix.lower() != ".wav":
+        return False
+    try:
+        import numpy as np
+        with wave.open(audio_path, "rb") as wf:
+            n_ch = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            sr = wf.getframerate()
+            n_frames = wf.getnframes()
+            raw_bytes = wf.readframes(n_frames)
+
+        if sampwidth != 2 or n_frames < sr * 6:
+            return False
+
+        pcm = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32).reshape((-1, n_ch))
+        total_frames = pcm.shape[0]
+        win_frames = max(256, int(sr * 0.05))
+        n_wins = total_frames // win_frames
+        if n_wins < 40:
+            return False
+
+        trimmed = pcm[:n_wins * win_frames].reshape((n_wins, win_frames, n_ch))
+        rms_per_win = np.sqrt(np.mean(trimmed ** 2, axis=(1, 2)))
+        thresh_amp = 32768.0 * (10.0 ** (silence_db / 20.0))
+        is_silent = rms_per_win < thresh_amp
+
+        min_silent_wins = max(10, int(max_silence_sec / 0.05))
+        intro_guard = int(2.0 / 0.05)
+        outro_guard = max(intro_guard + 1, n_wins - int(2.5 / 0.05))
+
+        gaps = []
+        i = intro_guard
+        while i < outro_guard:
+            if is_silent[i]:
+                j = i
+                while j < outro_guard and is_silent[j]:
+                    j += 1
+                if (j - i) >= min_silent_wins:
+                    gaps.append((i, j))
+                i = j
+            else:
+                i += 1
+        if not gaps:
+            return False
+
+        keep_pad = int(sr * 0.14)
+        cf_frames = max(64, int(sr * crossfade_sec))
+        segments = []
+        cursor = 0
+        for gs, ge in gaps:
+            cut_s = min(total_frames, gs * win_frames + keep_pad)
+            cut_e = max(cut_s, ge * win_frames - keep_pad)
+            if cut_e > cut_s + cf_frames:
+                segments.append(pcm[cursor:cut_s])
+                cursor = cut_e
+        segments.append(pcm[cursor:])
+        if len(segments) <= 1:
+            return False
+
+        out_arr = segments[0]
+        for nxt in segments[1:]:
+            if len(out_arr) > cf_frames and len(nxt) > cf_frames:
+                fo = np.linspace(1.0, 0.0, cf_frames, dtype=np.float32)[:, None]
+                fi = np.linspace(0.0, 1.0, cf_frames, dtype=np.float32)[:, None]
+                blended = out_arr[-cf_frames:] * fo + nxt[:cf_frames] * fi
+                out_arr = np.vstack([out_arr[:-cf_frames], blended, nxt[cf_frames:]])
+            else:
+                out_arr = np.vstack([out_arr, nxt])
+
+        out_pcm16 = np.clip(out_arr, -32767, 32767).astype(np.int16)
+        with wave.open(audio_path, "wb") as wf_out:
+            wf_out.setnchannels(n_ch)
+            wf_out.setsampwidth(2)
+            wf_out.setframerate(sr)
+            wf_out.writeframes(out_pcm16.tobytes())
+        return True
+    except Exception:
+        return False

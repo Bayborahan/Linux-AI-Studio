@@ -1,0 +1,109 @@
+import os
+import json
+from pathlib import Path
+
+DEFAULT_CONFIG_PATH = os.path.expanduser("~/.config/linux_ai_studio/config.json")
+
+DEFAULT_FONT_SIZES = {
+    "ui": 13,
+    "sidebar": 13,
+    "chat": 14,
+    "models": 13,
+    "terminal": 12
+}
+
+class ConfigManager:
+    _instance = None
+
+    def __new__(cls):
+        if cls._instance is None:
+            cls._instance = super(ConfigManager, cls).__new__(cls)
+            cls._instance._init()
+        return cls._instance
+
+    def _init(self):
+        self.config_file = Path(DEFAULT_CONFIG_PATH)
+        self.config_file.parent.mkdir(parents=True, exist_ok=True)
+        self.default_models_base = self._get_default_documents_path()
+        self.data = self._get_defaults()
+        self.load()
+
+    def _get_default_documents_path(self) -> str:
+        docs = os.path.expanduser("~/Documents")
+        if not os.path.exists(docs):
+            tr_docs = os.path.expanduser("~/Belgeler")
+            if os.path.exists(tr_docs):
+                docs = tr_docs
+        base = os.path.join(docs, "LinuxAIStudio", "Models")
+        for sub in ["LLM", "Photo", "Video", "Music_TTS", "Cortiq"]:
+            os.makedirs(os.path.join(base, sub), exist_ok=True)
+        return base
+
+    def _get_defaults(self):
+        base = self.default_models_base
+        return {
+            "language": "auto",
+            "theme": "auto",
+            "font_sizes": dict(DEFAULT_FONT_SIZES),
+            "minimize_to_tray": True,
+            "paths": {
+                "llm": os.path.join(base, "LLM"),
+                "photo": os.path.join(base, "Photo"),
+                "video": os.path.join(base, "Video"),
+                "music": os.path.join(base, "Music_TTS"),
+                "cortiq": os.path.join(base, "Cortiq")
+            },
+            "hardware_allocation": {}
+        }
+
+    def _deep_merge(self, base: dict, override: dict):
+        for k, v in override.items():
+            if isinstance(v, dict) and isinstance(base.get(k), dict):
+                self._deep_merge(base[k], v)
+            else:
+                base[k] = v
+
+    def load(self):
+        if self.config_file.exists():
+            try:
+                with open(self.config_file, "r", encoding="utf-8") as f:
+                    saved = json.load(f)
+                    if isinstance(saved, dict):
+                        # Eski tekil font_size ayarını yeni bölgesel yapıya taşı
+                        if "font_size" in saved and "font_sizes" not in saved:
+                            old_sz = int(saved["font_size"])
+                            saved["font_sizes"] = {
+                                "ui": old_sz,
+                                "sidebar": old_sz,
+                                "chat": old_sz,
+                                "models": old_sz,
+                                "terminal": max(old_sz - 1, 10)
+                            }
+                        self._deep_merge(self.data, saved)
+            except Exception as e:
+                print(f"[!] Yapılandırma yüklenirken hata: {e}")
+        else:
+            self.save()
+
+    def save(self):
+        try:
+            with open(self.config_file, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, indent=2, ensure_ascii=False)
+        except Exception as e:
+            print(f"[!] Yapılandırma kaydedilirken hata: {e}")
+
+    def get(self, key, default=None):
+        return self.data.get(key, default)
+
+    def get_font_sizes(self) -> dict:
+        fs = dict(DEFAULT_FONT_SIZES)
+        saved = self.data.get("font_sizes", {})
+        if isinstance(saved, dict):
+            for k in fs:
+                if k in saved:
+                    fs[k] = int(saved[k])
+        return fs
+
+    def set(self, key, value):
+        self.data[key] = value
+        self.save()

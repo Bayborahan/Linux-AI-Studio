@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Linux AI Studio
+Comment=Local AI Workspace for LLM, Music, Photo, and Video Generation
+Exec=/opt/linux-ai-studio/run.sh
+Icon=linux-ai-studio
+Terminal=false
+Type=Application
+Categories=Development;Science;AudioVideo;Graphics;Utility;
+StartupWMClass=linux-ai-studio
+Keywords=AI;LLM;Flux;Music;Video;Cortiq;Local;

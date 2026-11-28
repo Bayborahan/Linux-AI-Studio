@@ -1,0 +1,863 @@
+import os
+import sys
+import json
+import stat
+import shutil
+import tarfile
+import zipfile
+import tempfile
+import subprocess
+from pathlib import Path
+import requests
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def get_engines_root() -> Path:
+    """Yazılabilir motor kök dizini: geliştirme klasöründe ./engines, /opt kurulumunda ~/.local/share/linux-ai-studio/engines."""
+    local_eng = PROJECT_ROOT / "engines"
+    if os.access(PROJECT_ROOT, os.W_OK) or (local_eng.is_dir() and os.access(local_eng, os.W_OK)):
+        return local_eng
+    user_eng = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")) / "linux-ai-studio" / "engines"
+    user_eng.mkdir(parents=True, exist_ok=True)
+    return user_eng
+
+
+def get_versions_file() -> Path:
+    """Yazılabilir motor sürüm kayıt dosyası."""
+    if os.access(PROJECT_ROOT, os.W_OK):
+        return PROJECT_ROOT / "config" / "engine_versions.json"
+    cfg_dir = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "linux_ai_studio"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    return cfg_dir / "engine_versions.json"
+
+
+def get_music_repos_file() -> Path:
+    """Müzik motoru depo şablon dosyası (önce paket içi şablon, sonra kullanıcı dizini)."""
+    bundled = PROJECT_ROOT / "engines" / "Music_TTS" / "repos.json"
+    if bundled.is_file():
+        return bundled
+    return get_engines_root() / "Music_TTS" / "repos.json"
+
+
+ENGINES_ROOT = get_engines_root()
+VERSIONS_FILE = get_versions_file()
+MUSIC_REPOS_FILE = get_music_repos_file()
+
+ALL_BACKENDS = ("cpu", "vulkan", "cuda")
+
+
+def _sub_check_paths(base_rel: str, bins: tuple) -> list:
+    paths = []
+    for b in ("vulkan", "cuda", "cpu"):
+        for bn in bins:
+            paths.append(f"{base_rel}/{b}/{bn}")
+    return paths
+
+
+ENGINES_CATALOG = {
+    "llama_cpp": {
+        "name": "llama.cpp (LLM — CPU / Vulkan / CUDA)",
+        "desc": "ggml-org/llama.cpp yerel C++ ikilileri (llama-server, llama-cli + libggml*.so).",
+        "repo": "ggml-org/llama.cpp",
+        "kind": "llama_release",
+        "check_any": _sub_check_paths("engines/LLM", ("llama-server",))
+    },
+    "sd_cpp": {
+        "name": "stable-diffusion.cpp (Görsel — CPU / Vulkan / CUDA)",
+        "desc": "leejet/stable-diffusion.cpp yerel C++ ikilileri (Flux, Qwen-Image, Z-Image, SDXL).",
+        "repo": "leejet/stable-diffusion.cpp",
+        "kind": "sd_release",
+        "check_any": _sub_check_paths("engines/Photo", ("sd-cli", "sd"))
+    },
+    "video_sd": {
+        "name": "sd.cpp Video Engine (Wan 2.1/2.2, LTX-2.3/2.5, HunyuanVideo 1.5, MiniMax-H3)",
+        "desc": "leejet/stable-diffusion.cpp çoklu backend video motoru (T2V, I2V, VACE, Upscale).",
+        "repo": "leejet/stable-diffusion.cpp",
+        "kind": "video_sd_release",
+        "target_dir": "engines/Video/sd_video",
+        "check_any": _sub_check_paths("engines/Video/sd_video", ("sd-cli", "sd"))
+    },
+    "video_ltx": {
+        "name": "ltx.cpp Native (LTX-Video 2.3 GGML / Audio+Video)",
+        "desc": "audiohacking/ltx.cpp — Saf C++17 LTX-2.3 T2V, I2V, Keyframe & AV motoru (CPU/Vulkan/CUDA).",
+        "repo": "audiohacking/ltx.cpp",
+        "kind": "video_ltx_cmake",
+        "target_dir": "engines/Video/ltx_cpp",
+        "check_any": _sub_check_paths("engines/Video/ltx_cpp", ("ltx-generate", "ltx-cli", "ltx"))
+    },
+    "cortiq": {
+        "name": "Cortiq CMF Runtime (infosave2007/cmf — Tek Dosya Multimodal)",
+        "desc": "Tek .cmf dosyasıyla LLM, Görsel ve Video çalıştıran bağımsız Rust ikilisi.",
+        "repo": "infosave2007/cmf",
+        "kind": "cortiq_release",
+        "check_any": ["engines/Cortiq/cortiq"]
+    },
+    "ace_step": {
+        "name": "ACE-Step 1.5 Native (CPU / Vulkan / CUDA)",
+        "desc": "ServeurpersoCom/acestep.cpp — Saf C++/GGML (ace-server, ace-synth, ace-lm).",
+        "repo": "ServeurpersoCom/acestep.cpp",
+        "kind": "native_music",
+        "target_dir": "engines/Music_TTS/ace_step",
+        "check_any": _sub_check_paths("engines/Music_TTS/ace_step", ("ace-server", "ace-synth", "ace-lm"))
+    },
+    "yue2": {
+        "name": "YuE 2 Native (CPU / Vulkan / CUDA)",
+        "desc": "ServeurpersoCom/yue2.cpp — Saf C++/GGML (yue-server, yue-synth, yue-plan).",
+        "repo": "ServeurpersoCom/yue2.cpp",
+        "kind": "native_music",
+        "target_dir": "engines/Music_TTS/yue2",
+        "check_any": _sub_check_paths("engines/Music_TTS/yue2", ("yue-server", "yue-synth", "yue-plan"))
+    },
+    "minimax_music": {
+        "name": "MiniMax Music 3 Native (CPU / Vulkan / CUDA)",
+        "desc": "ServeurpersoCom/minimaxmusic.cpp — Saf C++/GGML (mm-server, mm-synth).",
+        "repo": "ServeurpersoCom/minimaxmusic.cpp",
+        "kind": "native_music",
+        "target_dir": "engines/Music_TTS/minimax_music",
+        "check_any": _sub_check_paths("engines/Music_TTS/minimax_music", ("mm-server", "mm-synth"))
+    },
+    "levo2": {
+        "name": "LeVo 2 Native (CPU / Vulkan / CUDA)",
+        "desc": "ckadirt/LeVo2.cpp — Saf C++/GGML (levo-cantor, levo-cli, levo-render).",
+        "repo": "ckadirt/LeVo2.cpp",
+        "kind": "native_music",
+        "target_dir": "engines/Music_TTS/levo2",
+        "check_any": _sub_check_paths("engines/Music_TTS/levo2", ("levo-cantor", "levo-cli", "levo-render"))
+    },
+    "heartmula": {
+        "name": "audio.cpp & HeartMuLa Native (CPU / Vulkan / CUDA)",
+        "desc": "0xShug0/audio.cpp — HeartMuLa 3B + 100+ TTS/STT/Müzik C++/GGML motoru.",
+        "repo": "0xShug0/audio.cpp",
+        "kind": "native_music",
+        "target_dir": "engines/Music_TTS/heartmula",
+        "check_any": _sub_check_paths("engines/Music_TTS/heartmula", ("audiocpp_cli", "mula-cli"))
+    }
+}
+
+MUSIC_ENGINE_IDS = ("ace_step", "yue2", "minimax_music", "levo2", "heartmula")
+VIDEO_ENGINE_IDS = ("video_sd", "video_ltx")
+
+
+def _gh_headers():
+    h = {"Accept": "application/vnd.github+json", "User-Agent": "Linux-AI-Studio"}
+    tok = os.environ.get("GITHUB_TOKEN")
+    if tok:
+        h["Authorization"] = f"Bearer {tok}"
+    return h
+
+
+def load_saved_versions() -> dict:
+    if VERSIONS_FILE.exists():
+        try:
+            return json.loads(VERSIONS_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def save_engine_version(eng_id: str, tag: str, extra: dict = None):
+    VERSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    data = load_saved_versions()
+    entry = {"version": tag}
+    if extra:
+        entry.update(extra)
+    data[eng_id] = entry
+    VERSIONS_FILE.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def is_engine_installed(eng_id: str) -> bool:
+    meta = ENGINES_CATALOG.get(eng_id)
+    if not meta:
+        return False
+    eng_root = get_engines_root()
+    for rel in meta.get("check_any", []):
+        sub = rel[8:] if rel.startswith("engines/") else rel
+        if (eng_root / sub).is_file() or (PROJECT_ROOT / rel).is_file():
+            return True
+    return False
+
+
+def has_any_engine_installed() -> bool:
+    return any(is_engine_installed(eid) for eid in ENGINES_CATALOG)
+
+
+def infer_required_engines_for_model(category: str, repo_id: str = "", file_name: str = "", file_format: str = "") -> list:
+    """İndirilen veya seçilen bir model dosyasının çalışması için gereken yerel motor kimliklerini döndürür."""
+    fmt = (file_format or "").strip().upper()
+    fn = (file_name or "").strip().lower()
+    cat = (category or "").strip().lower()
+    blob = f"{repo_id} {file_name}".lower()
+
+    if fmt == "CMF" or fn.endswith(".cmf"):
+        return ["cortiq"]
+    if cat == "llm":
+        return ["llama_cpp"]
+    if cat == "photo":
+        return ["sd_cpp"]
+    if cat == "video":
+        return ["video_sd"]
+    if cat == "music":
+        if any(k in blob for k in ("ace-step", "acestep", "ace_step")):
+            return ["ace_step"]
+        if any(k in blob for k in ("yue2", "yue-", "yue_", "sheetsage")):
+            return ["yue2"]
+        if any(k in blob for k in ("minimax-music", "minimaxmusic", "minimax_music")):
+            return ["minimax_music"]
+        if any(k in blob for k in ("levo2", "levo-", "levo_", "songgeneration")):
+            return ["levo2"]
+        if any(k in blob for k in ("heartmula", "mulacover", "mula-", "kokoro", "whisper", "tts")):
+            return ["heartmula"]
+        return []
+    return []
+
+
+def get_missing_engines_for_task(task: dict) -> list:
+    """Tamamlanan bir HF indirme görevi için sistemde eksik olan motorları listeler."""
+    if not isinstance(task, dict):
+        return []
+    req = infer_required_engines_for_model(
+        category=task.get("category", ""),
+        repo_id=task.get("repo_id", ""),
+        file_name=task.get("display_name", ""),
+        file_format=task.get("format", ""),
+    )
+    return [eid for eid in req if not is_engine_installed(eid)]
+
+
+def get_installed_version(eng_id: str) -> str:
+    if not is_engine_installed(eng_id):
+        return ""
+    entry = load_saved_versions().get(eng_id, {})
+    ver = entry.get("version") or "Native Bin ✓"
+    backends = entry.get("backends")
+    if backends:
+        return f"{ver} [{', '.join(backends)}]"
+    return ver
+
+
+def get_raw_installed_version(eng_id: str) -> str:
+    if not is_engine_installed(eng_id):
+        return ""
+    return load_saved_versions().get(eng_id, {}).get("version", "")
+
+
+def fetch_latest_remote_version(repo: str) -> str:
+    if not repo:
+        return "Yerel"
+    try:
+        r = requests.get(f"https://api.github.com/repos/{repo}/releases/latest", headers=_gh_headers(), timeout=6)
+        if r.status_code == 200:
+            return r.json().get("tag_name") or "latest"
+        for branch in ("master", "main"):
+            r2 = requests.get(f"https://api.github.com/repos/{repo}/commits/{branch}", headers=_gh_headers(), timeout=6)
+            if r2.status_code == 200:
+                return r2.json().get("sha", "")[:7]
+    except Exception:
+        pass
+    return "Erişilemedi"
+
+
+def _download_file(url: str, dest: Path, log_cb):
+    log_cb(f"  ↓ İndiriliyor: {url}")
+    with requests.get(url, headers=_gh_headers(), stream=True, timeout=120) as r:
+        r.raise_for_status()
+        total = int(r.headers.get("content-length", 0))
+        done = 0
+        last_pct = -1
+        with open(dest, "wb") as f:
+            for chunk in r.iter_content(chunk_size=1024 * 256):
+                if chunk:
+                    f.write(chunk)
+                    done += len(chunk)
+                    if total > 0:
+                        pct = int(done * 100 / total)
+                        if pct >= last_pct + 20 or pct == 100:
+                            log_cb(f"    ... %{pct} ({done // (1024*1024)} / {total // (1024*1024)} MB)")
+                            last_pct = pct
+
+
+def _extract_archive(archive_path: Path, out_dir: Path):
+    name = archive_path.name.lower()
+    if name.endswith(".zip"):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            zf.extractall(out_dir)
+    elif name.endswith((".tar.gz", ".tgz", ".tar.xz")):
+        with tarfile.open(archive_path, "r:*") as tf:
+            tf.extractall(out_dir)
+    else:
+        shutil.copy2(archive_path, out_dir / archive_path.name)
+
+
+def _is_linux_x64_archive(name: str) -> bool:
+    n = name.lower()
+    if any(bad in n for bad in ("win", "macos", "osx", "darwin", "android", "arm64", "aarch64", "s390x", "ppc64", "sha256", "sig", "xcframework", "cudart")):
+        return False
+    if not any(ok in n for ok in ("ubuntu", "linux", "debian")):
+        return False
+    if not any(arch in n for arch in ("x64", "x86_64", "amd64")):
+        return False
+    return n.endswith((".tar.gz", ".tgz", ".zip", ".tar.xz"))
+
+
+def _is_elf_or_script(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    try:
+        with open(path, "rb") as f:
+            magic = f.read(4)
+        return magic == b"\x7fELF" or magic.startswith(b"#!")
+    except Exception:
+        return False
+
+
+def _flatten_binaries(extracted_dir: Path, target_dir: Path, keep_names: tuple):
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for old in target_dir.iterdir():
+        if old.is_file() or old.is_symlink():
+            old.unlink()
+        elif old.is_dir():
+            shutil.rmtree(old)
+
+    copied = 0
+    for root, _, files in os.walk(extracted_dir):
+        if "CMakeFiles" in Path(root).parts:
+            continue
+        for fname in files:
+            src = Path(root) / fname
+            low = fname.lower()
+            is_so = ".so" in low and not low.endswith((".o", ".a", ".cmake"))
+            is_target_bin = (
+                any(low == k or low.startswith(k) for k in keep_names)
+                and not low.endswith((".c", ".cc", ".cpp", ".h", ".hpp", ".o", ".a", ".cmake", ".txt", ".md", ".json", ".py"))
+                and _is_elf_or_script(src)
+            )
+            if is_so or is_target_bin:
+                dst = target_dir / fname
+                if src.is_symlink():
+                    linkto = os.readlink(src)
+                    if dst.exists() or dst.is_symlink():
+                        dst.unlink()
+                    os.symlink(linkto, dst)
+                else:
+                    shutil.copy2(src, dst)
+                    if is_target_bin:
+                        dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                copied += 1
+    return copied
+
+
+def _check_dir_abi_compatible(target_dir: Path, keep_prefixes: tuple) -> tuple:
+    """İndirilen hazır ikilinin mevcut Linux sisteminin GLIBC/libstdc++ sürümüyle çalışıp çalışmadığını test eder."""
+    cand = None
+    for k in keep_prefixes:
+        p = target_dir / k
+        if p.is_file() and os.access(p, os.X_OK):
+            cand = p
+            break
+    if cand is None:
+        return False, "hedef ikili bulunamadı"
+    try:
+        env = os.environ.copy()
+        env["LD_LIBRARY_PATH"] = f"{target_dir}:{env.get('LD_LIBRARY_PATH', '')}"
+        res = subprocess.run([str(cand), "--help"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=6)
+        out = res.stdout or ""
+        for marker in ("GLIBC_", "GLIBCXX_", "CXXABI_", "cannot open shared object", "not found (required by"):
+            if marker in out:
+                first_err = next((ln.strip() for ln in out.splitlines() if marker in ln), out[:160])
+                return False, first_err
+        return True, "OK"
+    except Exception as e:
+        return False, str(e)
+
+
+def _can_compile_backend(backend: str) -> tuple:
+    b = backend.lower()
+    if not shutil.which("cmake"):
+        return False, "cmake kurulu değil"
+    if b == "cpu":
+        if shutil.which("g++") or shutil.which("clang++"):
+            return True, "OK"
+        return False, "g++/clang++ bulunamadı"
+    if b == "vulkan":
+        has_glslc = bool(shutil.which("glslc") or Path("/usr/bin/glslc").exists())
+        has_hdr = Path("/usr/include/vulkan/vulkan.h").exists()
+        if has_glslc and has_hdr:
+            return True, "OK"
+        return False, "libvulkan-dev veya glslc bulunamadı"
+    if b == "rocm":
+        if Path("/opt/rocm/bin/hipcc").exists() or shutil.which("hipcc"):
+            return True, "OK"
+        return False, "/opt/rocm (ROCm SDK / hipcc) kurulu değil"
+    if b == "cuda":
+        if shutil.which("nvcc") or Path("/usr/local/cuda/bin/nvcc").exists():
+            return True, "OK"
+        return False, "CUDA Toolkit (nvcc) kurulu değil"
+    return False, f"bilinmeyen backend: {b}"
+
+
+def _find_release_assets_by_backend(repo: str, per_page: int = 12) -> dict:
+    found = {}
+    if not repo:
+        return found
+    try:
+        r = requests.get(f"https://api.github.com/repos/{repo}/releases?per_page={per_page}", headers=_gh_headers(), timeout=15)
+        if r.status_code != 200:
+            return found
+        releases = r.json()
+    except Exception:
+        return found
+
+    for rel in releases:
+        tag = rel.get("tag_name", "")
+        for a in rel.get("assets", []):
+            name = a.get("name", "")
+            url = a.get("browser_download_url", "")
+            if not _is_linux_x64_archive(name):
+                continue
+            low = name.lower()
+            if "vulkan" in low and "vulkan" not in found:
+                found["vulkan"] = (tag, name, url)
+            elif any(k in low for k in ("cuda", "cu12", "cu13", "cu11", "cublas")) and "cuda" not in found:
+                found["cuda"] = (tag, name, url)
+            elif not any(x in low for x in ("vulkan", "rocm", "hip", "cuda", "cu11", "cu12", "cu13", "cublas", "sycl", "opencl", "openvino", "musa", "kompute", "rpc")) and "cpu" not in found:
+                found["cpu"] = (tag, name, url)
+        if len(found) >= 4:
+            break
+    return found
+
+
+def _cmake_flags_for_backend(backend: str, eng_id: str = "") -> list:
+    b = backend.lower()
+    flags = ["-DCMAKE_BUILD_TYPE=Release"]
+    if b == "vulkan":
+        flags.append("-DGGML_VULKAN=ON")
+        if eng_id == "heartmula":
+            flags.append("-DENGINE_ENABLE_VULKAN=ON")
+    elif b == "cuda":
+        flags.append("-DGGML_CUDA=ON")
+        if eng_id == "heartmula":
+            flags.append("-DENGINE_ENABLE_CUDA=ON")
+    elif b == "rocm":
+        flags.extend(["-DGGML_HIP=ON", "-DAMDGPU_TARGETS=gfx1030;gfx1032;gfx1100;gfx1103"])
+        rocm_clang = Path("/opt/rocm/llvm/bin/clang")
+        rocm_clangxx = Path("/opt/rocm/llvm/bin/clang++")
+        if rocm_clang.exists() and rocm_clangxx.exists():
+            flags.extend([f"-DCMAKE_C_COMPILER={rocm_clang}", f"-DCMAKE_CXX_COMPILER={rocm_clangxx}"])
+    else:
+        flags.append("-DGGML_NATIVE=ON")
+    return flags
+
+
+def _write_mula_wrapper(backend_dir: Path):
+    if (backend_dir / "audiocpp_cli").is_file():
+        w = backend_dir / "mula-cli"
+        w.write_text(
+            '#!/usr/bin/env bash\n'
+            'DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
+            'export LD_LIBRARY_PATH="$DIR:${LD_LIBRARY_PATH:-}"\n'
+            'exec "$DIR/audiocpp_cli" "$@"\n',
+            encoding="utf-8"
+        )
+        w.chmod(w.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _install_sd_to_base(base_dir: Path, ver_key: str, backends=ALL_BACKENDS, reuse_from: Path = None, log_cb=print):
+    """stable-diffusion.cpp motorlarını hedef klasöre (Photo veya Video/sd_video) kurar."""
+    installed_list = []
+    chosen_tag = load_saved_versions().get("sd_cpp", {}).get("version") if reuse_from else None
+    missing_backends = []
+
+    # Eğer engines/Photo altında zaten kurulu ise hardlink/kopyala ile anında çoğalt (0 saniye, 0 ekstra indirme)
+    if reuse_from and reuse_from.is_dir():
+        for b in backends:
+            src_b = reuse_from / b
+            dst_b = base_dir / b
+            if src_b.is_dir() and any((src_b / n).is_file() for n in ("sd-cli", "sd")):
+                dst_b.mkdir(parents=True, exist_ok=True)
+                for old in dst_b.iterdir():
+                    if old.is_file() or old.is_symlink():
+                        old.unlink()
+                cnt = 0
+                for item in src_b.iterdir():
+                    dst_item = dst_b / item.name
+                    if item.is_symlink():
+                        os.symlink(os.readlink(item), dst_item)
+                    elif item.is_file():
+                        try:
+                            os.link(item, dst_item)
+                        except OSError:
+                            shutil.copy2(item, dst_item)
+                    cnt += 1
+                log_cb(f"  [✓] {ver_key} ({b.upper()}) mevcut Photo motorundan bağlandı ({cnt} dosya -> {dst_b})")
+                installed_list.append(b)
+            else:
+                missing_backends.append(b)
+    else:
+        missing_backends = list(backends)
+
+    if missing_backends:
+        log_cb(f"[+] leejet/stable-diffusion.cpp sürümleri taranıyor ({', '.join(missing_backends)})...")
+        found_assets = _find_release_assets_by_backend("leejet/stable-diffusion.cpp", per_page=15)
+        if "cuda" in missing_backends and "cuda" not in found_assets:
+            log_cb("  [+] Linux CUDA paketi için unslothai/stable-diffusion.cpp taranıyor...")
+            unsloth_assets = _find_release_assets_by_backend("unslothai/stable-diffusion.cpp", per_page=8)
+            if "cuda" in unsloth_assets:
+                found_assets["cuda"] = unsloth_assets["cuda"]
+        for b in missing_backends:
+            target_dir = base_dir / b
+            if b in found_assets:
+                tag, name, url = found_assets[b]
+                chosen_tag = chosen_tag or tag
+                log_cb(f">>> [{ver_key} / {b.upper()}] {tag} -> {name}")
+                with tempfile.TemporaryDirectory(prefix=f"sd_{b}_") as tmp:
+                    arch = Path(tmp) / name
+                    _download_file(url, arch, log_cb)
+                    ext_dir = Path(tmp) / "ext"
+                    ext_dir.mkdir()
+                    _extract_archive(arch, ext_dir)
+                    count = _flatten_binaries(ext_dir, target_dir, ("sd-cli", "sd-server", "sd"))
+                    abi_ok, abi_msg = _check_dir_abi_compatible(target_dir, ("sd-cli", "sd"))
+                    if abi_ok:
+                        log_cb(f"  [✓] {ver_key} ({b.upper()}) kuruldu ({count} dosya -> {target_dir})")
+                        installed_list.append(b)
+                    else:
+                        log_cb(f"  [!] Hazır {ver_key} ({b.upper()}) GLIBC uyumsuz ({abi_msg}) -> yerel CMake ile derleniyor...")
+                        ok_b, rsn = _can_compile_backend(b)
+                        if ok_b:
+                            with tempfile.TemporaryDirectory(prefix=f"sd_{b}_native_") as btmp:
+                                ssrc, sbld = Path(btmp) / "src", Path(btmp) / "build"
+                                subprocess.run(["git", "clone", "--depth", "1", "--recursive", "https://github.com/leejet/stable-diffusion.cpp.git", str(ssrc)], check=True)
+                                sflags = ["-DCMAKE_BUILD_TYPE=Release"]
+                                if b == "vulkan":
+                                    sflags.append("-DSD_VULKAN=ON")
+                                elif b == "cuda":
+                                    sflags.append("-DSD_CUDA=ON")
+                                subprocess.run(["cmake", "-S", str(ssrc), "-B", str(sbld), *sflags], check=True)
+                                subprocess.run(["cmake", "--build", str(sbld), "--config", "Release", "-j", str(os.cpu_count() or 4)], check=True)
+                                cnt2 = _flatten_binaries(sbld, target_dir, ("sd-cli", "sd-server", "sd"))
+                                log_cb(f"  [✓] {ver_key} ({b.upper()}) yerel derlendi ({cnt2} dosya -> {target_dir})")
+                                installed_list.append(b)
+                        else:
+                            log_cb(f"  [!] Yerel derleme atlandı ({rsn}).")
+            else:
+                ok_build, reason = _can_compile_backend(b)
+                if ok_build and b == "cuda":
+                    log_cb(f">>> [{ver_key} / {b.upper()}] /tmp içinde derleniyor...")
+                    with tempfile.TemporaryDirectory(prefix=f"sd_{b}_build_") as tmp:
+                        src = Path(tmp) / "src"
+                        bld = Path(tmp) / "build"
+                        subprocess.run(["git", "clone", "--depth", "1", "--recursive", "https://github.com/leejet/stable-diffusion.cpp.git", str(src)], check=True)
+                        flags = ["-DCMAKE_BUILD_TYPE=Release", "-DSD_CUDA=ON"]
+                        subprocess.run(["cmake", "-S", str(src), "-B", str(bld), *flags], check=True)
+                        subprocess.run(["cmake", "--build", str(bld), "--config", "Release", "-j", str(os.cpu_count() or 4)], check=True)
+                        count = _flatten_binaries(bld, target_dir, ("sd-cli", "sd-server", "sd"))
+                        log_cb(f"  [✓] {ver_key} ({b.upper()}) derlendi ({count} dosya) ve /tmp silindi.")
+                        installed_list.append(b)
+                else:
+                    log_cb(f"  [i] {ver_key} ({b.upper()}) atlandı ({reason}).")
+
+    if installed_list:
+        save_engine_version(ver_key, chosen_tag or "installed", {"backends": installed_list})
+        return True, f"{ver_key} kuruldu: {', '.join(installed_list)}"
+    return False, f"{ver_key} için paket bulunamadı."
+
+
+def install_llama_cpp(log_cb=print, backends=ALL_BACKENDS):
+    log_cb("[+] ggml-org/llama.cpp sürümleri taranıyor (CPU / Vulkan / CUDA)...")
+    found_assets = _find_release_assets_by_backend("ggml-org/llama.cpp", per_page=10)
+    installed_list = []
+    chosen_tag = None
+
+    for b in backends:
+        target_dir = ENGINES_ROOT / "LLM" / b
+        if b in found_assets:
+            tag, name, url = found_assets[b]
+            chosen_tag = chosen_tag or tag
+            log_cb(f">>> [LLM / {b.upper()}] {tag} -> {name}")
+            with tempfile.TemporaryDirectory(prefix=f"llama_{b}_") as tmp:
+                arch = Path(tmp) / name
+                _download_file(url, arch, log_cb)
+                ext_dir = Path(tmp) / "ext"
+                ext_dir.mkdir()
+                _extract_archive(arch, ext_dir)
+                count = _flatten_binaries(ext_dir, target_dir, ("llama-server", "llama-cli", "llama-mtmd-cli"))
+                log_cb(f"  [✓] LLM ({b.upper()}) kuruldu ({count} dosya -> {target_dir})")
+                installed_list.append(b)
+        else:
+            log_cb(f"  [i] LLM ({b.upper()}) resmi pakette bulunamadı (atlandı).")
+
+    if installed_list:
+        save_engine_version("llama_cpp", chosen_tag or "installed", {"backends": installed_list})
+        return True, f"llama.cpp kuruldu: {', '.join(installed_list)}"
+    return False, "llama.cpp paketi bulunamadı."
+
+
+def install_cortiq(log_cb=print):
+    log_cb("[+] infosave2007/cmf (Cortiq Rust Runtime) taranıyor...")
+    r = requests.get("https://api.github.com/repos/infosave2007/cmf/releases?per_page=5", headers=_gh_headers(), timeout=15)
+    r.raise_for_status()
+    releases = r.json()
+
+    chosen = None
+    for rel in releases:
+        tag = rel.get("tag_name", "")
+        for a in rel.get("assets", []):
+            name = a.get("name", "")
+            url = a.get("browser_download_url", "")
+            low = name.lower()
+            if any(bad in low for bad in ("win", "macos", "darwin", "apple", "android", "arm64", "aarch64", ".sha256", ".sig")):
+                continue
+            if "linux" in low and any(arch in low for arch in ("x86_64", "x64", "amd64")):
+                chosen = (tag, name, url)
+                break
+        if chosen:
+            break
+
+    if not chosen:
+        return False, "infosave2007/cmf içinde Linux x64 ikilisi bulunamadı."
+
+    tag, name, url = chosen
+    target_dir = ENGINES_ROOT / "Cortiq"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    log_cb(f">>> [CORTIQ CMF] {tag} -> {name}")
+
+    with tempfile.TemporaryDirectory(prefix="cortiq_") as tmp:
+        dl = Path(tmp) / name
+        _download_file(url, dl, log_cb)
+        ext_dir = Path(tmp) / "ext"
+        ext_dir.mkdir()
+        _extract_archive(dl, ext_dir)
+
+        found_bin = None
+        for root, _, files in os.walk(ext_dir):
+            for fname in files:
+                if fname == "cortiq" or fname.startswith("cortiq-linux"):
+                    found_bin = Path(root) / fname
+                    break
+            if found_bin:
+                break
+
+        if not found_bin:
+            return False, "Arşivden 'cortiq' ikilisi çıkarılamadı."
+
+        dst = target_dir / "cortiq"
+        shutil.copy2(found_bin, dst)
+        dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        # GLIBC uyumluluk testi: Hazır ikili bu Linux dağıtımında çalışıyor mu?
+        test_ok = False
+        try:
+            res = subprocess.run([str(dst), "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5)
+            test_ok = (res.returncode == 0)
+            if not test_ok:
+                log_cb(f"  [!] Hazır Cortiq ikilisi sistem GLIBC'siyle uyumsuz: {(res.stdout or '').strip()[:160]}")
+        except Exception as e:
+            log_cb(f"  [!] Hazır Cortiq ikilisi doğrulanamadı: {e}")
+
+        if not test_ok:
+            cargo_bin = shutil.which("cargo") or str(Path.home() / ".cargo" / "bin" / "cargo")
+            if Path(cargo_bin).is_file():
+                log_cb("  [+] Cortiq sistem GLIBC'sine uyumlu şekilde /tmp içinde Cargo ile derleniyor...")
+                with tempfile.TemporaryDirectory(prefix="build_cortiq_") as btmp:
+                    src = Path(btmp) / "src"
+                    subprocess.run(["git", "clone", "--depth", "1", "https://github.com/infosave2007/cmf.git", str(src)], check=True)
+                    build_cmd = [cargo_bin, "build", "--release", "-p", "cortiq-cli"]
+                    if shutil.which("nvcc"):
+                        build_cmd.extend(["--features", "cuda"])
+                    subprocess.run(build_cmd, cwd=str(src), check=True)
+                    built = src / "target" / "release" / "cortiq"
+                    shutil.copy2(built, dst)
+                    dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                    save_engine_version("cortiq", f"{tag}-native")
+                    log_cb(f"  [✓] Cortiq ({tag}-native) yerel derlendi -> {dst}")
+                    return True, f"Cortiq ({tag}-native) yerel derlenerek kuruldu."
+            return False, "Hazır Cortiq ikilisi daha yeni GLIBC istiyor ve cargo bulunamadı."
+
+        save_engine_version("cortiq", tag)
+        log_cb(f"  [✓] Cortiq {tag} kuruldu -> {dst}")
+        return True, f"Cortiq {tag} başarıyla kuruldu."
+
+
+def install_native_cmake_multi(eng_id: str, repo_slug: str, repo_url: str, base_target: Path, keep_prefixes: tuple, backends=ALL_BACKENDS, log_cb=print):
+    """Çoklu backend (cpu/vulkan/rocm/cuda) için önce release indirir, eksikleri tek klonla /tmp'te derler."""
+    meta = ENGINES_CATALOG[eng_id]
+    log_cb(f"[+] {meta['name']} için GitHub Releases kontrol ediliyor ({', '.join(backends)})...")
+    release_assets = _find_release_assets_by_backend(repo_slug, per_page=10)
+
+    installed_backends = []
+    chosen_version = None
+    to_compile = []
+
+    for b in backends:
+        b_dir = base_target / b
+        if b in release_assets:
+            tag, name, url = release_assets[b]
+            chosen_version = chosen_version or tag
+            log_cb(f">>> [{eng_id} / {b.upper()}] Hazır sürüm indiriliyor: {tag} -> {name}")
+            try:
+                with tempfile.TemporaryDirectory(prefix=f"{eng_id}_{b}_") as tmp:
+                    arch = Path(tmp) / name
+                    _download_file(url, arch, log_cb)
+                    ext_dir = Path(tmp) / "ext"
+                    ext_dir.mkdir()
+                    _extract_archive(arch, ext_dir)
+                    count = _flatten_binaries(ext_dir, b_dir, keep_prefixes)
+                    if eng_id == "heartmula":
+                        _write_mula_wrapper(b_dir)
+                    abi_ok, abi_msg = _check_dir_abi_compatible(b_dir, keep_prefixes)
+                    if abi_ok:
+                        log_cb(f"  [✓] {eng_id} ({b.upper()}) kuruldu ({count} dosya -> {b_dir})")
+                        installed_backends.append(b)
+                    else:
+                        log_cb(f"  [!] Hazır {eng_id} ({b.upper()}) paketi sistem GLIBC'siyle uyumsuz ({abi_msg}) -> yerel derlemeye geçiliyor.")
+                        to_compile.append(b)
+            except Exception as e:
+                log_cb(f"  [!] {eng_id} ({b.upper()}) indirme hatası: {e}")
+                to_compile.append(b)
+        else:
+            to_compile.append(b)
+
+    buildable = []
+    for b in to_compile:
+        ok, reason = _can_compile_backend(b)
+        if ok:
+            buildable.append(b)
+        else:
+            log_cb(f"  [i] {eng_id} ({b.upper()}): Hazır paket yok, derleme atlandı ({reason}).")
+
+    if buildable:
+        jobs = str(os.cpu_count() or 4)
+        with tempfile.TemporaryDirectory(prefix=f"build_{eng_id}_") as tmp:
+            src = Path(tmp) / "src"
+            log_cb(f">>> [{eng_id}] Kaynak /tmp içine klonlanıyor (tek klon -> {', '.join(buildable)}): {repo_url}")
+            subprocess.run(
+                ["git", "clone", "--depth", "1", "--recurse-submodules", "--shallow-submodules", repo_url, str(src)],
+                check=True
+            )
+            commit_sha = subprocess.check_output(["git", "-C", str(src), "rev-parse", "--short", "HEAD"], text=True).strip()
+            chosen_version = chosen_version or commit_sha
+
+            for b in buildable:
+                bld = Path(tmp) / f"build-{b}"
+                b_dir = base_target / b
+                flags = _cmake_flags_for_backend(b, eng_id)
+                log_cb(f">>> [{eng_id} / {b.upper()}] CMake yapılandırılıyor & derleniyor (-j {jobs})...")
+                try:
+                    subprocess.run(["cmake", "-S", str(src), "-B", str(bld), *flags], check=True)
+                    build_cmd = ["cmake", "--build", str(bld), "--config", "Release", "-j", jobs]
+                    if eng_id == "heartmula":
+                        build_cmd.extend(["--target", "audiocpp_cli"])
+                    subprocess.run(build_cmd, check=True)
+                    count = _flatten_binaries(bld, b_dir, keep_prefixes)
+
+                    for root, _, files in os.walk(src):
+                        if ".git" in Path(root).parts:
+                            continue
+                        for fname in files:
+                            low = fname.lower()
+                            if any(low == k for k in keep_prefixes):
+                                sp = Path(root) / fname
+                                if _is_elf_or_script(sp) and not (b_dir / fname).exists():
+                                    dst = b_dir / fname
+                                    shutil.copy2(sp, dst)
+                                    dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                                    count += 1
+
+                    if eng_id == "heartmula":
+                        _write_mula_wrapper(b_dir)
+
+                    if count > 0:
+                        log_cb(f"  [✓] {eng_id} ({b.upper()}) derlendi ({count} dosya -> {b_dir})")
+                        installed_backends.append(b)
+                    else:
+                        log_cb(f"  [!] {eng_id} ({b.upper()}) derlendi fakat hedef ikili çıkmadı.")
+                except subprocess.CalledProcessError as e:
+                    log_cb(f"  [!] {eng_id} ({b.upper()}) derleme hatası (kod {e.returncode}), devam ediliyor.")
+                finally:
+                    if bld.exists():
+                        shutil.rmtree(bld, ignore_errors=True)
+
+            log_cb(f"  [+] {eng_id} geçici /tmp kaynak klasörü silindi.")
+
+    if installed_backends:
+        all_present = [b for b in ALL_BACKENDS if (base_target / b).is_dir() and any((base_target / b).iterdir())]
+        save_engine_version(eng_id, chosen_version or "native", {"backends": all_present or installed_backends})
+        return True, f"{meta['name']} kuruldu: {', '.join(installed_backends)}"
+    return False, f"{meta['name']} için hiçbir backend kurulamadı."
+
+
+def install_engine(eng_id: str, log_cb=print, backends=ALL_BACKENDS):
+    meta = ENGINES_CATALOG.get(eng_id)
+    if not meta:
+        return False, f"Bilinmeyen motor: {eng_id}"
+    kind = meta["kind"]
+    try:
+        if kind == "llama_release":
+            return install_llama_cpp(log_cb=log_cb, backends=backends)
+        elif kind == "sd_release":
+            return _install_sd_to_base(ENGINES_ROOT / "Photo", "sd_cpp", backends=backends, log_cb=log_cb)
+        elif kind == "video_sd_release":
+            return _install_sd_to_base(
+                ENGINES_ROOT / "Video" / "sd_video",
+                "video_sd",
+                backends=backends,
+                reuse_from=ENGINES_ROOT / "Photo",
+                log_cb=log_cb
+            )
+        elif kind == "video_ltx_cmake":
+            return install_native_cmake_multi(
+                "video_ltx",
+                "audiohacking/ltx.cpp",
+                "https://github.com/audiohacking/ltx.cpp.git",
+                ENGINES_ROOT / "Video" / "ltx_cpp",
+                ("ltx-generate", "ltx-cli", "ltx"),
+                backends=backends,
+                log_cb=log_cb
+            )
+        elif kind == "cortiq_release":
+            return install_cortiq(log_cb=log_cb)
+        elif kind == "native_music":
+            repos_cfg = json.loads(MUSIC_REPOS_FILE.read_text(encoding="utf-8")) if MUSIC_REPOS_FILE.is_file() else {}
+            entry = repos_cfg.get(eng_id, {})
+            repo_slug = entry.get("repo") or meta.get("repo", "")
+            repo_url = entry.get("repo_url") or f"https://github.com/{repo_slug}.git"
+            keep_prefixes = tuple(p.lower() for p in (entry.get("keep_prefixes") or (eng_id,)))
+            return install_native_cmake_multi(
+                eng_id, repo_slug, repo_url, ENGINES_ROOT / meta["target_dir"].removeprefix("engines/"), keep_prefixes, backends=backends, log_cb=log_cb
+            )
+    except Exception as e:
+        log_cb(f"[!] Hata ({eng_id}): {e}")
+        return False, str(e)
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    backends = ALL_BACKENDS
+    targets = []
+
+    for a in args:
+        if a == "--core":
+            targets.extend(["llama_cpp", "sd_cpp", "cortiq"])
+        elif a == "--music":
+            targets.extend(MUSIC_ENGINE_IDS)
+        elif a == "--video":
+            targets.extend(VIDEO_ENGINE_IDS)
+        elif a == "--all":
+            targets.extend(ENGINES_CATALOG.keys())
+        elif a.startswith("--backends="):
+            val = a.split("=", 1)[1].lower()
+            backends = ALL_BACKENDS if val == "all" else tuple(x.strip() for x in val.split(",") if x.strip())
+        elif a.startswith("--backend="):
+            val = a.split("=", 1)[1].lower()
+            backends = ALL_BACKENDS if val == "all" else (val,)
+        elif a in ENGINES_CATALOG:
+            targets.append(a)
+
+    if not targets:
+        targets = ["llama_cpp", "sd_cpp", "cortiq"]
+
+    for t in list(dict.fromkeys(targets)):
+        print(f"\n================ {t} ({', '.join(backends)}) ================")
+        ok, msg = install_engine(t, log_cb=print, backends=backends)
+        print(f"=> {'OK' if ok else 'HATA'}: {msg}")

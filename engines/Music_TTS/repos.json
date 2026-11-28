@@ -1,0 +1,27 @@
+{
+  "ace_step": {
+    "repo": "ServeurpersoCom/acestep.cpp",
+    "repo_url": "https://github.com/ServeurpersoCom/acestep.cpp.git",
+    "keep_prefixes": ["ace-lm", "ace-server", "ace-synth", "ace-understand", "mp3-codec", "neural-codec", "quantize"]
+  },
+  "yue2": {
+    "repo": "ServeurpersoCom/yue2.cpp",
+    "repo_url": "https://github.com/ServeurpersoCom/yue2.cpp.git",
+    "keep_prefixes": ["yue-plan", "yue-server", "yue-synth", "yue-tokenize", "yue-transcribe", "mp3-codec", "neural-codec", "quantize"]
+  },
+  "minimax_music": {
+    "repo": "ServeurpersoCom/minimaxmusic.cpp",
+    "repo_url": "https://github.com/ServeurpersoCom/minimaxmusic.cpp.git",
+    "keep_prefixes": ["mm-server", "mm-synth", "mm-lm", "mp3-codec", "neural-codec", "quantize"]
+  },
+  "levo2": {
+    "repo": "ckadirt/LeVo2.cpp",
+    "repo_url": "https://github.com/ckadirt/LeVo2.cpp.git",
+    "keep_prefixes": ["levo-cantor", "levo-cli", "levo-quantize", "levo-render", "liblevo"]
+  },
+  "heartmula": {
+    "repo": "0xShug0/audio.cpp",
+    "repo_url": "https://github.com/0xShug0/audio.cpp.git",
+    "keep_prefixes": ["audiocpp_cli", "audiocpp_server", "audiocpp_gguf", "audiocpp"]
+  }
+}
