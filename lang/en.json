@@ -202,7 +202,9 @@
     "btn_install": "Install",
     "btn_update": "Update",
     "btn_uptodate": "Up to date ✓",
-    "not_installed": "Not Installed"
+    "not_installed": "Not Installed",
+    "autostart_toggle": "Launch Linux AI Studio automatically at system startup",
+    "autostart_min_toggle": "Start minimized to system tray on login"
   },
   "llm_card": {
     "title": "◆ LANGUAGE MODEL (LLM)",

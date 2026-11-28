@@ -431,7 +431,9 @@ def main():
 
     window = LinuxAIStudio()
     app.aboutToQuit.connect(window.models_view.flush_pending_saves)
-    window.show()
+    start_min = any(a in ("--minimized", "--tray", "-m") for a in sys.argv[1:])
+    if not start_min:
+        window.show()
     sys.exit(app.exec())
 
 

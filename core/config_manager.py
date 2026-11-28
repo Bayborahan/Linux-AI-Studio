@@ -46,6 +46,8 @@ class ConfigManager:
             "theme": "auto",
             "font_sizes": dict(DEFAULT_FONT_SIZES),
             "minimize_to_tray": True,
+            "autostart": False,
+            "autostart_minimized": True,
             "paths": {
                 "llm": os.path.join(base, "LLM"),
                 "photo": os.path.join(base, "Photo"),
@@ -107,3 +109,55 @@ class ConfigManager:
     def set(self, key, value):
         self.data[key] = value
         self.save()
+
+
+def get_autostart_file() -> Path:
+    cfg_home = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return Path(cfg_home) / "autostart" / "linux-ai-studio.desktop"
+
+
+def sync_autostart_entry(enabled: bool, minimized: bool = True) -> tuple:
+    """XDG standardına uygun ~/.config/autostart/linux-ai-studio.desktop dosyasını oluşturur veya kaldırır."""
+    dst = get_autostart_file()
+    try:
+        if not enabled:
+            if dst.exists() or dst.is_symlink():
+                dst.unlink()
+            return True, "disabled"
+
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        root_dir = Path(__file__).resolve().parent.parent
+        run_sh = root_dir / "run.sh"
+        exec_bin = f'"{run_sh}"' if " " in str(run_sh) else str(run_sh)
+        exec_cmd = f"{exec_bin} --minimized" if minimized else exec_bin
+
+        icon_val = "linux-ai-studio"
+        if not Path("/usr/share/icons/hicolor/scalable/apps/linux-ai-studio.svg").is_file():
+            svg_local = root_dir / "assets" / "icons" / "app_logo.svg"
+            if svg_local.is_file():
+                icon_val = str(svg_local)
+
+        content = (
+            "[Desktop Entry]
+"
+            "Type=Application
+"
+            "Name=Linux AI Studio
+"
+            "Comment=Native Local AI Studio for Linux
+"
+            f"Exec={exec_cmd}
+"
+            f"Icon={icon_val}
+"
+            "Terminal=false
+"
+            "Categories=Development;Science;Utility;
+"
+            "X-GNOME-Autostart-enabled=true
+"
+        )
+        dst.write_text(content, encoding="utf-8")
+        return True, str(dst)
+    except Exception as e:
+        return False, str(e)

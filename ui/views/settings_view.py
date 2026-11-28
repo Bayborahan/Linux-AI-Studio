@@ -5,7 +5,7 @@ from PyQt6.QtWidgets import (
     QCheckBox, QTextEdit, QScrollArea, QGridLayout, QSlider
 )
 from PyQt6.QtCore import Qt, pyqtSlot, pyqtSignal
-from core.config_manager import ConfigManager, DEFAULT_FONT_SIZES
+from core.config_manager import ConfigManager, DEFAULT_FONT_SIZES, sync_autostart_entry
 from core.i18n import i18n
 from core.ui_translator import translate_log_text
 from ui.widgets.music.icons import load_svg_icon
@@ -176,6 +176,18 @@ class SettingsView(QWidget):
         self.tray_chk = QCheckBox()
         self.tray_chk.setChecked(self.config.get("minimize_to_tray", True))
         g.addWidget(self.tray_chk)
+
+        self.autostart_chk = QCheckBox()
+        self.autostart_chk.setChecked(bool(self.config.get("autostart", False)))
+        self.autostart_chk.stateChanged.connect(self._on_autostart_toggled)
+        g.addWidget(self.autostart_chk)
+
+        self.autostart_min_chk = QCheckBox()
+        self.autostart_min_chk.setChecked(bool(self.config.get("autostart_minimized", True)))
+        self.autostart_min_chk.setEnabled(self.autostart_chk.isChecked())
+        self.autostart_min_chk.setContentsMargins(20, 0, 0, 0)
+        self.autostart_min_chk.stateChanged.connect(self._on_autostart_toggled)
+        g.addWidget(self.autostart_min_chk)
         layout.addWidget(group)
 
         # Bölgesel Yazı Boyutları Grubu
@@ -252,6 +264,14 @@ class SettingsView(QWidget):
         if lang:
             self.config.set("language", lang)
             i18n.set_language(lang)
+
+    def _on_autostart_toggled(self):
+        enabled = self.autostart_chk.isChecked()
+        minimized = self.autostart_min_chk.isChecked()
+        self.autostart_min_chk.setEnabled(enabled)
+        self.config.set("autostart", enabled)
+        self.config.set("autostart_minimized", minimized)
+        sync_autostart_entry(enabled, minimized)
 
     def _on_appearance_live(self):
         theme = self.theme_combo.currentData()
@@ -602,6 +622,9 @@ class SettingsView(QWidget):
         self.config.set("theme", self.theme_combo.currentData())
         self.config.set("font_sizes", self._current_font_sizes())
         self.config.set("minimize_to_tray", self.tray_chk.isChecked())
+        self.config.set("autostart", self.autostart_chk.isChecked())
+        self.config.set("autostart_minimized", self.autostart_min_chk.isChecked())
+        sync_autostart_entry(self.autostart_chk.isChecked(), self.autostart_min_chk.isChecked())
 
         new_paths = {k: lbl.text() for k, lbl in self.path_inputs.items()}
         self.config.set("paths", new_paths)

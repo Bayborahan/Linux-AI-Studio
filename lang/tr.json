@@ -202,7 +202,9 @@
     "btn_install": "Kur",
     "btn_update": "Güncelle",
     "btn_uptodate": "Güncel ✓",
-    "not_installed": "Yüklü Değil"
+    "not_installed": "Yüklü Değil",
+    "autostart_toggle": "Sistem açılışında Linux AI Studio'yu otomatik başlat",
+    "autostart_min_toggle": "Açılışta sistem tepsisinde (arka planda gizli) başlat"
   },
   "llm_card": {
     "title": "◆ DİL MODELİ (LLM)",
