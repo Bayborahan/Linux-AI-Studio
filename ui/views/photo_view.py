@@ -19,6 +19,7 @@ from core.config_manager import ConfigManager
 from core.model_config_store import ModelConfigStore
 from core.model_scanner import ModelScanner
 from core.photo.library import resolve_photo_ref_capability
+from core.photo.prompt_enhancer import PromptEnhanceThread
 from core.photo import (
     PhotoEngineManager,
     PhotoLibraryStore,
