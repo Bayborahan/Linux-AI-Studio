@@ -1,3 +1,4 @@
+from core.i18n import i18n
 from pathlib import Path
 from PyQt6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -6,6 +7,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QSize, pyqtSignal
 from ui.widgets.music.icons import load_svg_icon, fmt_mmss, ElidedLabel
 from ui.widgets.music.waveform import InteractiveWaveformWidget
+from ui.widgets.music.stem_panel import TrackStemMidiDrawer
 
 
 class MusicTrackCard(QFrame):
@@ -20,6 +22,10 @@ class MusicTrackCard(QFrame):
     remix_requested = pyqtSignal(dict)
     use_as_ref_requested = pyqtSignal(str)
     rename_requested = pyqtSignal(str, str)
+    mastering_requested = pyqtSignal(dict)
+    analyze_requested = pyqtSignal(str)
+    stem_mix_changed = pyqtSignal(str, dict, dict)
+    stem_bounce_requested = pyqtSignal(str, dict, dict)
 
     def __init__(self, track: dict, parent=None):
         super().__init__(parent)
@@ -110,19 +116,31 @@ class MusicTrackCard(QFrame):
         self.ref_btn = self._make_icon_btn("music_ref.svg", "#38bdf8", "Cover / Extend Referans Sesi Yap")
         self.ref_btn.clicked.connect(lambda: self.use_as_ref_requested.emit(self.track["path"]))
 
+        self.stems_btn = self._make_icon_btn("music_stems.svg", "#38bdf8", "Enstrüman Kanalları (Stems) & MIDI Piano Roll Panelini Aç/Kapat")
+        self.stems_btn.setCheckable(True)
+        self.stems_btn.toggled.connect(self._toggle_stems_drawer)
+
+        self.master_btn = self._make_icon_btn("music_mastering.svg", "#c084fc", "Stüdyo Mastering, 3-Bant EQ & Kırpma (Trim)")
+        self.master_btn.clicked.connect(lambda: self.mastering_requested.emit(dict(self.track)))
+
+        self.analyze_btn = self._make_icon_btn("ui_music_note.svg", "#38bdf8", "Bu Parçadan Nota (ABC/MIDI), Söz & Stil Çıkar")
+        self.analyze_btn.clicked.connect(lambda: self.analyze_requested.emit(self.track["path"]))
+
         self.dl_btn = self._make_icon_btn("music_download.svg", "#3fb950", "Dışa Aktar / İndir (WAV, MP3, OGG, FLAC)")
         self.dl_btn.setFixedWidth(38)
         self.dl_btn.setText("▾")
         dl_menu = QMenu(self.dl_btn)
-        for fmt_key, norm_flag, fmt_lbl in [
-            ("wav", False, "WAV — Kayıpsız Stüdyo Kalitesi (.wav)"),
-            ("mp3", False, "MP3 — Yüksek Kalite 320 kbps (.mp3)"),
-            ("mp3", True, "✨ MP3 Mastered — Dengeli Ses -14 LUFS (.mp3)"),
-            ("ogg", False, "OGG — Vorbis Akış Kalitesi (.ogg)"),
-            ("flac", False, "FLAC — Kayıpsız Sıkıştırılmış (.flac)"),
+        self._dl_actions = []
+        for fmt_key, norm_flag, tr_lbl, en_lbl in [
+            ("wav", False, "WAV — Kayıpsız Stüdyo Kalitesi (.wav)", "WAV — Lossless Studio Quality (.wav)"),
+            ("mp3", False, "MP3 — Yüksek Kalite 320 kbps (.mp3)", "MP3 — High Quality 320 kbps (.mp3)"),
+            ("mp3", True, "✨ MP3 Mastered — Dengeli Ses -14 LUFS (.mp3)", "✨ MP3 Mastered — Normalized -14 LUFS (.mp3)"),
+            ("ogg", False, "OGG — Vorbis Akış Kalitesi (.ogg)", "OGG — Vorbis Streaming Quality (.ogg)"),
+            ("flac", False, "FLAC — Kayıpsız Sıkıştırılmış (.flac)", "FLAC — Lossless Compressed (.flac)"),
         ]:
-            act = dl_menu.addAction(fmt_lbl)
+            act = dl_menu.addAction(i18n.pick(tr_lbl, en_lbl))
             act.triggered.connect(lambda _c, f=fmt_key, n=norm_flag: self.export_format_requested.emit(self.track_id, f, n))
+            self._dl_actions.append((act, tr_lbl, en_lbl))
         self.dl_btn.setMenu(dl_menu)
 
         self.folder_btn = self._make_icon_btn("music_folder.svg", "#60a5fa", "Klasörü Aç")
@@ -131,7 +149,7 @@ class MusicTrackCard(QFrame):
         self.del_btn = self._make_icon_btn("music_trash.svg", "#f85149", "Sil")
         self.del_btn.clicked.connect(lambda: self.delete_requested.emit(self.track_id))
 
-        for b in (self.fav_btn, self.info_btn, self.remix_btn, self.ref_btn, self.dl_btn, self.folder_btn, self.del_btn):
+        for b in (self.fav_btn, self.stems_btn, self.info_btn, self.master_btn, self.analyze_btn, self.remix_btn, self.ref_btn, self.dl_btn, self.folder_btn, self.del_btn):
             act_row.addWidget(b)
         top.addLayout(act_row)
         root.addLayout(top)
@@ -169,12 +187,13 @@ class MusicTrackCard(QFrame):
         dl.setSpacing(4)
 
         dh = QHBoxLayout()
-        dh.addWidget(QLabel("Prompt & Parça Bilgisi:"))
+        self.detail_hdr_lbl = QLabel(i18n.tr("music.card_detail_hdr", "Prompt & Parça Bilgisi:"))
+        dh.addWidget(self.detail_hdr_lbl)
         dh.addStretch()
-        cp_btn = QPushButton("Promptu Kopyala")
-        cp_btn.setProperty("class", "mini-btn")
-        cp_btn.clicked.connect(lambda: QApplication.clipboard().setText(self.track.get("prompt") or ""))
-        dh.addWidget(cp_btn)
+        self.cp_prompt_btn = QPushButton(i18n.tr("music.card_copy_prompt", "Promptu Kopyala"))
+        self.cp_prompt_btn.setProperty("class", "mini-btn")
+        self.cp_prompt_btn.clicked.connect(lambda: QApplication.clipboard().setText(self.track.get("prompt") or ""))
+        dh.addWidget(self.cp_prompt_btn)
         dl.addLayout(dh)
 
         p_full = QLabel(self.track.get("prompt") or "—")
@@ -193,6 +212,15 @@ class MusicTrackCard(QFrame):
 
         root.addWidget(self.detail_box)
 
+        self.stem_drawer = TrackStemMidiDrawer(self.track, parent=self)
+        self.stem_drawer.setVisible(False)
+        self.stem_drawer.mix_state_changed.connect(self.stem_mix_changed.emit)
+        self.stem_drawer.seek_requested.connect(self.seek_requested.emit)
+        self.stem_drawer.use_as_ref_requested.connect(self.use_as_ref_requested.emit)
+        self.stem_drawer.bounce_mix_requested.connect(self.stem_bounce_requested.emit)
+        root.addWidget(self.stem_drawer)
+        self.retranslate_ui()
+
     def _make_icon_btn(self, icon_name: str, color_hex: str, tip: str) -> QPushButton:
         b = QPushButton()
         b.setProperty("class", "music-icon-btn")
@@ -205,6 +233,12 @@ class MusicTrackCard(QFrame):
     def _toggle_detail_drawer(self, checked: bool):
         self.detail_box.setVisible(checked)
         self.info_btn.setIcon(load_svg_icon("music_info.svg", "#38bdf8" if checked else "#94a3b8", 14))
+
+    def _toggle_stems_drawer(self, checked: bool):
+        if checked:
+            self.stem_drawer.ensure_loaded_or_ready()
+        self.stem_drawer.setVisible(checked)
+        self.stems_btn.setIcon(load_svg_icon("music_stems.svg", "#c084fc" if checked else "#38bdf8", 14))
 
     def _on_title_dblclick(self, _ev):
         new_t, ok = QInputDialog.getText(self, "Parçayı Yeniden Adlandır", "Yeni parça adı:", text=self.title_lbl.fullText())
@@ -229,6 +263,8 @@ class MusicTrackCard(QFrame):
         dur_s = dur_ms / 1000.0 if dur_ms > 0 else float(self.track.get("duration_sec") or 0.0)
         ratio = (pos_ms / float(dur_ms)) if dur_ms > 0 else 0.0
         self.waveform.set_progress(ratio, active=True)
+        if hasattr(self, "stem_drawer") and self.stem_drawer.isVisible():
+            self.stem_drawer.set_progress(ratio)
         self.cur_time_lbl.setText(fmt_mmss(pos_ms / 1000.0))
         if dur_s > 0:
             self.tot_time_lbl.setText(fmt_mmss(dur_s))
@@ -236,3 +272,24 @@ class MusicTrackCard(QFrame):
     def set_favorite(self, is_fav: bool):
         self.track["favorite"] = is_fav
         self.fav_btn.setIcon(load_svg_icon("music_star_filled.svg" if is_fav else "music_star.svg", "#f59e0b" if is_fav else "#94a3b8", 14))
+
+    def retranslate_ui(self):
+        self.play_btn.setToolTip(i18n.tr("music.card_play_tip", "Oynat / Duraklat"))
+        self.fav_btn.setToolTip(i18n.tr("music.card_fav_tip", "Favori"))
+        self.stems_btn.setToolTip(i18n.tr("music.card_stems_tip", "Enstrüman Kanalları & MIDI"))
+        self.info_btn.setToolTip(i18n.tr("music.card_info_tip", "Detaylar"))
+        self.master_btn.setToolTip(i18n.tr("music.card_master_tip", "Stüdyo Mastering"))
+        self.analyze_btn.setToolTip(i18n.tr("music.card_analyze_tip", "Nota & Stil Analizi"))
+        self.remix_btn.setToolTip(i18n.tr("music.card_remix_tip", "Remix"))
+        self.ref_btn.setToolTip(i18n.tr("music.card_ref_tip", "Referans Sesi Yap"))
+        self.dl_btn.setToolTip(i18n.tr("music.card_dl_tip", "Dışa Aktar"))
+        self.folder_btn.setToolTip(i18n.tr("music.card_folder_tip", "Klasörü Aç"))
+        self.del_btn.setToolTip(i18n.tr("music.card_del_tip", "Sil"))
+        for act, tr_l, en_l in getattr(self, "_dl_actions", []):
+            act.setText(i18n.pick(tr_l, en_l))
+        if hasattr(self, "detail_hdr_lbl"):
+            self.detail_hdr_lbl.setText(i18n.tr("music.card_detail_hdr", "Prompt & Parça Bilgisi:"))
+        if hasattr(self, "cp_prompt_btn"):
+            self.cp_prompt_btn.setText(i18n.tr("music.card_copy_prompt", "Promptu Kopyala"))
+        if hasattr(self, "stem_drawer"):
+            self.stem_drawer.retranslate_ui()

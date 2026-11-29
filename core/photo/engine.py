@@ -8,11 +8,42 @@ import tempfile
 import subprocess
 from pathlib import Path
 from core.engine_installer import get_engines_root
-from PIL import Image
+from PIL import Image, ImageFilter
+from PIL.PngImagePlugin import PngInfo
 from PyQt6.QtCore import QObject, pyqtSignal
 from core.config_manager import ConfigManager
 from core.hardware_detector import HardwareDetector
 from core.photo.library import get_photo_output_dir, STYLE_PROMPT_MAP
+
+
+
+def _composite_masked_output(orig_path: str, gen_path: Path, mask_path: str, feather_px: int = 10) -> bool:
+    """Maske dışı pikselleri orijinal fotoğraftan yumuşak kenar geçişiyle %100 geri korur."""
+    try:
+        with Image.open(orig_path) as orig_im, Image.open(gen_path) as gen_im, Image.open(mask_path) as mask_im:
+            orig_rgb = orig_im.convert("RGB")
+            gen_rgb = gen_im.convert("RGB")
+            # Çıktı ile orijinal boyut farklıysa üretim sonucunu orijinal fotoğrafa tam hizala
+            if gen_rgb.size != orig_rgb.size:
+                gen_rgb = gen_rgb.resize(orig_rgb.size, Image.Resampling.LANCZOS)
+            mask_l = mask_im.convert("L")
+            if mask_l.size != orig_rgb.size:
+                mask_l = mask_l.resize(orig_rgb.size, Image.Resampling.BILINEAR)
+            if feather_px > 0:
+                blur_r = max(2, min(feather_px, int(min(orig_rgb.size) * 0.015) or 4))
+                mask_l = mask_l.filter(ImageFilter.GaussianBlur(radius=blur_r))
+            # Beyaz (255) = üretilen yeni piksel, Siyah (0) = orijinal piksel
+            blended = Image.composite(gen_rgb, orig_rgb, mask_l)
+            fmt = gen_path.suffix.lower()
+            if fmt in (".jpg", ".jpeg"):
+                blended.save(gen_path, format="JPEG", quality=94)
+            elif fmt == ".webp":
+                blended.save(gen_path, format="WEBP", quality=92)
+            else:
+                blended.save(gen_path, format="PNG")
+            return True
+    except Exception:
+        return False
 
 
 class PhotoEngineManager(QObject):
@@ -308,15 +339,18 @@ class PhotoEngineManager(QObject):
                 cmd.extend(["--cfg", f"{cfg_scale:g}"])
 
             if ref_images:
-                if is_qwen_cmf:
+                if is_qwen_cmf and ("edit" in m_low or "2509" in m_low or "2511" in m_low):
                     for rp in ref_images:
                         cmd.extend(["--image", rp])
-                    self.log_received.emit(f"[+] Cortiq Qwen-Image Referans ({len(ref_images)} görsel): " + ", ".join(os.path.basename(x) for x in ref_images))
+                    self.log_received.emit(f"[+] Cortiq Qwen-Image-Edit Referans ({len(ref_images)} görsel): " + ", ".join(os.path.basename(x) for x in ref_images))
                 else:
-                    self.log_received.emit(
-                        f"[!] Uyarı: {os.path.basename(model_path)} (Cortiq CMF) yalnızca Metinden Görsel (T2I) destekler. "
-                        "Mevcut fotoğrafı düzenlemek veya referans vermek için Qwen-Image CMF ya da GGUF (sd.cpp) modelini seçin."
+                    self.generation_finished.emit(
+                        False,
+                        f"⚠ {os.path.basename(model_path)} (Cortiq CMF) yalnızca Metinden Görsel (T2I) destekler; "
+                        "verilen fotoğrafı/yüzü koruyarak düzenleyemez. Fotoğraf düzenleme için Qwen-Image-Edit (GGUF + mmproj), "
+                        "FLUX.1-Kontext veya Maske Inpaint destekli bir GGUF modeli seçin."
                     )
+                    return
 
             self.log_received.emit(
                 f"[+] Cortiq CMF ({env.get('CMF_GPU', 'auto')} • GPU={env.get('CMF_GPU_ADAPTER', 'auto')} • "
@@ -491,37 +525,71 @@ class PhotoEngineManager(QObject):
             used_ref_flag = False
             base_cmd_no_ref = list(cmd)
             if ref_images:
-                is_qwen_img = ("qwen_image" in preset_key) or ("qwen-image" in os.path.basename(model_path).lower()) or ("qwen_image" in os.path.basename(model_path).lower())
-                native_ref_models = ("qwen_image_turbo", "qwen_image", "flux3_klein", "flux_kontext")
+                m_base_low = os.path.basename(model_path).lower()
+                folder_low = str(params.get("folder_path") or "").lower()
+                is_qwen_edit = preset_key.startswith("qwen_image_edit") or (
+                    "qwen" in m_base_low and any(k in m_base_low for k in ("edit", "2509", "2511"))
+                )
+                is_qwen_2511 = is_qwen_edit and ("2511" in m_base_low or "2511" in folder_low)
+                native_ref_models = ("qwen_image_edit", "qwen_image_edit_turbo", "flux3_klein", "flux_kontext")
 
                 if mask_path:
-                    # Bölgesel Inpainting (--mask): maske dışı pikseller %100 korunur; maske içi temizce değişir
-                    eff_str = max(strength, 0.72) if edit_mode != "restore" else max(strength, 0.45)
+                    # Bölgesel Inpainting (--mask): üretim sonrası maske dışı pikseller orijinalden %100 geri birleştirilir
+                    if edit_mode == "restore":
+                        eff_str = min(max(strength, 0.35), 0.55)
+                    else:
+                        eff_str = min(max(strength, 0.58), 0.85)
                     cmd.extend(["-i", ref_images[0], "--mask", mask_path, "--strength", f"{eff_str:.2f}"])
-                    self.log_received.emit(f"[+] Bölgesel Inpaint (--init-img + --mask, güç={eff_str:.2f}): {os.path.basename(ref_images[0])}")
+                    self.log_received.emit(
+                        f"[+] Bölgesel Inpaint (--init-img + --mask, güç={eff_str:.2f}): {os.path.basename(ref_images[0])} "
+                        "(maske dışı pikseller %100 korunacak)"
+                    )
                 else:
                     use_ref_flag = (ref_mode == "ref_image") or (
                         ref_mode == "auto" and preset_key in native_ref_models
                     )
                     if use_ref_flag:
                         used_ref_flag = True
-                        if is_qwen_img and not locals().get("llm_vision_path", ""):
+                        if is_qwen_2511:
+                            cmd.extend(["--model-args", "qwen_image_zero_cond_t=true"])
+                            self.log_received.emit("[+] Qwen-Image-Edit 2511 tespit edildi: --model-args qwen_image_zero_cond_t=true eklendi.")
+                        if is_qwen_edit and not llm_vision_path:
                             self.log_received.emit(
-                                "[i] Qwen-Image --ref-image (VAE referans) deneniyor; daha güçlü anlamsal çoklu-referans için encoders/ içine Qwen-VL mmproj eklenebilir."
+                                "[!] UYARI: Qwen-Image-Edit için Qwen2.5-VL mmproj (--llm_vision) bulunamadı! "
+                                "Yüz ve kimlik tutarlılığı için encoders/ klasörüne uyumlu mmproj GGUF ekleyin."
+                            )
+                        elif preset_key not in native_ref_models:
+                            self.log_received.emit(
+                                f"[!] Uyarı: Seçili model ({os.path.basename(model_path)}) yerel Edit/Ref modeli değil (T2I). "
+                                "Yüz koruma ve çoklu görsel düzenleme için Qwen-Image-Edit (2509/2511) veya FLUX.1-Kontext önerilir."
                             )
                         for rp in ref_images:
                             cmd.extend(["-r", rp])
+                        inc_ref_note = ""
+                        if len(ref_images) > 1:
+                            try:
+                                _h = subprocess.run([str(bin_path), "--help"], capture_output=True, text=True, timeout=4)
+                                if "--increase-ref-index" in ((_h.stdout or "") + (_h.stderr or "")):
+                                    cmd.append("--increase-ref-index")
+                                    inc_ref_note = " • --increase-ref-index"
+                            except Exception:
+                                pass
                         names_s = ", ".join(f"#{i + 1}: {os.path.basename(rp)}" for i, rp in enumerate(ref_images))
-                        self.log_received.emit(f"[+] Referans Modu ({len(ref_images)} görsel • --ref-image): {names_s}")
+                        self.log_received.emit(f"[+] Yerel Referans Düzenleme ({len(ref_images)} görsel • --ref-image{inc_ref_note}): {names_s}")
                     else:
-                        cmd.extend(["-i", ref_images[0], "--strength", f"{strength:.2f}"])
+                        eff_str = min(max(strength, 0.15), 0.90)
+                        cmd.extend(["-i", ref_images[0], "--strength", f"{eff_str:.2f}"])
                         if len(ref_images) > 1:
                             self.log_received.emit(
-                                f"[i] Img2Img (--init-img, güç={strength:.2f}) 1. görseli (#1: {os.path.basename(ref_images[0])}) kullanıyor. "
-                                "Çoklu görsel karması (-r) için 'Çoklu Ref (-r)' modunu veya FLUX-3 Klein / Flux Kontext / Qwen-Image kullanın."
+                                f"[!] UYARI: Seçili model ({os.path.basename(model_path)}) yalnızca tek görsel Img2Img destekliyor; "
+                                "2. referans görsel kullanılmayacak! Çoklu görsel / yüz aktarma için Qwen-Image-Edit (2509/2511 + mmproj) "
+                                "veya FLUX.2-Klein seçip 'Çoklu Ref (-r)' modunu kullanın."
                             )
                         else:
-                            self.log_received.emit(f"[+] Görselden Düzenleme (--init-img, güç={strength:.2f}): {os.path.basename(ref_images[0])}")
+                            self.log_received.emit(
+                                f"[+] Görselden Düzenleme (--init-img, güç={eff_str:.2f}): {os.path.basename(ref_images[0])} "
+                                "(Yüzü %100 korumak için üst bardaki 'Maske' fırçasıyla sadece değişecek yeri boyayabilirsiniz)"
+                            )
 
             self.log_received.emit(
                 f"[+] sd-cli ({active_backend.upper()} • {width}x{height} • {steps} adım • CFG={cfg_scale} • "
@@ -529,12 +597,19 @@ class PhotoEngineManager(QObject):
             )
             rc, lines = self._run_process(cmd, env, str(work_dir), preview_file=(prev_file if params.get("live_preview", True) else None))
 
-            # Evrensel Güvenlik Ağı: Seçili model -r (--ref-image) bayrağını desteklemiyorsa (veya mmproj zorunluysa)
-            # hata verip durmak yerine otomatik olarak Img2Img (-i --strength) ile tekrar dene!
+            # Güvenlik Ağı: -r başarısız olursa çoklu referansta 2. görseli sessizce yutma -> net hata ver!
             if rc != 0 and used_ref_flag and ref_images and not self._cancel_requested:
-                fb_str = min(max(strength, 0.35), 0.75)
+                if len(ref_images) > 1:
+                    self.generation_finished.emit(
+                        False,
+                        f"⚠ {os.path.basename(model_path)} çoklu referans (--ref-image) modunu desteklemiyor "
+                        "(veya Qwen2.5-VL mmproj eksik). Yüz aktarma / çoklu görsel düzenleme için "
+                        "Qwen-Image-Edit (2509/2511 + mmproj) veya FLUX.2-Klein kullanın."
+                    )
+                    return
+                fb_str = min(max(strength, 0.25), 0.42)
                 self.log_received.emit(
-                    f"[i] Model --ref-image (-r) ile hata döndürdü (kod {rc}) -> Otomatik Img2Img (--init-img, güç={fb_str:.2f}) ile yeniden deneniyor..."
+                    f"[!] Model --ref-image (-r) desteklemedi (kod {rc}) -> Yüzü fazla bozmamak için düşük güçlü Img2Img (--init-img, güç={fb_str:.2f}) deneniyor..."
                 )
                 fb_cmd = list(base_cmd_no_ref) + ["-i", ref_images[0], "--strength", f"{fb_str:.2f}"]
                 rc, lines = self._run_process(fb_cmd, env, str(work_dir), preview_file=(prev_file if params.get("live_preview", True) else None))
@@ -570,10 +645,28 @@ class PhotoEngineManager(QObject):
                 tag = f"v{idx + 1}" if len(produced) > 1 else ""
                 dst = self._build_output_path(out_dir, raw_prompt, out_fmt, name_mode, suffix_tag=tag)
                 shutil.move(str(src_f), str(dst))
+                if mask_path and ref_images and os.path.isfile(ref_images[0]):
+                    feather_val = int(params.get('mask_feather', 10))
+                    if _composite_masked_output(ref_images[0], dst, mask_path, feather_px=feather_val):
+                        self.log_received.emit("[✓] Maske dışı orijinal pikseller %100 korundu (yumuşak geçişli birleştirme).")
                 rw, rh = width, height
                 try:
                     with Image.open(dst) as im:
                         rw, rh = im.size
+                except Exception:
+                    pass
+                try:
+                    if dst.suffix.lower() == ".png":
+                        with Image.open(dst) as im_meta:
+                            meta = PngInfo()
+                            meta.add_text("prompt", str(raw_prompt or ""))
+                            meta.add_text("negative_prompt", str(neg_prompt or ""))
+                            meta.add_text("model", os.path.basename(model_path))
+                            meta.add_text("steps", str(steps))
+                            meta.add_text("cfg", f"{cfg_scale:.2f}")
+                            meta.add_text("seed", str(seed_val + idx))
+                            meta.add_text("sampler", str(sampler))
+                            im_meta.save(dst, format="PNG", pnginfo=meta)
                 except Exception:
                     pass
                 self._emit_result(dst, raw_prompt, neg_prompt, model_path, rw, rh, steps, cfg_scale, seed_val + idx, elapsed, active_backend)

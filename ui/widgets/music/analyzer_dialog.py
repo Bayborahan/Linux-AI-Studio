@@ -6,6 +6,7 @@ from PyQt6.QtWidgets import (
     QMessageBox, QApplication
 )
 from PyQt6.QtCore import Qt, pyqtSignal, pyqtSlot
+from core.i18n import i18n
 from core.music.analyzer import MusicAudioAnalyzerWorker, abc_to_midi
 
 
@@ -20,7 +21,7 @@ class MusicAudioAnalyzerDialog(QDialog):
 
     def __init__(self, initial_audio: str = "", parent=None):
         super().__init__(parent)
-        self.setWindowTitle("🎼 Sesten Nota, Söz ve Stil Analizi")
+        self.setWindowTitle(i18n.pick("🎼 Sesten Nota, Söz ve Stil Analizi", "🎼 Audio to Score, Lyrics & Style Analysis"))
         self.resize(740, 580)
         self._audio_path = initial_audio
         self._worker = None
@@ -35,19 +36,19 @@ class MusicAudioAnalyzerDialog(QDialog):
         root.setSpacing(10)
 
         top = QHBoxLayout()
-        self.file_lbl = QLabel("Henüz ses dosyası seçilmedi.")
+        self.file_lbl = QLabel(i18n.pick("Henüz ses dosyası seçilmedi.", "No audio file selected yet."))
         self.file_lbl.setProperty("role", "mono-path")
         self.file_lbl.setWordWrap(True)
-        pick_btn = QPushButton("📂 Ses Dosyası Seç...")
+        pick_btn = QPushButton(i18n.pick("📂 Ses Dosyası Seç...", "📂 Select Audio File..."))
         pick_btn.clicked.connect(self._pick_audio)
         top.addWidget(self.file_lbl, 1)
         top.addWidget(pick_btn)
         root.addLayout(top)
 
         opts = QHBoxLayout()
-        self.chk_understand = QCheckBox("🎧 Stil, Sözler (Vokal), BPM & Ton (ace-understand)")
+        self.chk_understand = QCheckBox(i18n.pick("🎧 Stil, Sözler (Vokal), BPM & Ton (ace-understand)", "🎧 Style, Lyrics, BPM & Key (ace-understand)"))
         self.chk_understand.setChecked(True)
-        self.chk_transcribe = QCheckBox("🎼 Melodi & Akor Notası ABC/MIDI (yue-transcribe)")
+        self.chk_transcribe = QCheckBox(i18n.pick("🎼 Melodi & Akor Notası ABC/MIDI (yue-transcribe)", "🎼 Melody & Chords ABC/MIDI (yue-transcribe)"))
         self.chk_transcribe.setChecked(True)
         opts.addWidget(self.chk_understand)
         opts.addWidget(self.chk_transcribe)
@@ -55,10 +56,10 @@ class MusicAudioAnalyzerDialog(QDialog):
         root.addLayout(opts)
 
         act_row = QHBoxLayout()
-        self.run_btn = QPushButton("▶ Analizi Başlat")
+        self.run_btn = QPushButton(i18n.pick("▶ Analizi Başlat", "▶ Start Analysis"))
         self.run_btn.setProperty("class", "primary-btn")
         self.run_btn.clicked.connect(self._start_analysis)
-        self.status_lbl = QLabel("Hazır")
+        self.status_lbl = QLabel(i18n.pick("Hazır", "Ready"))
         self.status_lbl.setProperty("role", "model-meta")
         act_row.addWidget(self.run_btn)
         act_row.addWidget(self.status_lbl, 1)
@@ -79,7 +80,7 @@ class MusicAudioAnalyzerDialog(QDialog):
         l1.addWidget(QLabel("Çıkarılan Vokal / Şarkı Sözleri:"))
         self.lyrics_edit = QTextEdit()
         l1.addWidget(self.lyrics_edit, 1)
-        self.tabs.addTab(t1, "🎧 Stil & Vokal Sözleri")
+        self.tabs.addTab(t1, i18n.pick("🎧 Stil && Vokal Sözleri", "🎧 Style && Lyrics"))
 
         # Sekme 2: ABC Nota & Akorlar + MIDI Dışa Aktarma
         t2 = QFrame()
@@ -97,7 +98,7 @@ class MusicAudioAnalyzerDialog(QDialog):
         self.abc_edit = QTextEdit()
         self.abc_edit.setObjectName("TerminalBox")
         l2.addWidget(self.abc_edit, 1)
-        self.tabs.addTab(t2, "🎼 Nota & Akor (ABC / MIDI)")
+        self.tabs.addTab(t2, i18n.pick("🎼 Nota && Akor (ABC / MIDI)", "🎼 Score && Chords (ABC / MIDI)"))
 
         root.addWidget(self.tabs, 1)
 
@@ -107,11 +108,11 @@ class MusicAudioAnalyzerDialog(QDialog):
         self.notes_lbl.setWordWrap(True)
         foot.addWidget(self.notes_lbl, 1)
 
-        self.apply_btn = QPushButton("✨ Müzik Studio'ya Aktar")
+        self.apply_btn = QPushButton(i18n.pick("✨ Müzik Studio'ya Aktar", "✨ Apply to Music Studio"))
         self.apply_btn.setProperty("class", "primary-btn")
         self.apply_btn.setEnabled(False)
         self.apply_btn.clicked.connect(self._apply_to_studio)
-        close_btn = QPushButton("Kapat")
+        close_btn = QPushButton(i18n.pick("Kapat", "Close"))
         close_btn.clicked.connect(self.close)
         foot.addWidget(self.apply_btn)
         foot.addWidget(close_btn)

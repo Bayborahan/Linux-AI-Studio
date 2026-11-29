@@ -18,6 +18,7 @@ from PyQt6.QtCore import (
 from core.config_manager import ConfigManager
 from core.model_config_store import ModelConfigStore
 from core.model_scanner import ModelScanner
+from core.photo.library import resolve_photo_ref_capability
 from core.photo import (
     PhotoEngineManager,
     PhotoLibraryStore,
@@ -89,12 +90,13 @@ class _RefDropBox(QFrame):
         lay.addWidget(self.text_lbl, 1)
 
     def set_count(self, cnt: int, max_cnt: int = 4):
+        self._last_cnt = (cnt, max_cnt)
         if cnt >= max_cnt:
-            self.text_lbl.setText(f"Maksimum referans sayısına ulaşıldı ({cnt}/{max_cnt})")
+            self.text_lbl.setText(i18n.tr("photo.ref_drop_full", "Maksimum referans sayısına ulaşıldı ({cnt}/{max})").format(cnt=cnt, max=max_cnt))
         elif cnt > 0:
-            self.text_lbl.setText(f"+ Başka görsel ekle veya sürükle ({cnt}/{max_cnt} • Karma için)")
+            self.text_lbl.setText(i18n.tr("photo.ref_drop_more", "+ Başka görsel ekle veya sürükle ({cnt}/{max} • Karma için)").format(cnt=cnt, max=max_cnt))
         else:
-            self.text_lbl.setText("Referans görsel ekle veya sürükle (1–4 görsel karma)")
+            self.text_lbl.setText(i18n.tr("photo.ref_drop_empty", "Referans görsel ekle veya sürükle (1–4 görsel karma)"))
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -133,6 +135,11 @@ class PhotoStudioView(QWidget):
 
     def __init__(self, llm_engine=None, gateway=None, download_manager=None, parent=None):
         super().__init__(parent)
+        self._last_before_path = ""
+        self._history_stack = []
+        self._history_idx = -1
+        self._cached_img_meta = {}
+        self._navigating_history = False
         self.setObjectName("PhotoStudioView")
         self.config = ConfigManager()
         self.model_store = ModelConfigStore()
@@ -236,7 +243,7 @@ class PhotoStudioView(QWidget):
         c.addLayout(p_hdr)
 
         self.prompt_text = QTextEdit()
-        self.prompt_text.setFixedHeight(70)
+        self.prompt_text.setFixedHeight(132)
         self.prompt_text.setPlaceholderText("Hayal ettiğiniz görseli detaylı tarif edin...")
         c.addWidget(self.prompt_text)
 
@@ -299,6 +306,7 @@ class PhotoStudioView(QWidget):
             "Çıktı genişlik/yüksekliğini 1. referans fotoğrafın en-boy oranına (64px katı) otomatik uydurur.",
             "Auto-aligns output aspect ratio to Reference #1 (multiple of 64px)."
         ))
+        self.ref_effect_combo.currentIndexChanged.connect(self._refresh_ref_capability_ui)
         rc_row.addWidget(self.ref_effect_combo, 1)
         rc_row.addWidget(self.ref_match_ratio_chk)
         self.ref_ctrl_wrap.setVisible(False)
@@ -387,7 +395,64 @@ class PhotoStudioView(QWidget):
         self.canvas_info_lbl.setProperty("class", "mini-btn")
         self.canvas_info_lbl.setToolTip("Görseli ekrana sığdırmak için tıklayın")
         self.canvas_info_lbl.clicked.connect(lambda: self.canvas.fit_to_view())
+        self.canvas_info_lbl.setMinimumWidth(0)
         top_bar.addWidget(self.canvas_info_lbl)
+
+        self.undo_btn = QPushButton()
+        self.undo_btn.setProperty("class", "music-icon-btn")
+        self.undo_btn.setFixedSize(28, 28)
+        self.undo_btn.setIcon(load_svg_icon("photo_undo.svg", "#cbd5e1", 15))
+        self.undo_btn.setToolTip(i18n.pick("Önceki görsele geri dön (Geri Al)", "Undo Canvas Step"))
+        self.undo_btn.setEnabled(False)
+        self.undo_btn.clicked.connect(self._on_undo_canvas)
+        top_bar.addWidget(self.undo_btn)
+
+        self.redo_btn = QPushButton()
+        self.redo_btn.setProperty("class", "music-icon-btn")
+        self.redo_btn.setFixedSize(28, 28)
+        self.redo_btn.setIcon(load_svg_icon("photo_redo.svg", "#cbd5e1", 15))
+        self.redo_btn.setToolTip(i18n.pick("Sonraki görsele geç (İleri Al)", "Redo Canvas Step"))
+        self.redo_btn.setEnabled(False)
+        self.redo_btn.clicked.connect(self._on_redo_canvas)
+        top_bar.addWidget(self.redo_btn)
+
+        self.split_view_btn = QPushButton()
+        self.split_view_btn.setProperty("class", "music-icon-btn")
+        self.split_view_btn.setCheckable(True)
+        self.split_view_btn.setFixedSize(28, 28)
+        self.split_view_btn.setIcon(load_svg_icon("photo_compare.svg", "#c084fc", 15))
+        self.split_view_btn.setToolTip(i18n.pick("Öncesi / Sonrası Karşılaştırma Perdesi (Sürgüyü sağa-sola kaydır)", "Before / After Split Slider"))
+        self.split_view_btn.toggled.connect(self._on_toggle_split_view)
+        top_bar.addWidget(self.split_view_btn)
+
+        self.var_subtle_btn = QPushButton()
+        self.var_subtle_btn.setProperty("class", "music-icon-btn")
+        self.var_subtle_btn.setFixedSize(28, 28)
+        self.var_subtle_btn.setIcon(load_svg_icon("photo_var_subtle.svg", "#38bdf8", 15))
+        self.var_subtle_btn.setToolTip(i18n.pick("Hafif Varyasyon Üret (güç=0.32 — kompozisyonu korur)", "Subtle Variation (0.32)"))
+        self.var_subtle_btn.clicked.connect(lambda: self._run_quick_variation(0.32))
+        top_bar.addWidget(self.var_subtle_btn)
+
+        self.var_strong_btn = QPushButton()
+        self.var_strong_btn.setProperty("class", "music-icon-btn")
+        self.var_strong_btn.setFixedSize(28, 28)
+        self.var_strong_btn.setIcon(load_svg_icon("photo_var_strong.svg", "#f59e0b", 15))
+        self.var_strong_btn.setToolTip(i18n.pick("Güçlü Varyasyon Üret (güç=0.58 — daha yaratıcı)", "Strong Variation (0.58)"))
+        self.var_strong_btn.clicked.connect(lambda: self._run_quick_variation(0.58))
+        top_bar.addWidget(self.var_strong_btn)
+
+        self.restore_meta_btn = QPushButton(i18n.pick("Tarif", "Recipe"))
+        self.restore_meta_btn.setProperty("class", "mini-btn")
+        self.restore_meta_btn.setIcon(load_svg_icon("photo_recipe.svg", "#fbbf24", 14))
+        self.restore_meta_btn.setToolTip(i18n.pick("PNG içine gömülü orijinal istem ve ayarları geri yükle", "Restore PNG recipe metadata"))
+        self.restore_meta_btn.setVisible(False)
+        self.restore_meta_btn.clicked.connect(self._on_restore_recipe_clicked)
+        top_bar.addWidget(self.restore_meta_btn)
+
+        top_bar.addStretch(1)
+
+        edit_bar = QHBoxLayout()
+        edit_bar.setSpacing(6)
 
         self.magic_edit_input = QLineEdit()
         self.magic_edit_input.setPlaceholderText(i18n.pick(
@@ -395,14 +460,24 @@ class PhotoStudioView(QWidget):
             "Canvas Edit (e.g. 'make hair longer', 'restore old photo', 'turn sky to night')..."
         ))
         self.magic_edit_input.returnPressed.connect(self._run_magic_edit)
-        top_bar.addWidget(self.magic_edit_input, 1)
+        self.magic_edit_input.setMinimumWidth(110)
+        edit_bar.addWidget(self.magic_edit_input, 1)
+
+        self.magic_enhance_btn = QPushButton()
+        self.magic_enhance_btn.setProperty("class", "music-icon-btn")
+        self.magic_enhance_btn.setFixedSize(28, 28)
+        self.magic_enhance_btn.setIcon(load_svg_icon("photo_enhance.svg", "#f472b6", 15))
+        self.magic_enhance_btn.setToolTip(i18n.pick("Sihirli İstem: Düzenleme komutunu İngilizceye çevirip zenginleştir", "Enhance & translate prompt"))
+        self.magic_enhance_btn.clicked.connect(lambda: self._enhance_input_field(self.magic_edit_input))
+        edit_bar.addWidget(self.magic_enhance_btn)
 
         self.magic_mode_combo = QComboBox()
         self.magic_mode_combo.setFixedWidth(148)
-        self.magic_mode_combo.addItem(i18n.pick("✨ Hafif Rötuş (0.45)", "✨ Subtle Edit (0.45)"), ("subtle", "init_img", 0.45))
-        self.magic_mode_combo.addItem(i18n.pick("🪄 Restorasyon (0.28)", "🪄 Restore Photo (0.28)"), ("restore", "init_img", 0.28))
-        self.magic_mode_combo.addItem(i18n.pick("🎨 Orta Değişim (0.62)", "🎨 Medium Edit (0.62)"), ("medium", "init_img", 0.62))
+        self.magic_mode_combo.addItem(i18n.pick("⚡ Akıllı Oto (Yüzü Koru)", "⚡ Smart Auto (Keep Face)"), ("auto", "auto", 0.34))
         self.magic_mode_combo.addItem(i18n.pick("🧩 Ref-Edit (-r)", "🧩 Native Ref-Edit (-r)"), ("ref_edit", "ref_image", 0.55))
+        self.magic_mode_combo.addItem(i18n.pick("✨ Hafif Rötuş (0.35)", "✨ Subtle Edit (0.35)"), ("subtle", "init_img", 0.35))
+        self.magic_mode_combo.addItem(i18n.pick("🪄 Restorasyon (0.25)", "🪄 Restore Photo (0.25)"), ("restore", "init_img", 0.25))
+        self.magic_mode_combo.addItem(i18n.pick("🎨 Orta Değişim (0.55)", "🎨 Medium Edit (0.55)"), ("medium", "init_img", 0.55))
         self.magic_mode_combo.setToolTip(i18n.pick(
             "Fotoğrafı ne kadar koruyarak düzenleyeceğinizi seçin:\n"
             "• Restorasyon (0.28): Fotoğrafı bozmadan netleştirir ve onarır.\n"
@@ -411,43 +486,73 @@ class PhotoStudioView(QWidget):
             "• Ref-Edit (-r): Qwen-Image / FLUX-3 Klein / Flux Kontext için yerel referans düzenleme.",
             "Choose preservation vs edit strength for the canvas image."
         ))
-        top_bar.addWidget(self.magic_mode_combo)
+        edit_bar.addWidget(self.magic_mode_combo)
 
         self.mask_brush_btn = QPushButton(i18n.pick("Maske", "Mask"))
         self.mask_brush_btn.setProperty("class", "mini-btn")
         self.mask_brush_btn.setCheckable(True)
         self.mask_brush_btn.setIcon(load_svg_icon("ui_brush.svg", "#c084fc", 14))
         self.mask_brush_btn.setToolTip(i18n.pick(
-            "Bölgesel Inpaint Fırçası: Sol tıkla sadece değişecek bölgeyi boya (örn. saç), sağ tıkla sil. Boyanmayan yerler %100 korunur!",
-            "Inpaint Mask Brush: Left-click to paint area to edit, right-click to erase. Unpainted areas stay 100% preserved!"
+            "Bölgesel Inpaint Fırçası: Sol tıkla sadece değişecek bölgeyi boya, sağ tıkla sil. Boyanmayan yerler %100 korunur!",
+            "Inpaint Mask Brush: Left-click to paint, right-click to erase. Unpainted areas stay 100% preserved!"
         ))
         self.mask_brush_btn.toggled.connect(self._on_mask_brush_toggled)
-        top_bar.addWidget(self.mask_brush_btn)
+        edit_bar.addWidget(self.mask_brush_btn)
+
+        self.magic_go_btn = QPushButton(i18n.pick("Uygula", "Apply"))
+        self.magic_go_btn.setProperty("class", "primary-btn")
+        self.magic_go_btn.setIcon(load_svg_icon("music_sparkles.svg", "#ffffff", 14))
+        self.magic_go_btn.setToolTip(i18n.pick("Tuvaldeki mevcut görsel üzerinde düzenleme / restorasyon / inpaint uygula", "Apply edit / restore / inpaint to canvas"))
+        self.magic_go_btn.clicked.connect(self._run_magic_edit)
+        edit_bar.addWidget(self.magic_go_btn)
+
+        # Bağlamsal Maske Araç Çubuğu (Yalnızca Maske aktifken veya boyalı maske varken görünür)
+        self.mask_sub_bar = QWidget()
+        msb_l = QHBoxLayout(self.mask_sub_bar)
+        msb_l.setContentsMargins(2, 0, 2, 0)
+        msb_l.setSpacing(6)
+
+        self.lbl_bsz = QLabel(i18n.tr("photo.brush_lbl", "Fırça:"))
+        self.lbl_bsz.setProperty("role", "model-meta")
+        msb_l.addWidget(self.lbl_bsz)
 
         self.mask_size_spin = QSpinBox()
         self.mask_size_spin.setRange(10, 200)
         self.mask_size_spin.setSingleStep(8)
         self.mask_size_spin.setValue(48)
         self.mask_size_spin.setSuffix("px")
-        self.mask_size_spin.setFixedWidth(64)
-        self.mask_size_spin.setVisible(False)
+        self.mask_size_spin.setFixedWidth(68)
         self.mask_size_spin.valueChanged.connect(lambda v: self.canvas.set_brush_size(v))
-        top_bar.addWidget(self.mask_size_spin)
+        msb_l.addWidget(self.mask_size_spin)
 
-        self.mask_clear_btn = QPushButton("✖")
+        self.lbl_fth = QLabel(i18n.tr("photo.feather_lbl", "Yumuşatma:"))
+        self.lbl_fth.setProperty("role", "model-meta")
+        msb_l.addWidget(self.lbl_fth)
+
+        self.mask_feather_spin = QSpinBox()
+        self.mask_feather_spin.setRange(0, 36)
+        self.mask_feather_spin.setValue(10)
+        self.mask_feather_spin.setSuffix("px")
+        self.mask_feather_spin.setFixedWidth(64)
+        self.mask_feather_spin.setToolTip(i18n.pick("Maske kenar geçiş yumuşatma (feather) yarıçapı", "Mask edge feather radius"))
+        msb_l.addWidget(self.mask_feather_spin)
+
+        self.mask_invert_btn = QPushButton(i18n.pick("Ters Çevir", "Invert"))
+        self.mask_invert_btn.setProperty("class", "mini-btn")
+        self.mask_invert_btn.setIcon(load_svg_icon("photo_invert_mask.svg", "#c084fc", 14))
+        self.mask_invert_btn.setToolTip(i18n.pick("Boyanmayan alanı seç (ör. kendini boyayıp ters çevirerek arka planı değiştir)", "Invert painted mask"))
+        self.mask_invert_btn.clicked.connect(self._on_invert_mask)
+        msb_l.addWidget(self.mask_invert_btn)
+
+        self.mask_clear_btn = QPushButton(i18n.pick("Temizle", "Clear"))
         self.mask_clear_btn.setProperty("class", "mini-btn")
-        self.mask_clear_btn.setFixedWidth(26)
+        self.mask_clear_btn.setIcon(load_svg_icon("photo_clear_mask.svg", "#f87171", 14))
         self.mask_clear_btn.setToolTip(i18n.pick("Boyalı maskeyi temizle", "Clear painted mask"))
-        self.mask_clear_btn.setVisible(False)
-        self.mask_clear_btn.clicked.connect(lambda: self.canvas.clear_mask())
-        top_bar.addWidget(self.mask_clear_btn)
+        self.mask_clear_btn.clicked.connect(self._on_clear_mask)
+        msb_l.addWidget(self.mask_clear_btn)
 
-        self.magic_go_btn = QPushButton("Uygula")
-        self.magic_go_btn.setProperty("class", "primary-btn")
-        self.magic_go_btn.setIcon(load_svg_icon("music_sparkles.svg", "#ffffff", 14))
-        self.magic_go_btn.setToolTip("Tuvaldeki mevcut görsel üzerinde düzenleme / restorasyon / inpaint uygula")
-        self.magic_go_btn.clicked.connect(self._run_magic_edit)
-        top_bar.addWidget(self.magic_go_btn)
+        msb_l.addStretch(1)
+        self.mask_sub_bar.setVisible(False)
 
         self.upscale_btn = QPushButton("Upscale")
         self.upscale_btn.setProperty("class", "mini-btn")
@@ -514,6 +619,8 @@ class PhotoStudioView(QWidget):
         top_bar.addWidget(self.model_pill_btn)
 
         r.addLayout(top_bar)
+        r.addLayout(edit_bar)
+        r.addWidget(self.mask_sub_bar)
 
         # Orta Gövde: Sol Canvas + Film Şeridi | Sağ Kayar Model Çekmecesi
         mid_row = QHBoxLayout()
@@ -541,13 +648,14 @@ class PhotoStudioView(QWidget):
         cfl.setContentsMargins(8, 6, 8, 6)
         cfl.setSpacing(4)
         ch = QHBoxLayout()
-        ct = QLabel(">_ Görsel Motoru Logları (sd-cli / Cortiq)")
-        ct.setProperty("role", "section-title")
-        ch.addWidget(ct, 1)
-        b_cp = QPushButton("Kopyala"); b_cp.setProperty("class", "mini-btn"); b_cp.clicked.connect(lambda: QApplication.clipboard().setText(self.console_box.toPlainText()))
-        b_cl = QPushButton("Temizle"); b_cl.setProperty("class", "mini-btn"); b_cl.clicked.connect(lambda: self.console_box.clear())
-        b_hd = QPushButton("✖"); b_hd.setProperty("class", "mini-btn"); b_hd.setFixedWidth(26); b_hd.clicked.connect(lambda: self._set_console_visible(False))
-        for wb in (b_cp, b_cl, b_hd):
+        self.console_title_lbl = QLabel(">_ Görsel Motoru Logları (sd-cli / Cortiq)")
+        self.console_title_lbl.setProperty("role", "section-title")
+        ch.addWidget(self.console_title_lbl, 1)
+        self.console_copy_btn = QPushButton("Kopyala"); self.console_copy_btn.setProperty("class", "mini-btn"); self.console_copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(self.console_box.toPlainText()))
+        self.console_clr_btn = QPushButton("Temizle"); self.console_clr_btn.setProperty("class", "mini-btn"); self.console_clr_btn.clicked.connect(lambda: self.console_box.clear())
+        b_hd = QPushButton(""); b_hd.setProperty("class", "mini-btn"); b_hd.setFixedWidth(26); b_hd.clicked.connect(lambda: self._set_console_visible(False))
+        b_hd.setIcon(load_svg_icon("photo_clear_mask.svg", "#f87171", 14))
+        for wb in (self.console_copy_btn, self.console_clr_btn, b_hd):
             ch.addWidget(wb)
         cfl.addLayout(ch)
         self.console_box = QTextEdit()
@@ -594,7 +702,7 @@ class PhotoStudioView(QWidget):
         self.model_drawer.setMinimumWidth(0)
         self.model_drawer.setMaximumWidth(0)
         self.model_drawer.setVisible(False)
-        self.model_drawer.config_changed.connect(self._update_model_pill)
+        self.model_drawer.config_changed.connect(self._on_model_drawer_changed)
         self.model_drawer.hardware_alloc_changed.connect(lambda _d: self.hardware_changed.emit())
         self.model_drawer.close_requested.connect(lambda: self.model_pill_btn.setChecked(False))
         self.model_drawer.refresh_requested.connect(self._refresh_models)
@@ -619,8 +727,8 @@ class PhotoStudioView(QWidget):
         top_r = QHBoxLayout()
         self.sel_styles_lbl = QLabel("Seçili stil yok")
         self.sel_styles_lbl.setProperty("role", "model-meta")
-        b_clr = QPushButton("Temizle"); b_clr.setProperty("class", "mini-btn"); b_clr.clicked.connect(self._clear_styles)
-        top_r.addWidget(self.sel_styles_lbl, 1); top_r.addWidget(b_clr)
+        self.style_clr_btn = QPushButton("Temizle"); self.style_clr_btn.setProperty("class", "mini-btn"); self.style_clr_btn.clicked.connect(self._clear_styles)
+        top_r.addWidget(self.sel_styles_lbl, 1); top_r.addWidget(self.style_clr_btn)
         vl.addLayout(top_r)
 
         for cat_name, items in STYLE_CATEGORIES:
@@ -663,13 +771,15 @@ class PhotoStudioView(QWidget):
             grid.addWidget(btn, idx // 3, idx % 3)
         vl.addLayout(grid)
 
-        vl.addWidget(QLabel("Temel Çözünürlük (Base Resolution):"))
+        self.base_res_lbl = QLabel("Temel Çözünürlük (Base Resolution):")
+        vl.addWidget(self.base_res_lbl)
         self.res_combo = QComboBox()
         self.res_combo.currentIndexChanged.connect(self._on_res_preset_changed)
         vl.addWidget(self.res_combo)
 
         cust_row = QHBoxLayout()
-        cust_row.addWidget(QLabel("Özel:"))
+        self.custom_res_lbl = QLabel("Özel:")
+        cust_row.addWidget(self.custom_res_lbl)
         self.w_spin = QSpinBox(); self.w_spin.setRange(256, 2048); self.w_spin.setSingleStep(64); self.w_spin.setValue(1344)
         self.h_spin = QSpinBox(); self.h_spin.setRange(256, 2048); self.h_spin.setSingleStep(64); self.h_spin.setValue(768)
         cust_row.addWidget(self.w_spin, 1); cust_row.addWidget(QLabel("×")); cust_row.addWidget(self.h_spin, 1)
@@ -686,13 +796,13 @@ class PhotoStudioView(QWidget):
         vl.setSpacing(8)
 
         hdr = QHBoxLayout()
-        lbl = QLabel("FİLTRE PRESETLERİ")
-        lbl.setProperty("role", "model-meta")
-        b_rst = QPushButton("Sıfırla")
-        b_rst.setProperty("class", "mini-btn")
-        b_rst.setIcon(load_svg_icon("photo_reset.svg", "#cbd5e1", 13))
-        b_rst.clicked.connect(self._reset_filters)
-        hdr.addWidget(lbl, 1); hdr.addWidget(b_rst)
+        self.filter_presets_lbl = QLabel("FİLTRE PRESETLERİ")
+        self.filter_presets_lbl.setProperty("role", "model-meta")
+        self.filter_reset_btn = QPushButton("Sıfırla")
+        self.filter_reset_btn.setProperty("class", "mini-btn")
+        self.filter_reset_btn.setIcon(load_svg_icon("photo_reset.svg", "#cbd5e1", 13))
+        self.filter_reset_btn.clicked.connect(self._reset_filters)
+        hdr.addWidget(self.filter_presets_lbl, 1); hdr.addWidget(self.filter_reset_btn)
         vl.addLayout(hdr)
 
         # Yatay tekerlek izoleli hazır filtre önizleme şeridi (yazılar scrollbar üstünde net görünür)
@@ -765,7 +875,8 @@ class PhotoStudioView(QWidget):
         vl.setContentsMargins(6, 10, 6, 8)
         vl.setSpacing(10)
 
-        vl.addWidget(QLabel("Çıktı Formatı:"))
+        self.out_fmt_lbl = QLabel("Çıktı Formatı:")
+        vl.addWidget(self.out_fmt_lbl)
         fmt_row = QHBoxLayout()
         fmt_row.setSpacing(6)
         self._fmt_btns = {}
@@ -779,7 +890,8 @@ class PhotoStudioView(QWidget):
             fmt_row.addWidget(b, 1)
         vl.addLayout(fmt_row)
 
-        vl.addWidget(QLabel("Dosya Adlandırma:"))
+        self.fname_mode_lbl = QLabel("Dosya Adlandırma:")
+        vl.addWidget(self.fname_mode_lbl)
         nm_row = QHBoxLayout()
         nm_row.setSpacing(6)
         self._name_btns = {}
@@ -803,26 +915,125 @@ class PhotoStudioView(QWidget):
     # ==================== Etkileşim & Yardımcılar ====================
     def retranslate_ui(self):
         self._update_model_pill()
-        self.status_lbl.setText(i18n.tr("photo.status_ready", "Durum: Hazır"))
+        if not self._is_generating:
+            self.status_lbl.setText(i18n.tr("photo.status_ready", "Durum: Hazır"))
+            self.progress_bar.setFormat(i18n.tr("photo.ready", "Hazır"))
         self.lbl_p.setText(i18n.tr("photo.prompt_label", "POZİTİF İSTEM"))
         self.prompt_text.setPlaceholderText(i18n.tr("photo.prompt_placeholder", "Hayal ettiğiniz görseli detaylı tarif edin..."))
         self.lbl_n.setText(i18n.tr("photo.neg_label", "NEGATİF İSTEM"))
         self.neg_edit.setPlaceholderText(i18n.tr("photo.neg_placeholder", "Hariç tutulacaklar..."))
         self._update_ref_header_label()
-        self.b_use_cv.setText(i18n.pick("+ Tuvali Ekle", "+ Add Canvas"))
+        self.b_use_cv.setText(i18n.tr("photo.add_canvas_btn", "+ Tuvali Ekle"))
+        self.b_use_cv.setToolTip(i18n.tr("photo.add_canvas_tip", "Ortadaki tuvaldeki aktif görseli referans listesine ekle"))
+        self.b_clr_refs.setText(i18n.tr("photo.clear", "Temizle"))
+        self.ref_drop.set_count(len(self._ref_images), 4)
+        self.ref_match_ratio_chk.setText(i18n.tr("photo.match_ratio", "Oranı koru"))
+        self.ref_match_ratio_chk.setToolTip(i18n.tr("photo.match_ratio_tip", "Çıktı oranını 1. referansa uydurur."))
+
+        ref_eff_labels = [
+            i18n.pick("Referans: Oto (Model Yöntemi)", "Ref: Auto (Model Native)"),
+            i18n.pick("Hafif Benzerlik / Rötuş (0.40)", "Subtle Ref / Retouch (0.40)"),
+            i18n.pick("Dengeli Referans (0.58)", "Balanced Ref (0.58)"),
+            i18n.pick("Yaratıcı / Güçlü Değişim (0.75)", "Creative Ref (0.75)"),
+            i18n.pick("Çoklu Ref / Karma (-r)", "Multi-Ref / Mix (-r)"),
+        ]
+        for i_r, txt_r in enumerate(ref_eff_labels):
+            if i_r < self.ref_effect_combo.count():
+                self.ref_effect_combo.setItemText(i_r, txt_r)
+
+        magic_mode_labels = [
+            i18n.pick("⚡ Akıllı Oto (Yüzü Koru)", "⚡ Smart Auto (Keep Face)"),
+            i18n.pick("🧩 Ref-Edit (-r)", "🧩 Native Ref-Edit (-r)"),
+            i18n.pick("✨ Hafif Rötuş (0.35)", "✨ Subtle Edit (0.35)"),
+            i18n.pick("🪄 Restorasyon (0.25)", "🪄 Restore Photo (0.25)"),
+            i18n.pick("🎨 Orta Değişim (0.55)", "🎨 Medium Edit (0.55)"),
+        ]
+        for i_m, txt_m in enumerate(magic_mode_labels):
+            if i_m < self.magic_mode_combo.count():
+                self.magic_mode_combo.setItemText(i_m, txt_m)
+
         self.ai_prompt_btn.setText(i18n.tr("photo.ai_write", "AI Yaz"))
+        self.ai_prompt_btn.setToolTip(i18n.tr("photo.ai_write_tip", "Yerel LLM ile istem yaz"))
         self.b_clrp.setText(i18n.tr("photo.clear", "Temizle"))
         self.tool_tabs.setTabText(0, i18n.tr("photo.tab_style", "Stil"))
         self.tool_tabs.setTabText(1, i18n.tr("photo.tab_size", "Boyut"))
         self.tool_tabs.setTabText(2, i18n.tr("photo.tab_filters", "Filtreler"))
         self.tool_tabs.setTabText(3, i18n.tr("photo.tab_file", "Dosya"))
+        if hasattr(self, "style_clr_btn"):
+            self.style_clr_btn.setText(i18n.tr("photo.clear", "Temizle"))
+        if not self._selected_styles and hasattr(self, "sel_styles_lbl"):
+            self.sel_styles_lbl.setText(i18n.tr("photo.no_style_selected", "Seçili stil yok"))
+        if hasattr(self, "base_res_lbl"):
+            self.base_res_lbl.setText(i18n.tr("photo.base_res_label", "Temel Çözünürlük:"))
+        if hasattr(self, "custom_res_lbl"):
+            self.custom_res_lbl.setText(i18n.tr("photo.custom_label", "Özel:"))
+        if hasattr(self, "filter_presets_lbl"):
+            self.filter_presets_lbl.setText(i18n.tr("photo.filter_presets_title", "FİLTRE PRESETLERİ"))
+        if hasattr(self, "filter_reset_btn"):
+            self.filter_reset_btn.setText(i18n.tr("photo.reset_btn", "Sıfırla"))
+        if hasattr(self, "out_fmt_lbl"):
+            self.out_fmt_lbl.setText(i18n.tr("photo.out_format_label", "Çıktı Formatı:"))
+        if hasattr(self, "fname_mode_lbl"):
+            self.fname_mode_lbl.setText(i18n.tr("photo.filename_mode_label", "Dosya Adlandırma:"))
+        if hasattr(self, "_name_btns"):
+            if "prompt" in self._name_btns:
+                self._name_btns["prompt"].setText(i18n.tr("photo.name_from_prompt", "Prompttan"))
+            if "date" in self._name_btns:
+                self._name_btns["date"].setText(i18n.tr("photo.name_from_date", "Tarih-Saat"))
+
+        for s_i in (1, 2, 3, 4):
+            if s_i in self._stage_pills:
+                self._stage_pills[s_i].setText(i18n.tr(f"photo.stage_{s_i}", self._stage_pills[s_i].text()))
+
         self.gen_btn.setText("  " + i18n.tr("photo.generate", "GÖRSEL ÜRET"))
         self.stop_btn.setText(i18n.tr("photo.stop", "Durdur"))
+
+        if self._orig_pil is None:
+            self.canvas_info_lbl.setText(f"{i18n.tr('photo.canvas_empty', 'Tuval Boş')}  |  %100")
+        self.canvas_info_lbl.setToolTip(i18n.tr("photo.canvas_fit_tip", "Görseli ekrana sığdır"))
+        self.undo_btn.setToolTip(i18n.tr("photo.undo_tip", "Geri Al"))
+        self.redo_btn.setToolTip(i18n.tr("photo.redo_tip", "İleri Al"))
+        self.split_view_btn.setToolTip(i18n.tr("photo.split_tip", "Öncesi / Sonrası Karşılaştırma Perdesi"))
+        self.var_subtle_btn.setToolTip(i18n.tr("photo.var_subtle_tip", "Hafif Varyasyon"))
+        self.var_strong_btn.setToolTip(i18n.tr("photo.var_strong_tip", "Güçlü Varyasyon"))
+        self.restore_meta_btn.setText(i18n.tr("photo.recipe_btn", "Tarif"))
+        self.restore_meta_btn.setToolTip(i18n.tr("photo.recipe_tip", "PNG tarifini geri yükle"))
+
         self.magic_edit_input.setPlaceholderText(i18n.tr("photo.magic_placeholder", "Sihirli Düzenleme..."))
+        self.magic_enhance_btn.setToolTip(i18n.tr("photo.enhance_tip", "İstemi zenginleştir"))
+        self.mask_brush_btn.setText(i18n.tr("photo.mask_btn", "Maske"))
+        self.mask_brush_btn.setToolTip(i18n.tr("photo.mask_tip", "Inpaint Maske Fırçası"))
         self.magic_go_btn.setText(i18n.tr("photo.magic_apply", "Uygula"))
+        if hasattr(self, "lbl_bsz"):
+            self.lbl_bsz.setText(i18n.tr("photo.brush_lbl", "Fırça:"))
+        if hasattr(self, "lbl_fth"):
+            self.lbl_fth.setText(i18n.tr("photo.feather_lbl", "Yumuşatma:"))
+        self.mask_feather_spin.setToolTip(i18n.tr("photo.feather_tip", "Maske kenar yumuşatma"))
+        self.mask_invert_btn.setText(i18n.tr("photo.invert_btn", "Ters Çevir"))
+        self.mask_invert_btn.setToolTip(i18n.tr("photo.invert_tip", "Maskeyi ters çevir"))
+        self.mask_clear_btn.setText(i18n.tr("photo.clear", "Temizle"))
+        self.mask_clear_btn.setToolTip(i18n.tr("photo.clear_mask_tip", "Maskeyi temizle"))
+
         self.upscale_btn.setText(i18n.tr("photo.upscale", "Upscale"))
+        self.upscale_btn.setToolTip(i18n.tr("photo.upscale_tip", "2x Büyüt"))
+        self.remix_btn.setToolTip(i18n.tr("photo.remix_tip", "Remix"))
+        self.to_video_btn.setToolTip(i18n.tr("photo.to_video_tip", "Video Studio I2V"))
+        self.grid_btn.setToolTip(i18n.tr("photo.grid_tip", "Izgara"))
+        self.bg_cycle_btn.setToolTip(i18n.tr("photo.bg_cycle_tip", "Zemin Değiştir"))
+        self.out_folder_btn.setToolTip(i18n.tr("photo.folder_tip", "Klasörü Aç"))
         self.log_btn.setText(i18n.tr("photo.logs", "Loglar"))
         self.import_btn.setText(" " + i18n.tr("photo.import_btn", "İçe Aktar"))
+        self.import_btn.setToolTip(i18n.tr("photo.import_tip", "Görsel İçe Aktar"))
+        if hasattr(self, "console_title_lbl"):
+            self.console_title_lbl.setText(i18n.tr("photo.console_title", ">_ Görsel Motoru Logları"))
+        if hasattr(self, "console_copy_btn"):
+            self.console_copy_btn.setText(i18n.tr("photo.copy_btn", "Kopyala"))
+        if hasattr(self, "console_clr_btn"):
+            self.console_clr_btn.setText(i18n.tr("photo.clear", "Temizle"))
+        if self._ref_images:
+            self._rebuild_ref_slots()
+        else:
+            self._refresh_ref_capability_ui()
 
     def sync_hardware_from_config(self):
         if hasattr(self, "model_drawer"):
@@ -930,7 +1141,7 @@ class PhotoStudioView(QWidget):
         self.b_clr_refs.setVisible(n > 0)
         self.ref_slots_wrap.setVisible(n > 0)
         self.ref_ctrl_wrap.setVisible(n > 0)
-        self.ref_mix_hint.setVisible(n >= 2)
+        self._refresh_ref_capability_ui()
 
         for idx, fp in enumerate(self._ref_images):
             row = QFrame()
@@ -939,8 +1150,24 @@ class PhotoStudioView(QWidget):
             rl.setContentsMargins(6, 4, 6, 4)
             rl.setSpacing(6)
 
-            badge = QLabel(f"#{idx + 1}")
-            badge.setProperty("class", "cap-chip-tech")
+            cap_now = resolve_photo_ref_capability(self.model_drawer.collect_config()) if hasattr(self, "model_drawer") else {}
+            max_ok = int(cap_now.get("max_refs", 4))
+            is_unused = (idx >= max_ok)
+            if is_unused:
+                b_txt = i18n.tr("photo.ref_tag_ignored", "#{idx} · Pasif").format(idx=idx + 1)
+                b_cls = "cap-chip-audio"
+                b_tip = i18n.tr("photo.ref_tip_ignored", "Seçili model bu sıradaki ek referans görseli desteklemiyor (yok sayılır).")
+            elif idx == 0:
+                b_txt = i18n.tr("photo.ref_tag_base", "#1 · Ana Sahne")
+                b_cls = "cap-chip-vision"
+                b_tip = i18n.tr("photo.ref_tip_base", "Image 1 (Ana Sahne): Kadraj, poz, gövde ve genel ışık bu fotoğraftan alınır.")
+            else:
+                b_txt = i18n.tr("photo.ref_tag_transfer", "#{idx} · Aktarım").format(idx=idx + 1)
+                b_cls = "cap-chip-think"
+                b_tip = i18n.tr("photo.ref_tip_transfer", "Image {idx} (Aktarım Kaynağı): Yüz, kıyafet, obje veya stil bu fotoğraftan aktarılır.").format(idx=idx + 1)
+            badge = QLabel(b_txt)
+            badge.setProperty("class", b_cls)
+            badge.setToolTip(b_tip)
             rl.addWidget(badge)
 
             th = QLabel()
@@ -962,14 +1189,15 @@ class PhotoStudioView(QWidget):
                 b_up = QPushButton("▲")
                 b_up.setProperty("class", "mini-btn")
                 b_up.setFixedSize(22, 22)
-                b_up.setToolTip("Üste taşı (Sırayı değiştir)")
+                b_up.setToolTip(i18n.tr("photo.ref_move_up", "Üste taşı (Sırayı değiştir)"))
                 b_up.clicked.connect(lambda _c, i=idx: self._move_ref_up(i))
                 rl.addWidget(b_up)
 
-            b_rm = QPushButton("✖")
+            b_rm = QPushButton("")
+            b_rm.setIcon(load_svg_icon("photo_clear_mask.svg", "#f87171", 14))
             b_rm.setProperty("class", "mini-btn")
             b_rm.setFixedSize(22, 22)
-            b_rm.setToolTip("Bu referansı kaldır")
+            b_rm.setToolTip(i18n.tr("photo.ref_remove", "Bu referansı kaldır"))
             b_rm.clicked.connect(lambda _c, i=idx: self._remove_ref_image(i))
             rl.addWidget(b_rm)
 
@@ -1033,6 +1261,7 @@ class PhotoStudioView(QWidget):
         last_p = self.model_store.get_last_selected("photo")
         self.model_drawer.set_bundles(bundles, preferred_path=last_p)
         self._update_model_pill()
+        self._refresh_ref_capability_ui()
 
     # ==================== Canlı Filtreler & Tuval ====================
     def _exit_compare_if_needed(self):
@@ -1083,7 +1312,7 @@ class PhotoStudioView(QWidget):
         if self._orig_pil is not None:
             self.canvas_info_lbl.setText(f"{self._orig_pil.width}×{self._orig_pil.height}  |  %{pct}")
         else:
-            self.canvas_info_lbl.setText(f"Tuval Boş  |  %{pct}")
+            self.canvas_info_lbl.setText(f"{i18n.tr('photo.canvas_empty', 'Tuval Boş')}  |  %{pct}")
 
     def _open_item_on_canvas(self, item: dict):
         fp = item.get("path", "")
@@ -1099,6 +1328,13 @@ class PhotoStudioView(QWidget):
             return
         self._compare_orig = False
         self._apply_filters_to_canvas(reset_view=True)
+        self._read_image_meta(fp)
+        if not getattr(self, "_navigating_history", False):
+            self._push_history_step(fp)
+        if self._last_before_path and os.path.isfile(self._last_before_path) and os.path.abspath(self._last_before_path) != os.path.abspath(fp):
+            self.canvas.set_before_pixmap(self._last_before_path)
+        elif hasattr(self, "split_view_btn") and self.split_view_btn.isChecked():
+            self.split_view_btn.setChecked(False)
         self._refresh_preset_thumbnails()
         self._render_gallery_strip()
 
@@ -1274,16 +1510,17 @@ class PhotoStudioView(QWidget):
 
     def _on_mask_brush_toggled(self, checked: bool):
         self.canvas.set_mask_mode(checked)
-        self.mask_size_spin.setVisible(checked)
-        self.mask_clear_btn.setVisible(checked or self.canvas.has_mask())
+        self.mask_sub_bar.setVisible(checked or self.canvas.has_mask())
         if checked:
+            if hasattr(self, "split_view_btn") and self.split_view_btn.isChecked():
+                self.split_view_btn.setChecked(False)
             self.status_lbl.setText(i18n.pick(
                 "🖌 Maske Fırçası aktif: Sol tık = değişecek bölgeyi boya • Sağ tık = sil • Orta tuş = kaydır",
                 "🖌 Mask Brush active: Left-click = paint area to edit • Right-click = erase • Middle-drag = pan"
             ))
 
     def _on_canvas_mask_changed(self, has_m: bool):
-        self.mask_clear_btn.setVisible(has_m or self.mask_brush_btn.isChecked())
+        self.mask_sub_bar.setVisible(has_m or self.mask_brush_btn.isChecked())
 
     @staticmethod
     def _fit_dims_to_reference(img_path: str, base_w: int, base_h: int) -> tuple:
@@ -1387,9 +1624,12 @@ class PhotoStudioView(QWidget):
             if self.mask_brush_btn.isChecked():
                 self.mask_brush_btn.setChecked(False)
 
-        # Kanvas düzenlemesinde aktif görsel ana kaynaktır; sadece Ref-Edit modunda ek sol referansları dahil et
-        canvas_abs = os.path.abspath(self._current_image_path)
-        if chosen_ref_mode == "ref_image" and not mask_file:
+        # Kanvas düzenlemesinde aktif görsel ana kaynaktır; Ref-Edit veya Edit-modeli Oto modunda ek sol referansları dahil et
+        self._last_before_path = os.path.abspath(self._current_image_path)
+        canvas_abs = self._last_before_path
+        native_edit_presets = ("qwen_image_edit", "qwen_image_edit_turbo", "flux3_klein", "flux_kontext")
+        is_native_edit = str(cfg.get("preset_key") or "") in native_edit_presets
+        if (chosen_ref_mode == "ref_image" or (chosen_ref_mode == "auto" and is_native_edit)) and not mask_file:
             edit_refs = [canvas_abs] + [p for p in self._ref_images if p != canvas_abs]
         else:
             edit_refs = [canvas_abs]
@@ -1404,6 +1644,7 @@ class PhotoStudioView(QWidget):
             "edit_mode": edit_mode,
             "strength": float(chosen_strength),
             "mask_path": mask_file,
+            "mask_feather": self.mask_feather_spin.value() if hasattr(self, "mask_feather_spin") else 10,
             "width": ew,
             "height": eh,
             "batch_count": 1,
@@ -1509,3 +1750,281 @@ class PhotoStudioView(QWidget):
             if self._orig_pil is not None:
                 self._apply_filters_to_canvas(reset_view=True)
         self.progress_bar.style().unpolish(self.progress_bar); self.progress_bar.style().polish(self.progress_bar)
+
+
+    def _on_invert_mask(self):
+        if hasattr(self, "canvas") and self.canvas.invert_mask():
+            self.status_lbl.setText(i18n.pick("⇄ Maske tersine çevrildi (boyanmayan alan seçildi).", "⇄ Mask inverted."))
+
+    def _on_clear_mask(self):
+        if hasattr(self, "canvas"):
+            self.canvas.clear_mask()
+            self.status_lbl.setText(i18n.pick("✕ Maske temizlendi.", "✕ Mask cleared."))
+
+    def _on_toggle_split_view(self, checked: bool):
+        if not hasattr(self, "canvas"):
+            return
+        if checked:
+            if self.mask_brush_btn.isChecked():
+                self.mask_brush_btn.setChecked(False)
+            cur_abs = os.path.abspath(self._current_image_path) if self._current_image_path else ""
+            before = self._last_before_path or ""
+            if (not before or os.path.abspath(before) == cur_abs) and self._history_idx > 0:
+                before = self._history_stack[self._history_idx - 1]
+            if before and os.path.isfile(before) and os.path.abspath(before) != cur_abs:
+                self.canvas.set_before_pixmap(before)
+                self.canvas.set_split_mode(True)
+                self.status_lbl.setText(i18n.pick("⚡ Karşılaştırma perdesi açık: Mor çizgiyi fareyle sağa-sola kaydırın.", "⚡ Split compare active: drag the divider."))
+            else:
+                self.split_view_btn.blockSignals(True)
+                self.split_view_btn.setChecked(False)
+                self.split_view_btn.blockSignals(False)
+                self.status_lbl.setText(i18n.pick("⚠ Karşılaştırma için önce bir düzenleme, varyasyon veya büyütme yapın.", "⚠ Run an edit or upscale first to compare."))
+        else:
+            self.canvas.set_split_mode(False)
+
+    def _push_history_step(self, path: str):
+        if not path or not os.path.isfile(path):
+            return
+        ap = os.path.abspath(path)
+        if self._history_stack and 0 <= self._history_idx < len(self._history_stack) and self._history_stack[self._history_idx] == ap:
+            self._sync_history_btns()
+            return
+        if self._history_idx < len(self._history_stack) - 1:
+            self._history_stack = self._history_stack[:self._history_idx + 1]
+        self._history_stack.append(ap)
+        if len(self._history_stack) > 30:
+            self._history_stack = self._history_stack[-30:]
+        self._history_idx = len(self._history_stack) - 1
+        self._sync_history_btns()
+
+    def _sync_history_btns(self):
+        if hasattr(self, "undo_btn"):
+            self.undo_btn.setEnabled(self._history_idx > 0)
+        if hasattr(self, "redo_btn"):
+            self.redo_btn.setEnabled(self._history_idx < len(self._history_stack) - 1)
+
+    def _on_undo_canvas(self):
+        if self._history_idx > 0:
+            self._history_idx -= 1
+            self._display_image_from_path(self._history_stack[self._history_idx])
+            self._sync_history_btns()
+
+    def _on_redo_canvas(self):
+        if self._history_idx < len(self._history_stack) - 1:
+            self._history_idx += 1
+            self._display_image_from_path(self._history_stack[self._history_idx])
+            self._sync_history_btns()
+
+    def _display_image_from_path(self, path: str):
+        if not path or not os.path.isfile(path):
+            return
+        self._navigating_history = True
+        try:
+            self._current_image_path = path
+            with Image.open(path) as im:
+                self._orig_pil = im.convert("RGB")
+            self._apply_filters_to_canvas(reset_view=False)
+            self._read_image_meta(path)
+        except Exception as e:
+            self.status_lbl.setText(f"⚠ Görsel açılamadı: {e}")
+        finally:
+            self._navigating_history = False
+
+    def _read_image_meta(self, path: str):
+        self._cached_img_meta = {}
+        try:
+            with Image.open(path) as im:
+                meta = getattr(im, "text", {}) or {}
+                if meta.get("prompt", "").strip():
+                    self._cached_img_meta = dict(meta)
+                    if hasattr(self, "restore_meta_btn"):
+                        self.restore_meta_btn.setVisible(True)
+                    return
+        except Exception:
+            pass
+        if hasattr(self, "restore_meta_btn"):
+            self.restore_meta_btn.setVisible(False)
+
+    def _on_restore_recipe_clicked(self):
+        m = self._cached_img_meta
+        if not m:
+            return
+        if "prompt" in m and hasattr(self, "prompt_edit"):
+            self.prompt_edit.setPlainText(m["prompt"])
+        if "negative_prompt" in m and hasattr(self, "neg_edit"):
+            self.neg_edit.setText(m["negative_prompt"])
+        self.status_lbl.setText(i18n.pick("✓ PNG içindeki istem ve negatif istem geri yüklendi!", "✓ PNG recipe restored!"))
+
+    def _enhance_input_field(self, field_widget):
+        raw = field_widget.text().strip() if hasattr(field_widget, "text") else field_widget.toPlainText().strip()
+        if not raw:
+            self.status_lbl.setText(i18n.pick("⚠ Önce kutucuğa bir düzenleme komutu yazın.", "⚠ Enter a prompt first."))
+            return
+        self.magic_enhance_btn.setEnabled(False)
+        self.status_lbl.setText(i18n.pick("✨ İstem zenginleştiriliyor ve İngilizceye çevriliyor...", "✨ Enhancing prompt..."))
+        self._enh_thread = PromptEnhanceThread(raw, parent=self)
+        self._enh_thread.finished_prompt.connect(lambda ok, res: self._on_prompt_enhanced(field_widget, ok, res))
+        self._enh_thread.start()
+
+    def _on_prompt_enhanced(self, field_widget, ok: bool, res: str):
+        self.magic_enhance_btn.setEnabled(True)
+        if ok and res:
+            if hasattr(field_widget, "setText"):
+                field_widget.setText(res)
+            elif hasattr(field_widget, "setPlainText"):
+                field_widget.setPlainText(res)
+            self.status_lbl.setText(i18n.pick("✓ İstem zenginleştirildi ve İngilizceye çevrildi!", "✓ Prompt enhanced!"))
+
+    def _run_quick_variation(self, strength_val: float):
+        if self._is_generating:
+            return
+        if not self._current_image_path or not os.path.isfile(self._current_image_path):
+            self.status_lbl.setText(i18n.pick("⚠ Varyasyon için tuvalde bir görsel olmalı.", "⚠ Need an image on canvas."))
+            return
+        cfg = self.model_drawer.collect_config()
+        if not cfg.get("model_path"):
+            self.model_pill_btn.setChecked(True)
+            self.status_lbl.setText(i18n.pick("⚠ Lütfen sağ panelden bir görsel modeli seçin.", "⚠ Select a model first."))
+            return
+        if not self._check_missing_before_run(cfg):
+            return
+
+        orig_w = self._orig_pil.width if self._orig_pil else self.w_spin.value()
+        orig_h = self._orig_pil.height if self._orig_pil else self.h_spin.value()
+        scale_down = min(1.0, 1536.0 / float(max(orig_w, orig_h, 1)))
+        ew = max(256, min(1536, int(round((orig_w * scale_down) / 64.0)) * 64))
+        eh = max(256, min(1536, int(round((orig_h * scale_down) / 64.0)) * 64))
+
+        canvas_abs = os.path.abspath(self._current_image_path)
+        self._last_before_path = canvas_abs
+        p_txt = (
+            self.magic_edit_input.text().strip()
+            or self.prompt_edit.toPlainText().strip()
+            or self._cached_img_meta.get("prompt", "").strip()
+            or "high quality detailed photograph, natural lighting"
+        )
+        cfg.update({
+            "prompt": p_txt,
+            "negative_prompt": self.neg_edit.text().strip(),
+            "styles": [],
+            "ref_image": canvas_abs,
+            "ref_images": [canvas_abs],
+            "ref_mode": "init_img",
+            "edit_mode": "variation",
+            "strength": float(strength_val),
+            "mask_path": "",
+            "width": ew,
+            "height": eh,
+            "seed": -1,
+            "batch_count": 1,
+            "output_format": self._out_format,
+            "filename_mode": self._filename_mode,
+        })
+        self._begin_busy_ui(f"Varyasyon ({strength_val:.2f})")
+        self.status_lbl.setText(f"🎲 Varyasyon üretiliyor (güç={strength_val:.2f}, {ew}×{eh})...")
+        threading.Thread(target=self.engine_mgr.generate_image, args=(cfg,), daemon=True).start()
+
+
+    def _on_model_drawer_changed(self):
+        self._update_model_pill()
+        if self._ref_images:
+            self._rebuild_ref_slots()
+        else:
+            self._refresh_ref_capability_ui()
+
+    def _refresh_ref_capability_ui(self):
+        if not hasattr(self, "ref_mix_hint") or not hasattr(self, "model_drawer"):
+            return
+        cfg = self.model_drawer.collect_config()
+        cap = resolve_photo_ref_capability(cfg)
+        n = len(self._ref_images)
+        mode = cap.get("mode", "none")
+        max_r = int(cap.get("max_refs", 4))
+        ideal_r = int(cap.get("ideal_refs", 4))
+        dna_tag = cap.get("dna_tag", "")
+        lbl = cap.get("label") or os.path.basename(cfg.get("model_path", "")) or "Model"
+        dna_suffix = f" [{dna_tag}]" if dna_tag else ""
+
+        chosen_rm = "auto"
+        if hasattr(self, "ref_effect_combo"):
+            d = self.ref_effect_combo.currentData()
+            if isinstance(d, tuple) and d:
+                chosen_rm = d[0]
+
+        is_warn = False
+        msg = ""
+
+        if mode == "none":
+            self.ref_mix_hint.setVisible(False)
+            return
+        elif mode == "t2i_only":
+            if n > 0:
+                is_warn = True
+                msg = i18n.pick(
+                    f"⚠ {lbl}{dna_suffix} yalnızca Metinden Görsel (T2I) destekler — eklenen {n} referans fotoğraf kullanılamaz. Düzenleme için FLUX-3 Klein veya Qwen-Image-Edit seçin.",
+                    f"⚠ {lbl}{dna_suffix} is Text-to-Image only — {n} reference image(s) cannot be used. Switch to FLUX-3 Klein or Qwen-Image-Edit."
+                )
+            else:
+                msg = i18n.pick(
+                    f"ℹ {lbl}{dna_suffix}: Yalnızca Metinden Görsel (T2I) — referans düzenleme desteklemez.",
+                    f"ℹ {lbl}{dna_suffix}: Text-to-Image only — no reference editing."
+                )
+        elif mode == "single_img2img":
+            if n > 1:
+                is_warn = True
+                msg = i18n.pick(
+                    f"⚠ {lbl}{dna_suffix} yalnızca 1 referans (Img2Img / Maske) destekler — #2–#{n} görseller yok sayılacak! Çoklu görsel / yüz aktarımı için FLUX-3 Klein veya Qwen-Image-Edit seçin.",
+                    f"⚠ {lbl}{dna_suffix} supports only 1 reference (Img2Img / Mask) — images #2–#{n} will be ignored! Use FLUX-3 Klein or Qwen-Image-Edit for multi-ref."
+                )
+            elif n == 1 and chosen_rm == "ref_image":
+                is_warn = True
+                msg = i18n.pick(
+                    f"⚠ {lbl}{dna_suffix} yerel Çoklu Ref (-r) modeli değildir; Img2Img (Hafif / Dengeli) veya Oto seçmeniz önerilir.",
+                    f"⚠ {lbl}{dna_suffix} is not a native Ref (-r) model; Auto or Img2Img mode is recommended."
+                )
+            else:
+                msg = i18n.pick(
+                    f"ℹ {lbl}{dna_suffix}: Tek görsel Img2Img / Maske Inpaint (1 görsel).",
+                    f"ℹ {lbl}{dna_suffix}: Single-image Img2Img / Mask Inpaint (1 image)."
+                )
+        elif mode == "multi_ref":
+            if cap.get("needs_mmproj") and not cap.get("has_mmproj") and n > 0:
+                is_warn = True
+                msg = i18n.pick(
+                    f"⚠ {lbl}{dna_suffix} çoklu referans destekler fakat klasörde mmproj eksik — yüz ve kimlik tutarlılığı düşebilir.",
+                    f"⚠ {lbl}{dna_suffix} supports multi-ref, but mmproj is missing — identity preservation may degrade."
+                )
+            elif n > max_r:
+                is_warn = True
+                msg = i18n.pick(
+                    f"⚠ {lbl}{dna_suffix} en fazla {max_r} referansla sağlıklı çalışır; #{max_r + 1} ve sonrası kaliteyi düşürebilir.",
+                    f"⚠ {lbl}{dna_suffix} works best with up to {max_r} references."
+                )
+            elif n >= 2 and chosen_rm == "init_img":
+                is_warn = True
+                msg = i18n.pick(
+                    "⚠ Img2Img seçili olduğu için yalnızca #1 fotoğraf işlenir. Tüm referansları birleştirmek için 'Oto' veya 'Çoklu Ref (-r)' seçin.",
+                    "⚠ Img2Img only uses image #1. Select 'Auto' or 'Multi-Ref (-r)' to combine all references."
+                )
+            elif n >= 2:
+                msg = i18n.pick(
+                    f"✓ {lbl}{dna_suffix} Çoklu Referans (-r + --increase-ref-index) hazır ({n}/{max_r}): İsteme 'image 1' / 'image 2' diye atıf yapın.",
+                    f"✓ {lbl}{dna_suffix} Multi-Ref (-r + --increase-ref-index) ready ({n}/{max_r}): Reference 'image 1' / 'image 2' in prompt."
+                )
+            else:
+                msg = i18n.pick(
+                    f"✓ {lbl}{dna_suffix}: Çoklu referans (-r) destekli (1–{max_r} görsel karma / yüz aktarımı).",
+                    f"✓ {lbl}{dna_suffix}: Native multi-reference (-r) supported (1–{max_r} images)."
+                )
+
+        if is_warn:
+            self.ref_mix_hint.setProperty("role", "")
+            self.ref_mix_hint.setProperty("class", "lock-banner")
+        else:
+            self.ref_mix_hint.setProperty("class", "")
+            self.ref_mix_hint.setProperty("role", "model-meta")
+        self.ref_mix_hint.style().unpolish(self.ref_mix_hint)
+        self.ref_mix_hint.style().polish(self.ref_mix_hint)
+        self.ref_mix_hint.setText(msg)
+        self.ref_mix_hint.setVisible(bool(msg))

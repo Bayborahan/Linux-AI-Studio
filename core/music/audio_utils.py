@@ -112,7 +112,7 @@ def extract_waveform_and_duration(audio_path: str, num_bars: int = WAVEFORM_BARS
     return fallback, round(duration_sec, 2)
 
 
-def export_audio_format(src_path: str, dst_path: str, target_fmt: str, normalize: bool = False) -> tuple:
+def export_audio_format(src_path: str, dst_path: str, target_fmt: str, normalize: bool = False, metadata: dict = None) -> tuple:
     """Ses dosyasını WAV, MP3 (320k), Mastered MP3 (-14 LUFS), OGG (Vorbis) veya FLAC olarak dışa aktarır."""
     fmt = target_fmt.lower().strip().lstrip(".")
     if not src_path or not os.path.isfile(src_path):
@@ -141,6 +141,25 @@ def export_audio_format(src_path: str, dst_path: str, target_fmt: str, normalize
         cmd.extend(["-codec:a", "flac", "-compression_level", "5"])
     else:
         cmd.extend(["-codec:a", "pcm_s16le"])
+
+    if isinstance(metadata, dict):
+        if metadata.get("title"):
+            cmd.extend(["-metadata", f"title={str(metadata['title'])[:120]}"])
+        if metadata.get("model_name"):
+            cmd.extend(["-metadata", f"artist=Linux AI Studio ({metadata['model_name']})"])
+        if metadata.get("engine"):
+            cmd.extend(["-metadata", f"album={str(metadata['engine']).upper()}"])
+        if int(metadata.get("bpm") or 0) > 0:
+            cmd.extend(["-metadata", f"TBPM={int(metadata['bpm'])}"])
+        comment_parts = []
+        if metadata.get("prompt"):
+            comment_parts.append(f"Prompt: {str(metadata['prompt'])[:300]}")
+        if metadata.get("musical_key") and metadata.get("musical_key") != "Auto":
+            comment_parts.append(f"Key: {metadata['musical_key']}")
+        if int(metadata.get("seed", -1)) >= 0:
+            comment_parts.append(f"Seed: {metadata['seed']}")
+        if comment_parts:
+            cmd.extend(["-metadata", "comment=" + " | ".join(comment_parts)])
     cmd.append(dst_path)
 
     try:
@@ -238,3 +257,106 @@ def eliminate_mid_track_silent_gaps(audio_path: str, max_silence_sec: float = 2.
         return True
     except Exception:
         return False
+
+
+def process_audio_mastering(
+    src_path: str,
+    dst_path: str,
+    trim_start: float = 0.0,
+    trim_end: float = 0.0,
+    fade_in: float = 0.0,
+    fade_out: float = 0.0,
+    bass_db: float = 0.0,
+    mid_db: float = 0.0,
+    treble_db: float = 0.0,
+    stereo_width: float = 1.0,
+    reverb_amt: float = 0.0,
+    speed_rate: float = 1.0,
+    normalize_lufs: bool = False,
+    total_duration: float = 0.0,
+    metadata: dict = None,
+) -> tuple:
+    """FFmpeg DSP zinciri ile yıkıcı olmayan Mastering, 3-Bant EQ, Trim, Fade, Stereo, Reverb ve Tempo uygular."""
+    import shutil
+    import subprocess
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return False, "Mastering için sistemde 'ffmpeg' kurulu olmalıdır."
+    if not os.path.isfile(src_path):
+        return False, "Kaynak ses dosyası bulunamadı."
+
+    cmd = [ffmpeg, "-y"]
+    start_s = max(0.0, float(trim_start or 0.0))
+    end_s = max(0.0, float(trim_end or 0.0))
+    if start_s > 0.05:
+        cmd.extend(["-ss", f"{start_s:.3f}"])
+    if end_s > start_s + 0.5:
+        cmd.extend(["-to", f"{end_s:.3f}"])
+    cmd.extend(["-i", src_path])
+
+    af = []
+    if abs(float(bass_db)) >= 0.2:
+        af.append(f"bass=g={float(bass_db):.1f}:f=100:w=0.6")
+    if abs(float(mid_db)) >= 0.2:
+        af.append(f"equalizer=f=1000:t=q:w=1.1:g={float(mid_db):.1f}")
+    if abs(float(treble_db)) >= 0.2:
+        af.append(f"treble=g={float(treble_db):.1f}:f=8000:w=0.6")
+
+    sw = max(0.2, min(2.5, float(stereo_width or 1.0)))
+    if abs(sw - 1.0) >= 0.05:
+        af.append(f"extrastereo=m={sw:.2f}")
+
+    rv = max(0.0, min(1.0, float(reverb_amt or 0.0)))
+    if rv >= 0.05:
+        dec1 = round(0.18 + rv * 0.32, 2)
+        dec2 = round(0.10 + rv * 0.22, 2)
+        af.append(f"aecho=0.82:0.86:55|110:{dec1}|{dec2}")
+
+    sp = max(0.5, min(2.0, float(speed_rate or 1.0)))
+    if abs(sp - 1.0) >= 0.02:
+        af.append(f"atempo={sp:.2f}")
+
+    eff_dur = (end_s - start_s) if (end_s > start_s + 0.5) else max(0.0, float(total_duration or 0.0) - start_s)
+    if eff_dur > 0:
+        eff_dur = eff_dur / sp
+
+    fi = max(0.0, float(fade_in or 0.0))
+    fo = max(0.0, float(fade_out or 0.0))
+    if fi >= 0.1:
+        af.append(f"afade=t=in:st=0:d={fi:.2f}")
+    if fo >= 0.1 and eff_dur > fo + 0.2:
+        af.append(f"afade=t=out:st={max(0.0, eff_dur - fo):.2f}:d={fo:.2f}")
+
+    if normalize_lufs:
+        af.append("loudnorm=I=-14:TP=-1.0:LRA=11")
+
+    if af:
+        cmd.extend(["-af", ",".join(af)])
+
+    ext = Path(dst_path).suffix.lower().lstrip(".")
+    if ext == "mp3":
+        cmd.extend(["-c:a", "libmp3lame", "-b:a", "320k"])
+    elif ext == "flac":
+        cmd.extend(["-c:a", "flac"])
+    elif ext == "ogg":
+        cmd.extend(["-c:a", "libvorbis", "-q:a", "8"])
+    else:
+        cmd.extend(["-c:a", "pcm_s16le"])
+
+    if isinstance(metadata, dict):
+        if metadata.get("title"):
+            cmd.extend(["-metadata", f"title={str(metadata['title'])[:120]}"])
+        if metadata.get("model_name"):
+            cmd.extend(["-metadata", f"artist=Linux AI Studio ({metadata['model_name']})"])
+        if int(metadata.get("bpm") or 0) > 0:
+            cmd.extend(["-metadata", f"TBPM={int(metadata['bpm'])}"])
+
+    cmd.append(dst_path)
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180)
+        if res.returncode == 0 and os.path.isfile(dst_path):
+            return True, f"Mastering tamamlandı: {os.path.basename(dst_path)}"
+        return False, f"FFmpeg hatası: {(res.stderr or '')[-240:]}"
+    except Exception as e:
+        return False, str(e)

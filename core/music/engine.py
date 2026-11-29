@@ -904,7 +904,7 @@ class MusicEngineManager(QObject):
         self.generation_progress.emit(5, f"LeVo 2 hazırlanıyor ({active_backend.upper()})...")
         self.log_received.emit(
             f"[+] LeVo 2: LM={os.path.basename(model_path)}, Flow={os.path.basename(flow_path)}, "
-            f"VAE={os.path.basename(vae_path)} (Süre={eff_duration}s, Adım={steps}, CFG={cfg_val})"
+            f"VAE={os.path.basename(vae_path)} (Süre={eff_duration}s, Adım={steps}, CFG={cfg_val}) • prompt=[{comp['prompt']}]"
         )
 
         produced = 0

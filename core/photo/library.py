@@ -43,17 +43,29 @@ PHOTO_FAMILY_PRESETS = {
         "sampler": "euler", "scheduler": "auto", "sigmas": "",
         "ref_mode": "ref_image", "strength": 0.72, "min_vram_gb": 8,
     },
-    "qwen_image_turbo": {
-        "label": "Qwen-Image 2.1 Turbo",
+    "qwen_image_edit_turbo": {
+        "label": "Qwen-Image-Edit (Turbo / Lightning)",
         "steps": 8, "cfg": 1.0, "guidance": 3.5,
-        "sampler": "euler", "scheduler": "auto", "sigmas": "qwen-image-2.1-turbo",
-        "ref_mode": "ref_image", "strength": 0.72, "min_vram_gb": 8,
+        "sampler": "euler", "scheduler": "auto", "sigmas": "",
+        "ref_mode": "ref_image", "strength": 0.55, "min_vram_gb": 8,
     },
-    "qwen_image": {
-        "label": "Qwen-Image",
+    "qwen_image_edit": {
+        "label": "Qwen-Image-Edit (2509 / 2511)",
         "steps": 24, "cfg": 4.0, "guidance": 3.5,
         "sampler": "euler", "scheduler": "auto", "sigmas": "",
-        "ref_mode": "ref_image", "strength": 0.72, "min_vram_gb": 10,
+        "ref_mode": "ref_image", "strength": 0.55, "min_vram_gb": 10,
+    },
+    "qwen_image_turbo": {
+        "label": "Qwen-Image Turbo (T2I)",
+        "steps": 8, "cfg": 1.0, "guidance": 3.5,
+        "sampler": "euler", "scheduler": "auto", "sigmas": "qwen-image-2.1-turbo",
+        "ref_mode": "init_img", "strength": 0.45, "min_vram_gb": 8,
+    },
+    "qwen_image": {
+        "label": "Qwen-Image (T2I)",
+        "steps": 24, "cfg": 4.0, "guidance": 3.5,
+        "sampler": "euler", "scheduler": "auto", "sigmas": "",
+        "ref_mode": "init_img", "strength": 0.45, "min_vram_gb": 10,
     },
     "z_image": {
         "label": "Z-Image",
@@ -156,9 +168,15 @@ def detect_photo_preset_key(bundle_name: str, main_filename: str, fmt: str = "")
         return "flux1_schnell"
     if "flux" in blob:
         return "flux1_dev"
-    if ("qwen-image" in blob or "qwen_image" in blob) and "turbo" in blob:
+    is_qwen_blob = ("qwen-image" in blob or "qwen_image" in blob or "qwenimage" in blob)
+    is_qwen_edit_blob = is_qwen_blob and any(k in blob for k in ("edit", "2509", "2511"))
+    if is_qwen_edit_blob and any(k in blob for k in ("turbo", "lightning", "4step", "8step")):
+        return "qwen_image_edit_turbo"
+    if is_qwen_edit_blob:
+        return "qwen_image_edit"
+    if is_qwen_blob and "turbo" in blob:
         return "qwen_image_turbo"
-    if "qwen-image" in blob or "qwen_image" in blob:
+    if is_qwen_blob:
         return "qwen_image"
     if "z-image" in blob or "z_image" in blob:
         return "z_image"
@@ -188,27 +206,48 @@ def inspect_photo_bundle(bundle: dict) -> dict:
     for fi in files:
         fn = fi.get("filename", "")
         low = fn.lower()
-        if "mmproj" in low:
-            continue
         rk = fi.get("role_key", "")
+        dna = fi.get("header_dna") or {}
+        if rk == "mmproj" or "mmproj" in low:
+            continue
+        if rk == "prompt_upsampler" or re.search(r"(^|[-_.\s])pup([-_.\s.]|$)|prompt[-_]?upsampl", low):
+            continue
         parent_low = Path(fi.get("path", "")).parent.name.lower()
         if rk == "config" or low.endswith((".json", ".txt", ".model", ".tiktoken", ".part")):
             continue
 
-        if any(k in low for k in _UPSCALE_HINTS) or parent_low in ("upscale", "upscaler", "esrgan"):
+        # 1) İkili başlıktan (Binary Header DNA) doğrulanmış rol varsa dosya adına bakmadan kesin yerleştir!
+        if dna.get("ok") and rk in ("main_dit", "cmf_all", "vlm_encoder", "t5", "clip_l", "clip_g", "vae", "lora", "upscaler", "clip_vision", "controlnet"):
+            if rk in ("main_dit", "cmf_all"):
+                main_files.append(fi)
+            elif rk in ("vlm_encoder", "t5"):
+                llm_enc_files.append(fi)
+            elif rk == "clip_g":
+                clip_g_files.append(fi)
+            elif rk == "clip_l":
+                clip_l_files.append(fi)
+            elif rk == "vae":
+                vae_files.append(fi)
+            elif rk == "lora":
+                lora_files.append(fi)
+            elif rk == "upscaler":
+                upscale_files.append(fi)
+            continue
+
+        # 2) Başlık okunamayan eski formatlar (.ckpt/.bin/.cmf) için ad tabanlı yedek sınıflandırma
+        if rk == "upscaler" or any(k in low for k in _UPSCALE_HINTS) or parent_low in ("upscale", "upscaler", "esrgan"):
             upscale_files.append(fi)
         elif rk == "lora" or any(k in low for k in _LORA_HINTS) or parent_low in ("lora", "loras"):
             lora_files.append(fi)
         elif rk == "vae" or any(k in low for k in _VAE_HINTS) or parent_low in ("vae", "ae"):
             vae_files.append(fi)
-        elif "clip_g" in low or "clip-g" in low or "open_clip" in low:
+        elif rk == "clip_g" or "clip_g" in low or "clip-g" in low or "open_clip" in low:
             clip_g_files.append(fi)
-        elif any(k in low for k in _CLIP_HINTS) or low.startswith("clip"):
+        elif rk == "clip_l" or any(k in low for k in _CLIP_HINTS) or low.startswith("clip"):
             clip_l_files.append(fi)
-        elif any(k in low for k in _LLM_ENC_HINTS):
+        elif rk in ("vlm_encoder", "t5") or any(k in low for k in _LLM_ENC_HINTS):
             llm_enc_files.append(fi)
-        elif any(k in low for k in _MAIN_MODEL_HINTS) or fi.get("is_primary") or low.endswith(".cmf"):
-            # encoders/ klasörü içine konmuş olsa bile ana DiT quantıysa (ör. FLUX-3-Image-Klein, Qwen-Image-2.1) ana listeye al!
+        elif rk in ("main_dit", "cmf_all") or any(k in low for k in _MAIN_MODEL_HINTS) or fi.get("is_primary") or low.endswith(".cmf"):
             main_files.append(fi)
         elif parent_low.startswith(("encoder", "text_encoder")):
             llm_enc_files.append(fi)
@@ -364,3 +403,79 @@ class PhotoAIPromptWorker(QThread):
             self.result_ready.emit(txt, "")
         except Exception as e:
             self.result_ready.emit("", str(e))
+
+
+def resolve_photo_ref_capability(cfg: dict) -> dict:
+    """
+    Seçili görsel modelin ikili başlık (header_dna), dosya formatı, mimari preset ve
+    mmproj durumunu harmanlayarak kesin referans görsel yeteneğini döndürür.
+    """
+    cfg = cfg or {}
+    mpath = str(cfg.get("model_path") or "")
+    mbase = os.path.basename(mpath).lower()
+    bname = str(cfg.get("bundle_name") or "").lower()
+    fmt = str(cfg.get("format") or "").upper()
+    pkey = str(cfg.get("preset_key") or "").lower()
+    flbl = str(cfg.get("family_label") or pkey or "Model")
+    dna = cfg.get("header_dna") or {}
+    dna_arch = str(dna.get("arch") or "").lower()
+    dna_name = str(dna.get("general_name") or "").lower()
+    has_mmproj = bool(cfg.get("has_mmproj", False))
+    blob = f"{bname} {mbase} {dna_name} {dna_arch}"
+
+    if not mpath:
+        return {
+            "mode": "none", "max_refs": 4, "ideal_refs": 4,
+            "supports_ref": True, "needs_mmproj": False, "has_mmproj": False,
+            "dna_tag": "", "label": flbl,
+        }
+
+    is_cmf = (fmt == "CMF") or mbase.endswith(".cmf")
+    is_qwen_edit = pkey.startswith("qwen_image_edit") or (
+        ("qwen" in blob) and any(k in blob for k in ("edit", "2509", "2511"))
+    )
+    is_flux_klein = (pkey == "flux3_klein") or (dna_arch in ("flux3_klein", "flux2", "flux_klein")) or any(
+        k in blob for k in ("klein", "flux-3", "flux3", "flux_3", "flux-2", "flux2")
+    )
+    is_kontext = (pkey == "flux_kontext") or ("kontext" in blob)
+    dna_tag = dna.get("summary") or (dna_arch.upper() if dna_arch else fmt)
+
+    if is_cmf:
+        if is_qwen_edit:
+            return {
+                "mode": "multi_ref", "max_refs": 4, "ideal_refs": 3,
+                "supports_ref": True, "needs_mmproj": False, "has_mmproj": True,
+                "dna_tag": dna_tag or "CMF Edit", "label": flbl,
+            }
+        return {
+            "mode": "t2i_only", "max_refs": 0, "ideal_refs": 0,
+            "supports_ref": False, "needs_mmproj": False, "has_mmproj": False,
+            "dna_tag": dna_tag or "Cortiq CMF", "label": flbl,
+        }
+
+    if is_qwen_edit:
+        return {
+            "mode": "multi_ref", "max_refs": 4, "ideal_refs": 3,
+            "supports_ref": True, "needs_mmproj": True, "has_mmproj": has_mmproj,
+            "dna_tag": dna_tag, "label": flbl,
+        }
+
+    if is_flux_klein:
+        return {
+            "mode": "multi_ref", "max_refs": 4, "ideal_refs": 4,
+            "supports_ref": True, "needs_mmproj": False, "has_mmproj": has_mmproj,
+            "dna_tag": dna_tag, "label": flbl,
+        }
+
+    if is_kontext:
+        return {
+            "mode": "multi_ref", "max_refs": 2, "ideal_refs": 2,
+            "supports_ref": True, "needs_mmproj": False, "has_mmproj": has_mmproj,
+            "dna_tag": dna_tag, "label": flbl,
+        }
+
+    return {
+        "mode": "single_img2img", "max_refs": 1, "ideal_refs": 1,
+        "supports_ref": True, "needs_mmproj": False, "has_mmproj": has_mmproj,
+        "dna_tag": dna_tag, "label": flbl,
+    }

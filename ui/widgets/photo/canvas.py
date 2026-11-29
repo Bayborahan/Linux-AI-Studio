@@ -1,6 +1,6 @@
 import os
 from PyQt6.QtWidgets import QWidget, QPushButton, QHBoxLayout, QSizePolicy
-from PyQt6.QtGui import QPainter, QPixmap, QImage, QColor, QPen, QFont
+from PyQt6.QtGui import QPolygonF, QPainter, QPixmap, QImage, QColor, QPen, QFont
 from PyQt6.QtCore import Qt, QPointF, QRectF, QSize, pyqtSignal
 from core.i18n import i18n
 from ui.widgets.music.icons import load_svg_icon
@@ -46,6 +46,10 @@ class InteractivePhotoCanvas(QWidget):
         self._last_img_pt = None
         self._mask_img = QImage()
         self._mask_overlay_img = QImage()
+        self._before_pixmap = QPixmap()
+        self._split_enabled = False
+        self._split_pos = 0.5
+        self._dragging_split = False
         self._has_mask = False
 
         # Sağ altta SVG yüzen aksiyon çubuğu
@@ -72,6 +76,15 @@ class InteractivePhotoCanvas(QWidget):
             ol.addWidget(b)
         self._overlay.adjustSize()
         self._overlay.setVisible(False)
+        i18n.language_changed.connect(self.retranslate_ui)
+        self.retranslate_ui()
+
+    def retranslate_ui(self):
+        self.btn_fit.setToolTip(i18n.tr("photo.fab_fit_tip", "Ekrana Sığdır (Zoom Sıfırla)"))
+        self.btn_save.setToolTip(i18n.tr("photo.fab_save_tip", "Görseli Dışa Aktar / Kaydet (Aktif filtreler dahil)"))
+        self.btn_compare.setToolTip(i18n.tr("photo.fab_compare_tip", "Orijinal ile Karşılaştır (Aktifken filtreler geçici gizlenir)"))
+        self.btn_del.setToolTip(i18n.tr("photo.fab_del_tip", "Aktif Görseli Sil"))
+        self.update()
 
     def _make_fab(self, svg_name: str, color_hex: str, tip: str) -> QPushButton:
         b = QPushButton(self._overlay)
@@ -127,6 +140,52 @@ class InteractivePhotoCanvas(QWidget):
         self._has_mask = False
         self.mask_changed.emit(False)
         self.update()
+
+    def set_before_pixmap(self, pm_or_path):
+        """Karşılaştırma için önceki görseli atar."""
+        if isinstance(pm_or_path, str) and os.path.isfile(pm_or_path):
+            self._before_pixmap = QPixmap(pm_or_path)
+        elif isinstance(pm_or_path, QPixmap):
+            self._before_pixmap = QPixmap(pm_or_path)
+        else:
+            self._before_pixmap = QPixmap()
+        if self._before_pixmap.isNull():
+            self._split_enabled = False
+        self.update()
+
+    def set_split_mode(self, enabled: bool):
+        self._split_enabled = bool(enabled) and not self._before_pixmap.isNull()
+        if not self._split_enabled:
+            self._dragging_split = False
+        self.update()
+
+    def is_split_mode(self) -> bool:
+        return bool(self._split_enabled)
+
+    def invert_mask(self) -> bool:
+        """Maskeyi tersine çevirir (PyQt6 uyumlu: boyanan yerler korunur, boyanmayanlar seçilir)."""
+        if self._pixmap.isNull():
+            return False
+        if self._mask_img.isNull() or self._mask_img.size() != self._pixmap.size():
+            self._mask_img = QImage(self._pixmap.size(), QImage.Format.Format_Grayscale8)
+            self._mask_img.fill(0)
+        self._mask_img.invertPixels()
+
+        w, h = self._mask_img.width(), self._mask_img.height()
+        alpha_img = QImage(
+            self._mask_img.constBits(), w, h, self._mask_img.bytesPerLine(), QImage.Format.Format_Alpha8
+        ).copy()
+        overlay = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+        overlay.fill(QColor(192, 132, 252, 135))
+        p = QPainter(overlay)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        p.drawImage(0, 0, alpha_img)
+        p.end()
+        self._mask_overlay_img = overlay
+        self._has_mask = True
+        self.mask_changed.emit(True)
+        self.update()
+        return True
 
     def export_mask_png(self, dst_path: str) -> bool:
         if not self.has_mask():
@@ -268,6 +327,14 @@ class InteractivePhotoCanvas(QWidget):
         event.accept()
 
     def mousePressEvent(self, event):
+        if self._split_enabled and not self._before_pixmap.isNull() and not self._pixmap.isNull():
+            dw = self._pixmap.width() * self._zoom
+            dx = (self.width() - dw) / 2.0 + self._pan.x()
+            split_x = dx + dw * self._split_pos
+            if abs(event.position().x() - split_x) <= 22:
+                self._dragging_split = True
+                event.accept()
+                return
         if self._pixmap.isNull():
             return
         if self._mask_mode and event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
@@ -285,6 +352,22 @@ class InteractivePhotoCanvas(QWidget):
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
     def mouseMoveEvent(self, event):
+        if self._split_enabled and self._dragging_split:
+            dw = self._pixmap.width() * self._zoom
+            dx = (self.width() - dw) / 2.0 + self._pan.x()
+            rel = (event.position().x() - dx) / max(dw, 1.0)
+            self._split_pos = max(0.03, min(0.97, rel))
+            self.update()
+            event.accept()
+            return
+        elif self._split_enabled and not self._before_pixmap.isNull() and not self._pixmap.isNull():
+            dw = self._pixmap.width() * self._zoom
+            dx = (self.width() - dw) / 2.0 + self._pan.x()
+            split_x = dx + dw * self._split_pos
+            if abs(event.position().x() - split_x) <= 14:
+                self.setCursor(Qt.CursorShape.SplitHCursor)
+            elif self.cursor().shape() == Qt.CursorShape.SplitHCursor:
+                self.unsetCursor()
         if self._painting_mask and self._mask_mode:
             ipt = self._widget_to_img_pt(event.position())
             if ipt is not None and self._last_img_pt is not None:
@@ -300,6 +383,10 @@ class InteractivePhotoCanvas(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, event):
+        if self._dragging_split:
+            self._dragging_split = False
+            event.accept()
+            return
         if self._painting_mask:
             self._painting_mask = False
             self._erasing_mask = False
@@ -391,7 +478,43 @@ class InteractivePhotoCanvas(QWidget):
 
         p.setPen(QPen(QColor(53, 132, 228, 120), 1.2))
         p.drawRect(target.adjusted(-1, -1, 1, 1))
-        p.drawPixmap(target, self._pixmap, QRectF(0, 0, self._pixmap.width(), self._pixmap.height()))
+        if self._split_enabled and not self._before_pixmap.isNull() and not self._is_live_preview:
+            split_x = dx + dw * self._split_pos
+            p.save()
+            p.setClipRect(QRectF(dx, dy, dw * self._split_pos, dh))
+            p.drawPixmap(target, self._before_pixmap, QRectF(0, 0, self._before_pixmap.width(), self._before_pixmap.height()))
+            p.restore()
+            p.save()
+            p.setClipRect(QRectF(split_x, dy, dw * (1.0 - self._split_pos), dh))
+            p.drawPixmap(target, self._pixmap, QRectF(0, 0, self._pixmap.width(), self._pixmap.height()))
+            p.restore()
+            p.setPen(QPen(QColor("#c084fc"), 2.0))
+            p.drawLine(QPointF(split_x, dy), QPointF(split_x, dy + dh))
+            mid_y = dy + dh / 2.0
+            p.setBrush(QColor("#18181b"))
+            p.setPen(QPen(QColor("#c084fc"), 2.0))
+            p.drawEllipse(QPointF(split_x, mid_y), 14, 14)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#f8fafc"))
+            p.drawPolygon(QPolygonF([
+                QPointF(split_x - 8, mid_y),
+                QPointF(split_x - 3, mid_y - 4.5),
+                QPointF(split_x - 3, mid_y + 4.5),
+            ]))
+            p.drawPolygon(QPolygonF([
+                QPointF(split_x + 8, mid_y),
+                QPointF(split_x + 3, mid_y - 4.5),
+                QPointF(split_x + 3, mid_y + 4.5),
+            ]))
+            p.setBrush(QColor(0, 0, 0, 165))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(QRectF(dx + 10, dy + 10, 66, 22), 4, 4)
+            p.drawRoundedRect(QRectF(dx + dw - 76, dy + 10, 66, 22), 4, 4)
+            p.setPen(QColor("#e4e4e7"))
+            p.drawText(QRectF(dx + 10, dy + 10, 66, 22), Qt.AlignmentFlag.AlignCenter, i18n.pick("ÖNCESİ", "BEFORE"))
+            p.drawText(QRectF(dx + dw - 76, dy + 10, 66, 22), Qt.AlignmentFlag.AlignCenter, i18n.pick("SONRASI", "AFTER"))
+        else:
+            p.drawPixmap(target, self._pixmap, QRectF(0, 0, self._pixmap.width(), self._pixmap.height()))
         if self._has_mask and not self._mask_overlay_img.isNull() and not self._is_live_preview and not self._compare_active:
             p.drawImage(target, self._mask_overlay_img, QRectF(0, 0, self._mask_overlay_img.width(), self._mask_overlay_img.height()))
 

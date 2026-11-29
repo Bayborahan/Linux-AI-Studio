@@ -51,7 +51,7 @@ ENGINE_CAPABILITIES = {
     "heartmula": {
         "name": "HeartMuLa / MuLaCover",
         "min_sec": 30,
-        "max_sec": 300,
+        "max_sec": 600,
         "ideal_steps": 1,
         "ideal_fidelity": 50,
         "ideal_creativity": 50,
@@ -287,7 +287,7 @@ def sanitize_structured_lyrics(lyrics: str, lowercase: bool = False, strip_paren
         ("intro", "Intro"), ("pre-chorus", "Pre-Chorus"), ("prechorus", "Pre-Chorus"),
         ("chorus", "Chorus"), ("hook", "Chorus"), ("refrain", "Chorus"),
         ("verse", "Verse"), ("bridge", "Bridge"), ("solo", "Solo"),
-        ("instrumental", "Instrumental"), ("interlude", "Instrumental"), ("inst", "Instrumental"),
+        ("build-up", "Build-up"), ("buildup", "Build-up"), ("build", "Build-up"), ("drop", "Drop"), ("breakdown", "Breakdown"), ("instrumental", "Instrumental"), ("interlude", "Instrumental"), ("inst", "Instrumental"),
         ("outro", "Outro"), ("ending", "Outro"),
     ]
     parsed = []
@@ -308,6 +308,10 @@ def sanitize_structured_lyrics(lyrics: str, lowercase: bool = False, strip_paren
             parsed.append(("line", line_txt))
 
     if not any(k == "line" for k, _ in parsed):
+        # Kullanıcının yazdığı bölüm etiketlerini ([Intro], [Build-up], [Drop]...) koru!
+        tags_only = [val for kind, val in parsed if kind == "tag"]
+        if tags_only:
+            return "\n\n".join(tags_only)
         return "[instrumental]" if lowercase else "[Instrumental]"
 
     out_lines = []
@@ -316,6 +320,32 @@ def sanitize_structured_lyrics(lyrics: str, lowercase: bool = False, strip_paren
             out_lines.append("")
         out_lines.append(val)
     return "\n".join(out_lines).strip()
+
+
+def _has_spoken_lyric_lines(lyrics: str) -> bool:
+    txt = (lyrics or "").strip()
+    if not txt or txt.lower() == "[instrumental]":
+        return False
+    return any(ln.strip() and not re.match(r"^\[[^\]]+\]$", ln.strip()) for ln in txt.splitlines())
+
+
+def _build_vocal_fallback_lyrics(intent: str, engine_key: str, lowercase: bool = False) -> str:
+    """Kullanıcı vokal modu seçip söz kutusunu boş bıraktığında çelişkili [Instrumental] yerine temiz vokal şablonu üretir."""
+    if engine_key == "levo2":
+        if intent == "choir":
+            return "[intro-medium]\n\n[chorus]\nAaah, oooh, ah\nOh, aaah, oooh\n\n[inst-medium]\n\n[chorus]\nAaah, oooh, ah\n\n[outro-medium]"
+        if intent == "vocal_fx":
+            return "[intro-medium]\n\n[chorus]\nOoh, ah, ooh\nMmm, ah, ooh\n\n[inst-medium]\n\n[outro-medium]"
+        return "[intro-medium]\n\n[verse]\nOoh, ah, la la ah\nMmm, oh, ah\n\n[chorus]\nOh, ah, ooh, yeah\nAh, ooh, la la\n\n[outro-medium]"
+
+    def _tg(name: str) -> str:
+        return f"[{name.lower()}]" if lowercase else f"[{name}]"
+
+    if intent == "choir":
+        return f"{_tg('Intro')}\n\n{_tg('Chorus')}\nAaah, oooh, ah\nOh, aaah, oooh\n\n{_tg('Bridge')}\nAaah, oooh\n\n{_tg('Outro')}"
+    if intent == "vocal_fx":
+        return f"{_tg('Intro')}\n\n{_tg('Chorus')}\nOoh, ah, ooh\nMmm, ah, ooh\n\n{_tg('Bridge')}\nAh, ooh\n\n{_tg('Outro')}"
+    return f"{_tg('Intro')}\n\n{_tg('Verse')}\nOoh, ah, la la ah\nMmm, oh, ah\n\n{_tg('Chorus')}\nOh, ah, ooh\nLa la, ah, ooh\n\n{_tg('Outro')}"
 
 
 def _format_yue2_tags(prompt: str, is_inst: bool) -> str:
@@ -337,17 +367,66 @@ def _format_yue2_tags(prompt: str, is_inst: bool) -> str:
     return ", ".join(parts[:10])
 
 
+def _extract_clean_music_tags(prompt: str, max_tags: int = 10) -> list:
+    """Doğal İngilizce müzik tarifini ('Jazz lounge with brushed drums... at a slow smoky swing')
+    HeartMuLa ve LeVo 2'nin en doğru anladığı dolgusuz, temiz etiket listesine dönüştürür."""
+    clean = strip_mastering_jargon(prompt or "")
+    clean = re.sub(r"\b\d{2,3}\s*bpm\b", "", clean, flags=re.IGNORECASE)
+    clean = re.sub(r",?\s*\bno\s+vocals?\b", "", clean, flags=re.IGNORECASE)
+    chunks = re.split(
+        r"[,;/|]+|\s+(?:with|and|featuring|feat\.|at\s+a|at\s+an|at|in\s+a|in\s+an|over\s+a|over|with\s+a|into)\s+",
+        clean,
+        flags=re.IGNORECASE,
+    )
+    tags = []
+    seen = set()
+    for ch in chunks:
+        s = ch.strip(" .;-–—")
+        if not s:
+            continue
+        s = re.sub(r"^(?:a|an|the|some|very|really|super|gentle|softly|slightly)\s+", "", s, flags=re.IGNORECASE).strip()
+        s = re.sub(r"\s+(?:phrases?|vibes?|feel|feeling|track|song|music)$", "", s, flags=re.IGNORECASE).strip()
+        words = s.split()
+        if len(words) > 4:
+            s = " ".join(words[:4])
+        k = s.lower()
+        if k and len(k) >= 2 and k not in seen:
+            seen.add(k)
+            tags.append(k)
+        if len(tags) >= max_tags:
+            break
+    return tags
+
+
+def _infer_tempo_bpm_hint(prompt_low: str) -> int:
+    if any(k in prompt_low for k in ("trance", "uplifting", "psytrance", "drum and bass", "dnb")):
+        return 136
+    if any(k in prompt_low for k in ("techno", "house", "edm", "electro", "dance")):
+        return 126
+    if any(k in prompt_low for k in ("fast", "high-tempo", "energetic", "upbeat", "driving")):
+        return 128
+    if any(k in prompt_low for k in ("lounge", "slow", "ballad", "smoky", "ambient", "downtempo", "lo-fi", "lofi", "chill")):
+        return 82
+    if any(k in prompt_low for k in ("jazz", "swing", "blues", "classical", "waltz")):
+        return 96
+    return 0
+
+
 def _format_levo2_prompt_and_lyrics(prompt: str, lyrics: str, is_inst: bool, bpm: int, duration_sec: int) -> tuple:
-    p_clean = (prompt or "").strip()
-    m_bpm = re.search(r"\b(\d{2,3})\s*bpm\b", p_clean, flags=re.IGNORECASE)
-    if m_bpm:
-        p_clean = re.sub(r"\b\d{2,3}\s*bpm\b", f"the bpm is {m_bpm.group(1)}", p_clean, count=1, flags=re.IGNORECASE)
-    elif bpm and int(bpm) > 0 and "the bpm is" not in p_clean.lower():
-        p_clean = f"{p_clean}, the bpm is {int(bpm)}"
+    raw_low = (prompt or "").lower()
+    m_bpm = re.search(r"\b(\d{2,3})\s*bpm\b", raw_low)
+    eff_bpm = int(bpm or 0) or (int(m_bpm.group(1)) if m_bpm else _infer_tempo_bpm_hint(raw_low))
+
+    tags = _extract_clean_music_tags(prompt, max_tags=9)
+    if is_inst and "instrumental" not in " ".join(tags):
+        tags.insert(0, "instrumental")
+    p_clean = ", ".join(tags) if tags else (prompt or "").strip()
+    if eff_bpm > 0 and "the bpm is" not in p_clean.lower():
+        p_clean = f"{p_clean}, the bpm is {eff_bpm}" if p_clean else f"the bpm is {eff_bpm}"
 
     if is_inst:
-        target_d = min(270, max(60, int(duration_sec or 120)))
-        n_mid = max(2, min(9, int(round((target_d - 42) / 24.0))))
+        target_d = min(270, max(60, int(duration_sec or 180)))
+        n_mid = max(3, min(9, int(round((target_d - 42) / 24.0))))
         return p_clean, "\n\n".join(["[intro-medium]"] + (["[inst-medium]"] * n_mid) + ["[outro-medium]"])
 
     tag_map = {
@@ -385,19 +464,10 @@ def _format_levo2_prompt_and_lyrics(prompt: str, lyrics: str, is_inst: bool, bpm
 
 
 def _format_heartmula_tags(prompt: str, is_inst: bool) -> str:
-    clean = strip_mastering_jargon(prompt).lower()
-    tags = []
-    for it in [x.strip() for x in re.split(r"[,;/]+", clean) if x.strip()]:
-        if re.fullmatch(r"\d{2,3}\s*bpm", it):
-            continue
-        short_it = " ".join(it.split()[:3])
-        if short_it and short_it not in tags:
-            tags.append(short_it)
-        if len(tags) >= 8:
-            break
+    tags = _extract_clean_music_tags(prompt, max_tags=9)
     if is_inst and "instrumental" not in " ".join(tags):
         tags.insert(0, "instrumental")
-    return ",".join(tags[:8])
+    return ",".join(tags[:10])
 
 
 def resolve_autonomous_duration(prompt: str, lyrics: str, requested_dur: int, creativity_pct: int, engine_key: str) -> int:
@@ -439,7 +509,7 @@ def resolve_autonomous_duration(prompt: str, lyrics: str, requested_dur: int, cr
         if spoken:
             n_words = sum(len(ln.split()) for ln in spoken)
             est = int(45 + max(len(spoken) * 7.0, (n_words / 58.0) * 60.0))
-            calc = min(calc, max(90, est)) if len(spoken) < 8 else max(calc, min(max_d, est))
+            calc = min(calc, max(120, est)) if len(spoken) < 8 else max(calc, min(max_d, est))
 
     calc = int(round(calc / 10.0) * 10)
     return max(min_d, min(max_d, calc))
@@ -469,10 +539,10 @@ def _compute_sampling_numbers(engine_key: str, fidelity: int, creativity: int, m
         else:
             cfg_dit = round(1.0 + 5.0 * a, 2)       # %50 -> 3.50 (acestep.cpp SFT temiz bandı)
         return {
-            "cfg_lm": round(1.50 + 1.00 * a, 2),    # %50 -> 2.00
+            "cfg_lm": round(1.60 + 1.00 * a, 2),    # %50 -> 2.10 (türe sadakat)
             "cfg_dit": cfg_dit,
             "shift": 3.0,                           # Tüm ACE-Step 1.5 varyantlarında resmi 3.0
-            "temperature": round(0.70 + 0.30 * c, 2),  # %50 -> 0.85
+            "temperature": round(0.60 + 0.40 * c, 2),  # %50 -> 0.80 (sapmayı azaltır)
             "top_p": round(0.86 + 0.08 * c, 2),     # %50 -> 0.90
             "top_k": 0,                             # Resmi: 0 (64k 5Hz ses sözlüğünü kesmez!)
             "cover_strength": round(0.55 + 0.30 * a, 2),
@@ -511,9 +581,9 @@ def _compute_sampling_numbers(engine_key: str, fidelity: int, creativity: int, m
 
     if engine_key == "heartmula":
         return {
-            "cfg_lm": round(1.20 + 0.60 * a, 2),
-            "cfg_dit": round(1.20 + 0.60 * a, 2),
-            "temperature": round(0.65 + 0.20 * c, 2),
+            "cfg_lm": round(1.35 + 0.70 * a, 2),
+            "cfg_dit": round(1.35 + 0.70 * a, 2),
+            "temperature": round(0.70 + 0.25 * c, 2),
             "top_p": 0.92,
             "top_k": 50,
             "cover_strength": 0.70,
@@ -591,49 +661,85 @@ def compile_prompt_for_engine(engine_key: str, params: dict) -> dict:
     use_cot_caption = False
     infinite_mode = False
 
+    has_user_spoken = _has_spoken_lyric_lines(raw_lyrics)
+    user_struct_tags_only = (not has_user_spoken) and bool(re.search(r"\[[^\]]+\]", raw_lyrics or ""))
+
     if ek == "ace_step":
         if is_inst:
-            compiled_lyrics = "[Instrumental]"
+            if user_struct_tags_only:
+                compiled_lyrics = sanitize_structured_lyrics(raw_lyrics, lowercase=False)
+            else:
+                compiled_lyrics = "[Instrumental]"
         else:
-            compiled_lyrics = raw_lyrics if raw_mode else sanitize_structured_lyrics(raw_lyrics, lowercase=False)
-        # Kısa fikirlerde (<18 kelime) ace-lm'nin kendi CoT caption genişleticisi çok daha tutarlı ses üretir
+            if has_user_spoken or raw_mode:
+                compiled_lyrics = raw_lyrics if raw_mode else sanitize_structured_lyrics(raw_lyrics, lowercase=False)
+            else:
+                compiled_lyrics = _build_vocal_fallback_lyrics(intent, ek, lowercase=False)
+        # CoT caption genişletme yalnızca 1-4 kelimelik çok kısa fikirlerde çalışsın (detaylı tariflerde türe sadık kal!)
+        if is_inst and (not raw_mode) and "instrumental" not in compiled_prompt.lower():
+            compiled_prompt = f"{compiled_prompt}, instrumental" if compiled_prompt else "instrumental"
         word_cnt = len(compiled_prompt.split())
-        use_cot_caption = (not raw_mode) and (0 < word_cnt < 18)
+        use_cot_caption = (not raw_mode) and (0 < word_cnt <= 4)
 
     elif ek == "yue2":
         compiled_prompt = raw_prompt if raw_mode else _format_yue2_tags(base_prompt, is_inst)
         if is_inst:
-            n_inst = max(2, min(8, int(round(max(60, eff_dur or 120) / 40.0))))
-            tags = ["[intro]"] + ["[bridge]" if (i > 0 and i == n_inst // 2) else "[instrumental]" for i in range(n_inst)] + ["[outro]"]
-            compiled_lyrics = "\n\n".join(tags)
+            if user_struct_tags_only:
+                compiled_lyrics = sanitize_structured_lyrics(raw_lyrics, lowercase=True)
+            else:
+                yue_plan_dur = max(90, eff_dur or (180 if strict_vram else 210))
+                n_inst = max(3, min(10, int(round(yue_plan_dur / 35.0))))
+                tags = ["[intro]"] + ["[bridge]" if (i > 0 and i == n_inst // 2) else "[instrumental]" for i in range(n_inst)] + ["[outro]"]
+                compiled_lyrics = "\n\n".join(tags)
         else:
-            compiled_lyrics = raw_lyrics if raw_mode else sanitize_structured_lyrics(raw_lyrics, lowercase=True)
+            if has_user_spoken or raw_mode:
+                compiled_lyrics = raw_lyrics if raw_mode else sanitize_structured_lyrics(raw_lyrics, lowercase=True)
+            else:
+                compiled_lyrics = _build_vocal_fallback_lyrics(intent, ek, lowercase=True)
 
     elif ek == "minimax_music":
         if is_inst:
-            n_mid = max(2, min(6, int(round(max(60, eff_dur or 120) / 60.0))))
-            compiled_lyrics = "\n\n".join(["[Intro]"] + (["[Instrumental]"] * n_mid) + ["[Outro]"])
+            if user_struct_tags_only:
+                compiled_lyrics = sanitize_structured_lyrics(raw_lyrics, lowercase=False)
+            else:
+                mm_plan_dur = max(90, eff_dur or 180)
+                n_mid = max(3, min(8, int(round(mm_plan_dur / 45.0))))
+                compiled_lyrics = "\n\n".join(["[Intro]"] + (["[Instrumental]"] * n_mid) + ["[Outro]"])
         else:
-            compiled_lyrics = raw_lyrics if raw_mode else sanitize_structured_lyrics(raw_lyrics, lowercase=False)
+            if has_user_spoken or raw_mode:
+                compiled_lyrics = raw_lyrics if raw_mode else sanitize_structured_lyrics(raw_lyrics, lowercase=False)
+            else:
+                compiled_lyrics = _build_vocal_fallback_lyrics(intent, ek, lowercase=False)
 
     elif ek == "levo2":
-        compiled_prompt, compiled_lyrics = _format_levo2_prompt_and_lyrics(base_prompt, raw_lyrics, is_inst, bpm, eff_dur or 120)
+        if (not is_inst) and (not has_user_spoken) and (not raw_mode):
+            eff_lyr_in = _build_vocal_fallback_lyrics(intent, ek, lowercase=True)
+            compiled_prompt, _ = _format_levo2_prompt_and_lyrics(base_prompt, "", True, bpm, eff_dur or 180)
+            compiled_lyrics = eff_lyr_in
+        else:
+            compiled_prompt, compiled_lyrics = _format_levo2_prompt_and_lyrics(base_prompt, raw_lyrics, is_inst, bpm, eff_dur or 180)
 
     elif ek == "heartmula":
         compiled_prompt = raw_prompt if raw_mode else _format_heartmula_tags(base_prompt, is_inst)
-        compiled_lyrics = "[Intro]\n[Instrumental]\n[Outro]" if is_inst else sanitize_structured_lyrics(raw_lyrics, lowercase=False, strip_parenthetical=True)
+        if is_inst:
+            compiled_lyrics = sanitize_structured_lyrics(raw_lyrics, lowercase=False, strip_parenthetical=True) if user_struct_tags_only else "[Instrumental]"
+        else:
+            if has_user_spoken or raw_mode:
+                compiled_lyrics = raw_lyrics if raw_mode else sanitize_structured_lyrics(raw_lyrics, lowercase=False, strip_parenthetical=True)
+            else:
+                compiled_lyrics = _build_vocal_fallback_lyrics(intent, ek, lowercase=False)
         infinite_mode = (eff_dur > 240)
 
     elif ek == "cortiq":
-        compiled_lyrics = "" if is_inst else sanitize_structured_lyrics(raw_lyrics, lowercase=True)
+        compiled_lyrics = "" if is_inst else (sanitize_structured_lyrics(raw_lyrics, lowercase=True) if has_user_spoken else _build_vocal_fallback_lyrics(intent, ek, lowercase=True))
 
     samp = _compute_sampling_numbers(ek, fidelity, creativity, model_name=model_name)
     vocal_lang = "unknown" if is_inst else (detect_vocal_language(compiled_lyrics) or "en")
 
     abc_max_tok = 1536 if strict_vram else 2048
-    yue_dur_eff = max(60, eff_dur or 120)
-    sem_max_tok = min(9000, max(4500, int(yue_dur_eff * 50))) if strict_vram else min(21000, max(6000, int(yue_dur_eff * 50)))
-    yue_max_seq = max(12288, sem_max_tok + abc_max_tok + 1024) if strict_vram else max(16384, min(24576, sem_max_tok + abc_max_tok + 1536))
+    yue_dur_eff = max(60, eff_dur or (180 if strict_vram else 210))
+    sem_max_tok = min(11500, max(6000, int(yue_dur_eff * 60))) if strict_vram else min(26000, max(9000, int(yue_dur_eff * 65)))
+    yue_max_seq = max(14336, sem_max_tok + abc_max_tok + 1024) if strict_vram else max(18432, min(28672, sem_max_tok + abc_max_tok + 1536))
 
     abc_sampling = {
         "temperature": samp.get("abc_temp", 0.65),

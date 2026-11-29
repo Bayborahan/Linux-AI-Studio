@@ -483,6 +483,11 @@ class PhotoModelDrawerPanel(QFrame):
             "family_label": preset["label"],
             "format": cur_mf.get("format", ""),
             "model_path": mpath,
+            "header_dna": dict(cur_mf.get("header_dna") or {}),
+            "has_mmproj": any(
+                (f.get("role_key") == "mmproj" or "mmproj" in str(f.get("filename", "")).lower())
+                for f in (self._cur_bundle.get("files") or [])
+            ),
             "llm_enc_path": self.llm_enc_combo.currentData() or "",
             "clip_l_path": self.clip_l_combo.currentData() or "",
             "clip_g_path": clip_g_files[0]["path"] if clip_g_files else "",

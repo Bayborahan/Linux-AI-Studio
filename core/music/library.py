@@ -12,10 +12,10 @@ from core.music.audio_utils import (
 
 ENGINE_SPEC_META = {
     "ace_step": {"label": "ACE-Step 1.5", "max_sec": 600, "min_vram_gb": 6, "default_steps": 8, "dur_presets": [30, 60, 120, 180, 240, 300, 360, 480, 600]},
-    "yue2": {"label": "YuE 2", "max_sec": 300, "min_vram_gb": 8, "default_steps": 24, "dur_presets": [30, 60, 120, 180, 240, 300]},
+    "yue2": {"label": "YuE 2", "max_sec": 420, "min_vram_gb": 8, "default_steps": 32, "dur_presets": [30, 60, 120, 180, 240, 300, 360, 420]},
     "levo2": {"label": "LeVo 2", "max_sec": 270, "min_vram_gb": 8, "default_steps": 20, "dur_presets": [30, 60, 120, 180, 240, 270]},
     "heartmula": {"label": "HeartMuLa / audio.cpp", "max_sec": 600, "min_vram_gb": 6, "default_steps": 10, "dur_presets": [30, 60, 120, 180, 240, 300, 420, 600]},
-    "minimax_music": {"label": "MiniMax Music 3", "max_sec": 300, "min_vram_gb": 8, "default_steps": 30, "dur_presets": [30, 60, 120, 180, 240, 300]},
+    "minimax_music": {"label": "MiniMax Music 3", "max_sec": 360, "min_vram_gb": 8, "default_steps": 30, "dur_presets": [30, 60, 120, 180, 240, 300, 360]},
     "cortiq": {"label": "Cortiq CMF", "max_sec": 300, "min_vram_gb": 6, "default_steps": 16, "dur_presets": [30, 60, 120, 180, 240, 300]},
 }
 
@@ -93,6 +93,17 @@ def inspect_music_bundle(bundle: dict) -> dict:
 
     spec = ENGINE_SPEC_META.get(eng_key, ENGINE_SPEC_META["ace_step"])
     missing = bundle.get("missing_components") or []
+    def _codec_priority_key(f: dict):
+        fn = str(f.get("filename") or "").lower()
+        score = 0
+        if "v2" in fn: score -= 30
+        if "vae-rs" in fn or "vae_rs" in fn: score -= 20
+        if "bf16" in fn or "f32" in fn: score -= 10
+        if "q8" in fn: score -= 4
+        return (score, fn)
+
+    codec_files.sort(key=_codec_priority_key)
+
     return {
         "engine_key": eng_key,
         "engine_label": spec["label"],

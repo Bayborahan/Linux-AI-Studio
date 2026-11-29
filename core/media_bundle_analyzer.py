@@ -1,6 +1,7 @@
 import os
 import re
 from pathlib import Path
+from core.media_header_inspector import inspect_media_header, flush_header_cache
 import requests
 from PyQt6.QtCore import QThread, pyqtSignal
 from core.gguf_metadata import format_size_bytes, infer_quant_from_name
@@ -218,13 +219,19 @@ def classify_media_file(filepath: str, size_bytes: int, category: str) -> dict:
     desc_en = "Primary model weights file."
     is_primary = False
 
-    is_named_image_dit = any(m in low for m in ("qwen-image", "qwen_image", "z-image", "z_image", "flux", "sdxl", "sd3", "chroma", "wan2", "wan-2", "wan_2", "ltx", "hunyuan", "cogvideo"))
+    is_pup = bool(re.search(r"(^|[-_.\s])pup([-_.\s.]|$)|prompt[-_]?upsampl", low))
+    is_named_image_dit = (not is_pup) and any(m in low for m in ("qwen-image", "qwen_image", "z-image", "z_image", "flux", "sdxl", "sd3", "chroma", "wan2", "wan-2", "wan_2", "ltx", "hunyuan", "cogvideo"))
 
     if ext == ".cmf":
         role_key = "cmf_all"
         role_label = "All-in-One CMF"
         desc_en = "Self-contained Cortiq CMF bundle (weights, encoder, VAE, and tokenizer in a single mmap-ready file)."
         is_primary = True
+    elif is_pup and ext not in (".json", ".txt", ".model", ".tiktoken"):
+        role_key = "prompt_upsampler"
+        role_label = "Prompt Upsampler (LLM)"
+        desc_en = "Optional LLM helper for expanding prompts (not a diffusion model or sd.cpp text encoder)."
+        is_primary = False
     elif ext in (".json", ".txt", ".model", ".tiktoken"):
         role_key = "config"
         role_label = "Config / Tokenizer"
@@ -305,6 +312,72 @@ def classify_media_file(filepath: str, size_bytes: int, category: str) -> dict:
             role_label = "Main Model"
             desc_en = "Primary model weights file."
 
+    # İkili Başlık (Binary Header DNA) ile kesin rol doğrulaması (GGUF / SafeTensors)
+    header_dna = inspect_media_header(filepath) if ext in (".gguf", ".safetensors") else {"ok": False}
+    if header_dna.get("ok") and category in ("photo", "video"):
+        dk = header_dna.get("kind", "unknown")
+        da = header_dna.get("arch", "")
+        if dk == "mmproj":
+            role_key = "mmproj"
+            role_label = "Vision Projector (mmproj)"
+            desc_en = "Multimodal vision projector (--llm_vision) verified from GGUF header."
+            is_primary = False
+        elif dk == "lora":
+            role_key = "lora"
+            role_label = "LoRA / Adapter"
+            is_primary = False
+        elif dk == "controlnet":
+            role_key = "controlnet"
+            role_label = "ControlNet / Guide"
+            is_primary = False
+        elif dk == "upscaler":
+            role_key = "upscaler"
+            role_label = "Upscaler / Refiner"
+            is_primary = False
+        elif dk == "clip_vision":
+            role_key = "clip_vision"
+            role_label = "CLIP Vision"
+            is_primary = False
+        elif dk == "clip_g":
+            role_key = "clip_g"
+            role_label = "Text Encoder (CLIP-G 1280d)"
+            is_primary = False
+        elif dk == "clip_l":
+            role_key = "clip_l"
+            role_label = "Text Encoder (CLIP-L 768d)"
+            is_primary = False
+        elif dk == "t5":
+            role_key = "t5"
+            role_label = "Text Encoder (UMT5-XXL)" if da == "umt5" else "Text Encoder (T5-XXL)"
+            is_primary = False
+        elif dk == "vae":
+            role_key = "vae"
+            ch = header_dna.get("vae_channels") or 0
+            if header_dna.get("is_3d_vae"):
+                role_label = f"VAE (3D {ch}ch)" if ch else "VAE (3D Causal)"
+            elif ch:
+                role_label = f"VAE ({ch}-ch)"
+            else:
+                role_label = "VAE (Autoencoder)"
+            is_primary = False
+        elif dk == "llm":
+            if is_pup:
+                role_key = "prompt_upsampler"
+                role_label = "Prompt Upsampler (LLM)"
+                desc_en = "Optional LLM helper for expanding prompts (verified LLM weights via GGUF header)."
+                is_primary = False
+            else:
+                role_key = "vlm_encoder"
+                ed = header_dna.get("embed_dim") or 0
+                role_label = f"LLM / VLM Encoder ({da.upper()} {ed}d)" if (da and ed) else "LLM / VLM Text Encoder"
+                desc_en = f"Verified LLM/VLM text encoder via binary header ({header_dna.get('summary') or da})."
+                is_primary = False
+        elif dk == "diffusion":
+            is_primary = True
+            role_key = "main_dit"
+            role_label = "Main Video DiT" if category == "video" else (f"Main Model ({da})" if da and da != "diffusion" else "Main Model (DiT / UNet)")
+            desc_en = f"Verified diffusion weights via binary header ({header_dna.get('summary') or da})."
+
     return {
         "filename": fname,
         "path": str(p),
@@ -316,6 +389,7 @@ def classify_media_file(filepath: str, size_bytes: int, category: str) -> dict:
         "role_label": role_label,
         "desc_en": desc_en,
         "is_primary": is_primary,
+        "header_dna": header_dna if header_dna.get("ok") else {},
     }
 
 
@@ -326,18 +400,18 @@ def detect_media_family(folder_name: str, filenames: list, category: str) -> tup
         return "Cortiq CMF", "Cortiq Runtime", "cortiq_cmf"
 
     if category == "photo":
-        if any(k in blob for k in ("flux-3", "flux3", "flux_3", "klein")):
-            return "FLUX-3 Klein", "sd.cpp", "flux3_klein"
-        if "flux" in blob:
-            return "Flux Diffusion", "sd.cpp", "flux"
-        if "qwen-image" in blob or "qwen_image" in blob or ("qwen" in blob and "image" in blob):
-            return "Qwen-Image", "sd.cpp", "qwen_image"
-        if "z-image" in blob or "z_image" in blob:
+        if any(k in blob for k in ("z-image", "z_image", "zimage")):
             return "Z-Image", "sd.cpp", "z_image"
-        if "sd3.5" in blob or "sd-3.5" in blob or "sd3_5" in blob or "stable-diffusion-3" in blob:
-            return "SD 3.5", "sd.cpp", "sd35"
+        if any(k in blob for k in ("qwen-image", "qwen_image", "qwenimage")):
+            return "Qwen-Image", "sd.cpp", "qwen_image"
+        if any(k in blob for k in ("flux-3", "flux3", "flux_3", "flux-2", "flux2", "flux_2", "klein")):
+            return "FLUX-3 Klein", "sd.cpp", "flux3_klein"
         if "chroma" in blob:
             return "Chroma", "sd.cpp", "chroma"
+        if "flux" in blob:
+            return "Flux Diffusion", "sd.cpp", "flux"
+        if "sd3.5" in blob or "sd-3.5" in blob or "sd3_5" in blob or "stable-diffusion-3" in blob:
+            return "SD 3.5", "sd.cpp", "sd35"
         if "sdxl" in blob or "pony" in blob or "illustrious" in blob:
             return "SDXL", "sd.cpp", "sdxl"
         if "sd1.5" in blob or "sd-1.5" in blob or "v1-5" in blob:
@@ -387,7 +461,7 @@ def validate_companion_compatibility(family_id: str, category: str, file_info: d
     fld = (folder_name or "").lower()
 
     # Ana model, CMF, config, upscaler, controlnet her zaman uyumlu kabul edilir
-    if file_info.get("is_primary") or rk in ("cmf_all", "main_dit", "main_music", "main", "config", "upscaler", "controlnet", "lora"):
+    if file_info.get("is_primary") or rk in ("cmf_all", "main_dit", "main_music", "main", "config", "upscaler", "controlnet", "lora", "prompt_upsampler"):
         return True, ""
     if family_id in ("cortiq_cmf", "generic", "generic_photo", "generic_video", "generic_music", "audio_tts"):
         return True, ""
@@ -399,41 +473,75 @@ def validate_companion_compatibility(family_id: str, category: str, file_info: d
         except Exception:
             return tr_s
 
-    # ---- GÖRSEL (PHOTO) AİLELERİ ----
+    dna = file_info.get("header_dna") or {}
+    dna_arch = str(dna.get("arch") or "").lower()
+    dna_dim = int(dna.get("embed_dim") or 0)
+    dna_vch = int(dna.get("vae_channels") or 0)
+    dna_3d = bool(dna.get("is_3d_vae", False))
+    dna_vl = bool(dna.get("is_vl", False))
+
+    if rk == "mmproj":
+        return True, ""
+
+    # ---- GÖRSEL (PHOTO) AİLELERİ (Önce İkili Başlık DNA, yoksa dosya adı) ----
     if family_id == "z_image":
         if rk == "vae":
-            if any(bad in fn for bad in ("qwen", "sdxl", "sd3", "sd15", "wan", "hunyuan", "ltx", "klein", "flux2", "flux3", "32ch")):
+            if dna_3d or (dna_vch and dna_vch != 16):
+                return False, _msg(
+                    f"Z-Image bu VAE ile uyumsuz ({'3D ' if dna_3d else ''}{dna_vch}ch) — 16-kanal 2D FLUX VAE (ae.safetensors) gerektirir.",
+                    f"Incompatible VAE ({'3D ' if dna_3d else ''}{dna_vch}ch) — Z-Image requires 16-channel 2D FLUX VAE."
+                )
+            if not dna_vch and any(bad in fn for bad in ("qwen", "sdxl", "sd3", "sd15", "wan", "hunyuan", "ltx", "klein", "flux2", "flux3", "32ch")):
                 return False, _msg(
                     "Z-Image bu VAE ile uyumsuz — FLUX 16-kanal VAE (ae.safetensors) gerektirir.",
                     "Incompatible with Z-Image — requires FLUX 16-channel VAE (ae.safetensors)."
                 )
         elif rk in ("vlm_encoder", "t5", "clip_l", "clip_g"):
-            is_qwen3_4b = ("qwen3" in fn or "qwen_3" in fn) and "4b" in fn and "vl" not in fn
-            if not is_qwen3_4b:
+            if rk != "vlm_encoder":
                 return False, _msg(
-                    "Z-Image bu metin kodlayıcıyla uyumsuz — Qwen3-4B (VL olmayan 4B) gerektirir.",
-                    "Incompatible with Z-Image — requires Qwen3-4B (non-VL 4B) text encoder."
+                    "Z-Image bu metin kodlayıcıyla uyumsuz — Qwen3-4B (2560d) gerektirir.",
+                    "Incompatible with Z-Image — requires Qwen3-4B (2560d) text encoder."
                 )
+            if dna_arch and dna_dim:
+                ok_q3_4b = ("qwen3" in dna_arch) and (dna_dim == 2560) and (not dna_vl) and ("vl" not in fn)
+                if not ok_q3_4b:
+                    return False, _msg(
+                        f"Z-Image bu kodlayıcıyla uyumsuz ({dna_arch.upper()} {dna_dim}d) — VL olmayan Qwen3-4B (2560d) gerektirir.",
+                        f"Incompatible encoder ({dna_arch.upper()} {dna_dim}d) — Z-Image requires non-VL Qwen3-4B (2560d)."
+                    )
+            else:
+                is_qwen3_4b = any(k in fn for k in ("qwen3", "qwen_3", "qwen-3")) and "4b" in fn and "vl" not in fn
+                if not is_qwen3_4b:
+                    return False, _msg(
+                        "Z-Image bu metin kodlayıcıyla uyumsuz — Qwen3-4B (VL olmayan 4B) gerektirir.",
+                        "Incompatible with Z-Image — requires Qwen3-4B (non-VL 4B) text encoder."
+                    )
 
     elif family_id == "flux3_klein":
         if rk == "vae":
-            if any(bad in fn for bad in ("qwen", "sdxl", "sd3", "sd15", "wan", "hunyuan", "ltx")):
+            if dna_3d or (dna_vch and dna_vch != 32):
+                return False, _msg(
+                    f"FLUX-3 Klein bu VAE ile uyumsuz ({dna_vch}-kanal) — 32-kanal Klein VAE gerektirir.",
+                    f"Incompatible VAE ({dna_vch}-ch) — FLUX-3 Klein requires 32-channel Klein VAE."
+                )
+            if not dna_vch and (any(bad in fn for bad in ("qwen", "sdxl", "sd3", "sd15", "wan", "hunyuan", "ltx")) or fn in ("ae.safetensors", "ae.gguf")):
                 return False, _msg(
                     "FLUX-3 Klein bu VAE ile uyumsuz — 32-kanal Klein VAE (flux2-vae / flux3_klein_vae) gerektirir.",
                     "Incompatible with FLUX-3 Klein — requires 32-channel Klein VAE (flux2-vae / flux3_klein_vae)."
                 )
-            if fn in ("ae.safetensors", "ae.gguf"):
-                return False, _msg(
-                    "ae.safetensors 16-kanal FLUX.1 VAE'sidir; FLUX-3 Klein 32-kanal VAE (flux2-vae / flux3_klein_vae) gerektirir.",
-                    "ae.safetensors is 16-channel FLUX.1 VAE; FLUX-3 Klein requires 32-channel VAE (flux2-vae / flux3_klein_vae)."
-                )
         elif rk in ("t5", "vlm_encoder", "clip_g"):
-            if "pup" in fn:
+            if rk != "vlm_encoder":
                 return False, _msg(
-                    "Prompt Upsampler (-pup-) metin kodlayıcı soketine takılmaz; Qwen3-VL-4B Encoder seçin.",
-                    "Prompt Upsampler (-pup-) is not a text encoder; use Qwen3-VL-4B Encoder."
+                    "FLUX-3 Klein bu kodlayıcıyla uyumsuz — Qwen3-VL-4B / Qwen3-4B (2560d) gerektirir.",
+                    "Incompatible with FLUX-3 Klein — requires Qwen3-VL-4B / Qwen3-4B (2560d)."
                 )
-            if any(bad in fn for bad in ("t5", "umt5", "qwen2.5", "qwen_2.5", "8b", "7b", "14b", "llava", "llama", "gemma")) or rk == "clip_g":
+            if dna_arch and dna_dim:
+                if not ("qwen3" in dna_arch and dna_dim in (2560, 4096)):
+                    return False, _msg(
+                        f"FLUX-3 Klein bu kodlayıcıyla uyumsuz ({dna_arch.upper()} {dna_dim}d) — Qwen3-VL-4B / Qwen3-4B gerektirir.",
+                        f"Incompatible encoder ({dna_arch.upper()} {dna_dim}d) — requires Qwen3-VL-4B / Qwen3-4B."
+                    )
+            elif any(bad in fn for bad in ("t5", "umt5", "qwen2.5", "qwen_2.5", "7b", "14b", "llava", "llama", "gemma")):
                 return False, _msg(
                     "FLUX-3 Klein bu kodlayıcıyla uyumsuz — Qwen3-VL-4B / Qwen3-4B gerektirir.",
                     "Incompatible with FLUX-3 Klein — requires Qwen3-VL-4B / Qwen3-4B text encoder."
@@ -441,37 +549,64 @@ def validate_companion_compatibility(family_id: str, category: str, file_info: d
 
     elif family_id in ("flux", "chroma"):
         if rk == "vae":
-            if any(bad in fn for bad in ("qwen", "sdxl", "sd3", "sd15", "wan", "hunyuan", "ltx", "klein", "flux2", "flux3")):
+            if dna_3d or (dna_vch and dna_vch != 16):
+                return False, _msg(
+                    f"FLUX.1 / Chroma bu VAE ile uyumsuz ({dna_vch}-kanal) — 16-kanal ae.safetensors gerektirir.",
+                    f"Incompatible VAE ({dna_vch}-ch) — FLUX.1 / Chroma requires 16-channel ae.safetensors."
+                )
+            if not dna_vch and any(bad in fn for bad in ("qwen", "sdxl", "sd3", "sd15", "wan", "hunyuan", "ltx", "klein", "flux2", "flux3")):
                 return False, _msg(
                     "FLUX.1 / Chroma bu VAE ile uyumsuz — ae.safetensors (16-kanal FLUX VAE) gerektirir.",
                     "Incompatible with FLUX.1 / Chroma — requires ae.safetensors (16-channel FLUX VAE)."
                 )
         elif rk in ("vlm_encoder", "t5", "clip_g"):
-            if rk == "vlm_encoder" or "umt5" in fn or rk == "clip_g":
+            if rk in ("vlm_encoder", "clip_g") or dna_arch == "umt5" or (not dna_arch and "umt5" in fn):
                 return False, _msg(
-                    "FLUX.1 / Chroma bu kodlayıcıyla uyumsuz — T5-XXL (t5xxl / t5-v1_1-xxl) + CLIP-L gerektirir.",
+                    "FLUX.1 / Chroma bu kodlayıcıyla uyumsuz — T5-XXL + CLIP-L gerektirir.",
                     "Incompatible with FLUX.1 / Chroma — requires T5-XXL + CLIP-L."
                 )
 
     elif family_id == "qwen_image":
         is_v21 = ("2.1" in fld or "2_1" in fld or "2.1" in fn)
         if rk == "vae":
-            if "qwen" not in fn:
+            if dna.get("ok") and not dna_3d:
+                return False, _msg(
+                    f"Qwen-Image 2D VAE ({dna_vch}ch) ile uyumsuz — 3D qwen_image_vae gerektirir.",
+                    f"Qwen-Image is incompatible with 2D VAE ({dna_vch}ch) — requires 3D qwen_image_vae."
+                )
+            if not dna.get("ok") and "qwen" not in fn:
                 return False, _msg(
                     "Qwen-Image bu VAE ile uyumsuz — qwen_image_vae / qwen_image_2.1_vae gerektirir.",
                     "Incompatible with Qwen-Image — requires qwen_image_vae / qwen_image_2.1_vae."
                 )
         elif rk in ("t5", "vlm_encoder", "clip_l", "clip_g"):
-            if rk in ("t5", "clip_l", "clip_g") or any(bad in fn for bad in ("t5", "umt5", "llava", "llama", "gemma", "4b")):
+            if rk in ("t5", "clip_l", "clip_g"):
                 return False, _msg(
                     "Qwen-Image bu kodlayıcıyla uyumsuz — Qwen3-VL-8B (v2.1) veya Qwen2.5-VL-7B (v1.0) gerektirir.",
                     "Incompatible with Qwen-Image — requires Qwen3-VL-8B (v2.1) or Qwen2.5-VL-7B (v1.0)."
                 )
-            if is_v21 and ("qwen2.5" in fn or "qwen_2.5" in fn or "qwen2vl" in fn):
-                return False, _msg(
-                    "Qwen-Image 2.1 için Qwen2.5-VL-7B eski kalır — Qwen3-VL-8B gerektirir.",
-                    "Qwen-Image 2.1 requires Qwen3-VL-8B instead of Qwen2.5-VL-7B."
-                )
+            if dna_arch and dna_dim:
+                if "qwen" not in dna_arch or dna_dim < 3072:
+                    return False, _msg(
+                        f"Qwen-Image bu kodlayıcıyla uyumsuz ({dna_arch.upper()} {dna_dim}d) — Qwen3-VL-8B (4096d) veya Qwen2.5-VL-7B (3584d) gerektirir.",
+                        f"Incompatible encoder ({dna_arch.upper()} {dna_dim}d) — requires Qwen3-VL-8B (4096d) or Qwen2.5-VL-7B (3584d)."
+                    )
+                if is_v21 and ("qwen2" in dna_arch and "qwen3" not in dna_arch):
+                    return False, _msg(
+                        "Qwen-Image 2.1 için Qwen2.5-VL eski kalır — Qwen3-VL-8B (4096d) gerektirir.",
+                        "Qwen-Image 2.1 requires Qwen3-VL-8B (4096d) instead of Qwen2.5-VL."
+                    )
+            else:
+                if any(bad in fn for bad in ("t5", "umt5", "llava", "llama", "gemma", "4b")):
+                    return False, _msg(
+                        "Qwen-Image bu kodlayıcıyla uyumsuz — Qwen3-VL-8B (v2.1) veya Qwen2.5-VL-7B (v1.0) gerektirir.",
+                        "Incompatible with Qwen-Image — requires Qwen3-VL-8B (v2.1) or Qwen2.5-VL-7B (v1.0)."
+                    )
+                if is_v21 and ("qwen2.5" in fn or "qwen_2.5" in fn or "qwen2vl" in fn):
+                    return False, _msg(
+                        "Qwen-Image 2.1 için Qwen2.5-VL-7B eski kalır — Qwen3-VL-8B gerektirir.",
+                        "Qwen-Image 2.1 requires Qwen3-VL-8B instead of Qwen2.5-VL-7B."
+                    )
 
     elif family_id == "sd35":
         if rk == "vae" and any(bad in fn for bad in ("qwen", "wan", "hunyuan", "ltx", "klein", "flux2", "flux3")):
@@ -670,8 +805,20 @@ def analyze_media_bundle(
         display_name = clean_primary_stem
     else:
         display_name = raw_folder_name
-    fnames = [f["filename"] for f in classified]
-    family_name, engine_hint, family_id = detect_media_family(display_name, fnames, category)
+    main_fnames = [
+        f["filename"] for f in classified
+        if f.get("is_primary") or f.get("role_key") in ("cmf_all", "main_dit", "main_music", "main")
+    ] or [primary_file["filename"]]
+    # Ana difüzyon dosyasının ikili başlık mimarisini aile tespitine dahil et (dosya adı belirsizse kurtarır)
+    dna_hints = [
+        (f.get("header_dna") or {}).get("arch", "")
+        for f in classified
+        if (f.get("header_dna") or {}).get("kind") == "diffusion"
+    ]
+    family_name, engine_hint, family_id = detect_media_family(
+        display_name, main_fnames + [h for h in dna_hints if h], category
+    )
+    flush_header_cache()
 
     incompatible_files = []
     for fi in classified:
@@ -687,7 +834,7 @@ def analyze_media_bundle(
     role_rank = {
         "cmf_all": 0, "main_dit": 1, "main_music": 1, "main": 1,
         "music_lm": 2, "vae": 3, "audio_codec": 3, "t5": 4, "vlm_encoder": 4,
-        "clip_l": 5, "clip_g": 5, "clip_vision": 6, "controlnet": 7, "lora": 8, "upscaler": 9, "config": 10
+        "clip_l": 5, "clip_g": 5, "clip_vision": 6, "controlnet": 7, "lora": 8, "upscaler": 9, "prompt_upsampler": 9, "config": 10
     }
     classified.sort(key=lambda x: (not x.get("compatible", True), role_rank.get(x["role_key"], 99), -x["size_bytes"], x["filename"].lower()))
 
