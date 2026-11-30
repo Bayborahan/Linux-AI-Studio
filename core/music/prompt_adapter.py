@@ -290,16 +290,20 @@ def sanitize_structured_lyrics(lyrics: str, lowercase: bool = False, strip_paren
         ("build-up", "Build-up"), ("buildup", "Build-up"), ("build", "Build-up"), ("drop", "Drop"), ("breakdown", "Breakdown"), ("instrumental", "Instrumental"), ("interlude", "Instrumental"), ("inst", "Instrumental"),
         ("outro", "Outro"), ("ending", "Outro"),
     ]
+    raw_norm = re.sub(r"\]\s*(?=\[)", "]\n", raw)
     parsed = []
-    for ln in raw.splitlines():
+    for ln in raw_norm.splitlines():
         s = ln.strip()
         if not s:
             continue
         m_tag = re.match(r"^\[([^\]]+)\]$", s)
         if m_tag:
             inner_low = m_tag.group(1).strip().lower()
-            head_tok = re.sub(r"\s*\d+$", "", re.split(r"[:\-–—]", inner_low)[0].strip()).strip()
-            matched_lbl = next((can for kw, can in section_keywords if head_tok == kw or head_tok.startswith(kw + " ")), None)
+            head_tok = re.sub(r"\s*\d+$", "", re.split(r"(?:[:–—]|\s+-\s+)", inner_low)[0].strip()).strip()
+            matched_lbl = next(
+                (can for kw, can in section_keywords if head_tok == kw or head_tok.startswith(kw + " ") or head_tok.endswith(" " + kw)),
+                None,
+            )
             if matched_lbl:
                 parsed.append(("tag", f"[{matched_lbl.lower()}]" if lowercase else f"[{matched_lbl}]"))
             continue
@@ -326,7 +330,8 @@ def _has_spoken_lyric_lines(lyrics: str) -> bool:
     txt = (lyrics or "").strip()
     if not txt or txt.lower() == "[instrumental]":
         return False
-    return any(ln.strip() and not re.match(r"^\[[^\]]+\]$", ln.strip()) for ln in txt.splitlines())
+    stripped = re.sub(r"\[[^\]]+\]", "", txt)
+    return any(ln.strip() for ln in stripped.splitlines())
 
 
 def _build_vocal_fallback_lyrics(intent: str, engine_key: str, lowercase: bool = False) -> str:
@@ -736,10 +741,15 @@ def compile_prompt_for_engine(engine_key: str, params: dict) -> dict:
     samp = _compute_sampling_numbers(ek, fidelity, creativity, model_name=model_name)
     vocal_lang = "unknown" if is_inst else (detect_vocal_language(compiled_lyrics) or "en")
 
-    abc_max_tok = 1536 if strict_vram else 2048
-    yue_dur_eff = max(60, eff_dur or (180 if strict_vram else 210))
-    sem_max_tok = min(11500, max(6000, int(yue_dur_eff * 60))) if strict_vram else min(26000, max(9000, int(yue_dur_eff * 65)))
-    yue_max_seq = max(14336, sem_max_tok + abc_max_tok + 1024) if strict_vram else max(18432, min(28672, sem_max_tok + abc_max_tok + 1536))
+    yue_ctx_limit = 24576
+    yue_dur_eff = max(60, eff_dur or (180 if strict_vram else 240))
+    abc_max_tok = 2048 if strict_vram else min(3584, max(2048, int(yue_dur_eff * 10)))
+    if strict_vram:
+        sem_max_tok = min(12288, max(7000, int(yue_dur_eff * 56)))
+        yue_max_seq = min(yue_ctx_limit, max(16384, sem_max_tok + abc_max_tok + 1024))
+    else:
+        yue_max_seq = min(yue_ctx_limit, max(18432, int(yue_dur_eff * 56) + abc_max_tok + 1536))
+        sem_max_tok = max(9000, min(19500, yue_max_seq - abc_max_tok - 1280))
 
     abc_sampling = {
         "temperature": samp.get("abc_temp", 0.65),
