@@ -1,94 +1,80 @@
-<div align="center">
-  <img src="assets/icons/app_logo.svg" alt="Linux AI Studio" width="96" height="96" />
-  <h1>Linux AI Studio</h1>
-  <p><strong>Native Local AI Desktop Workspace for Linux — LLM, Music, Photo, Video &amp; OpenAI/Ollama API Gateway</strong></p>
-  <p>
-    <a href="README.md"><strong>English</strong></a> ·
-    <a href="README.tr.md">Türkçe</a>
-  </p>
-</div>
+# Linux AI Studio
+
+A native **PyQt6** desktop workspace for Linux uniting all local AI workflows in one place: **Chat & Agent Terminal**, **Music Studio**, **Photo Studio**, **Video Studio**, **Models**, **Hugging Face Hub**, and a **Local API Server**.
+
+> **100% Local & Private:** All language, music, image, and video models run locally on your hardware (**Vulkan**, **CUDA**, **CPU**, and **Cortiq `.cmf`**) with on-demand native C++/Rust engine installation.
 
 ---
-
-**Linux AI Studio** is a lightweight, native PyQt6 desktop studio that unifies local C++ and Rust AI inference engines into a single privacy-first Linux application. Designed for multi-GPU, APU/iGPU (UMA/GTT), and CPU setups, it runs models completely offline with full hardware routing and zero cloud lock-in.
 
 ## Key Features
 
-### 1. Chat Studio &amp; Autonomous Agent Terminal
-* **Local LLM Inference:** Powered by `llama.cpp` (GGUF) and `Cortiq` (CMF) with live token speed (`t/s`), TTFT, prompt processing %, and VRAM/RAM telemetry.
-* **Autonomous Linux Agent Terminal:** Native OpenAI tool calling (`run_terminal`) lets the model execute bash commands, read outputs, and iterate with configurable safety modes (*Safe Autonomous*, *Full Control*, or *Ask Every Command*).
-* **Interactive Artifacts:** Live SVG preview &amp; export, runnable Python code cards (with matplotlib plot capture), and an interactive AI-driven Paint/Sketch canvas.
-* **Local RAG:** Built-in SQLite FTS5 indexing for local folders, codebases, Markdown, and PDFs.
+### 1. Chat, Autonomous Agent Terminal & Local RAG
+* **Multi-Engine & Reasoning Cards:** Supports `llama.cpp` (`llama-server`) and **Cortiq (`.cmf`)**, collapsible `<think>` reasoning cards, and live tok/s + TTFT telemetry.
+* **Autonomous Linux Agent Terminal (`run_terminal`):** Native OpenAI Tool Calling for multi-turn bash execution with configurable permission modes (*Safe Autonomous*, *Full Access*, *Ask Every Command*) and inline terminal cards.
+* **Interactive Workspace Artifacts:** Live **SVG preview & editor**, **AI & manual Paint sketch canvas**, runnable **Python code cards** (with matplotlib plot capture and 1-click missing-package installation), and **Studio Bridges** to Photo, Music, and Video studios.
+* **Local RAG & Session Controls:** SQLite FTS5 document/folder search (PDF/code/text), drag-and-drop image & document attachments, chat forking, one-click context compaction, and `.md` export.
 
-### 2. Music Studio
-* **5 Native Music Engines:** `ACE-Step 1.5` (`acestep.cpp`), `YuE 2` (`yue2.cpp`), `MiniMax Music 3` (`minimaxmusic.cpp`), `LeVo 2` (`LeVo2.cpp`), and `HeartMuLa / MuLaCover` (`audio.cpp`), plus `Cortiq CMF`.
-* **DAW-Grade Workflow:** Interactive 240-bar waveform player with A-B loop, vocal mode presets, lyrics tag builder, audio-to-prompt/MIDI analyzer, and WAV/MP3/OGG/FLAC export with loudness normalization.
+### 2. Music Studio (DAW-Style Generation, Separation & Mastering)
+* **Multi-Engine Music Support:** **ACE-Step 1.5** (`acestep.cpp`), **YuE 2** (`yue2.cpp`), **HeartMuLa / MuLaCover** (`audio.cpp`), **LeVo 2** (`LeVo2.cpp`), **MiniMax Music 3** (`minimaxmusic.cpp`), and **Cortiq (`.cmf`)**.
+* **4-Stem & 6-Stem Separation:** Expandable track drawer with phase-coherent **4-Stem** (*Vocals/Lead, Drums/Rhythm, Bass, Instruments/Synth*) or **6-Stem (Pro)** (*Vocals/Lead, Kick/Low Drums, Snare/Hats, Bass, Piano/Chords, Synth/Guitar/Air*) separation and disk caching.
+* **Zero-Drift Live Multi-Stem Mixer:** PyQt6 `QAudioSink` + NumPy RAM mixer for real-time **Solo (`S`)**, **Mute (`M`)**, per-stem gain (0–150%), individual stem WAV export, Reference Audio routing, and **Bounce Mix** to library.
+* **Zoomable MIDI & Piano Roll:** Powered by `yue-transcribe` / `SheetSage2` (with spectral polyphonic MIDI fallback), featuring a collision-free chord lane, `1x / 2x / 4x` zoom, and `.mid` / `.abc` export.
+* **Studio Mastering, Trimming & Import:** Mastering presets, **Trim**, **Fade-In/Out**, **3-Band EQ**, **Stereo Width**, **Warm Reverb**, **-14 LUFS** loudness normalization, tempo control, WAV/MP3/OGG/FLAC export, and drag-and-drop local audio import.
+* **Engine Calibration & Vocal Modes:** Model-aware prompt compilation, duration limits, vocal modes (*Auto, Instrumental, Wordless Vocal / Voice FX, Female, Male, Duet, Choir*), and a pass-through **Raw** mode.
 
 ### 3. Photo Studio
-* **Multi-Architecture Diffusion:** Runs `FLUX.1`, `FLUX-3 Klein`, `Qwen-Image 2.1`, `Z-Image`, `SD 3.5`, and `SDXL` via `stable-diffusion.cpp` and `Cortiq CMF`.
-* **Canvas Editing &amp; Filters:** Zoomable interactive canvas, **Inpaint Mask Brush**, Subtle Retouch / Restoration / Multi-Ref mixing (1–4 images), 2x Upscaling, live step previews, and 8 real-time post-processing filters.
+* **Multi-Reference (1–4 Images) & Face/Scene Transfer:** Role badges (`#1 · Base Scene`, `#2–#4 · Transfer`), automatic `--increase-ref-index` for `sd-cli`, and binary header DNA + metadata capability warnings per model.
+* **Pro Canvas & Editing Tools:** Regional **Inpaint Mask Brush** (*Mask, Feather, Invert, Clear*), **Before / After Split Compare**, subtle/strong variations, **2x / ESRGAN Upscale**, 8 live filters + presets, PNG recipe restore, and direct send to Video Studio I2V.
 
-### 4. Video Studio
-* **Local Video Synthesis:** Supports `Wan 2.1 / 2.2`, `LTX-2.3`, `HunyuanVideo 1.5`, and `MiniMax-H3` across T2V, I2V, FLF2V (first+last frame), and S2V modes via `sd.cpp Video`, `ltx.cpp`, and `Cortiq`.
-* **Integrated Player &amp; Bridge:** Built-in video playback, frame capture to PNG/Photo Studio/I2V, and MP4/WebM/WebP/GIF export.
-
-### 5. Models, Hugging Face Hub &amp; API Server
-* **Smart Model Inspector:** Reads GGUF, CMF, SafeTensors, and ONNX binary headers for exact parameter counts, KV-cache cost, MoE/MTP/YaRN/Vision capabilities, missing companion detection, and safe disk deletion.
-* **Hugging Face Browser:** Multi-segment 6x parallel downloader with pause/resume, model card viewer with built-in multi-language README translation, and **automatic engine installation** when a newly downloaded model needs an uninstalled engine.
-* **Auto-Active Hybrid API Server:** Exposes both **OpenAI** (`/v1/chat/completions`, `/v1/models`) and **Ollama** (`/api/chat`, `/api/generate`, `/api/tags`) endpoints on localhost or LAN, minimizing cleanly to the system tray.
+### 4. Video Studio, Model Inspector, Hugging Face & Local API
+* **Video Studio:** `stable-diffusion.cpp` Video (**Wan 2.1 / 2.2**, **HunyuanVideo**, **MiniMax-H3**) and native **ltx.cpp** (**LTX-Video / LTX-2**) with T2V/I2V and frame capture to Photo Studio.
+* **Deep Model Inspector & Memory Estimator:** Reads binary headers from `.gguf`, `.cmf`, `.safetensors`, and `.onnx` to inspect architecture, capabilities (`MoE, MTP, YaRN, Vision, Audio, Thinking, Tools`), live Multi-GPU / iGPU+GTT / RAM estimates, and missing/incompatible companion files.
+* **Hugging Face Hub & 6x Downloader:** Category/format isolated browsing, hardware-fit badges, rich README renderer with multi-language translation, and a 6-segment sequential-write download manager with pause/resume.
+* **Hybrid Local API Gateway:** Auto-starting **OpenAI** (`/v1/chat/completions`, `/v1/models`) and **Ollama** (`/api/chat`, `/api/generate`, `/api/tags`) compatible local server with optional LAN exposure and API key auth.
 
 ---
 
-## Lightweight Packaging &amp; On-Demand Engines
+## Supported Engines & Backends
 
-To keep `.deb` and `.rpm` installers small (~3–5 MB) and compatible with every GPU architecture, compiled C++/Rust binaries in `engines/` are **not bundled** inside the installer packages.
-
-* **First-Run Setup Wizard:** On first launch, a setup wizard detects your GPU/backends (Vulkan, CUDA, CPU) and lets you pick which engines to install.
-* **Auto-Install on Model Download:** Whenever you download a model from the built-in Hugging Face Hub whose engine is missing, Linux AI Studio automatically installs the required engine.
-* **Manual Management:** Install, update, or check upstream GitHub versions anytime under **Settings → Engine Management**.
-* System installs (`/opt/linux-ai-studio`) store user virtual environments and downloaded engines cleanly in `~/.local/share/linux-ai-studio/`.
+| Domain / Engine | Backends | Purpose |
+| :--- | :--- | :--- |
+| **llama.cpp** (`llama-server`) | CPU, Vulkan, CUDA | Local LLM chat, tool/agent calling, and internal API |
+| **stable-diffusion.cpp** (`sd-cli`) | CPU, Vulkan, CUDA | Image & video synthesis, multi-ref (`-r`), inpaint, upscale |
+| **ltx.cpp** (`ltx-generate`) | CPU, Vulkan, CUDA | Native C++ LTX-Video / LTX-2 video generation |
+| **Music Engines** (`ACE-Step, YuE 2, HeartMuLa, LeVo 2, MiniMax 3`) | CPU, Vulkan, CUDA | Music generation, cover/reference audio, score/chord/lyric analysis |
+| **Cortiq CMF** (`cortiq`) | Vulkan (wgpu), CUDA, CPU | Single-file `.cmf` mmap multimodal models |
 
 ---
 
-## Installation
+## Installation & Quick Start
 
-### Option 1: Debian / Ubuntu (`.deb`)
-Download the latest `.deb` from the Releases page:
-```bash
-sudo apt install ./linux-ai-studio_*_amd64.deb
-linux-ai-studio
-```
-
-### Option 2: Fedora / openSUSE / RHEL (`.rpm`)
-Download the latest `.rpm` from the Releases page:
-```bash
-sudo dnf install ./linux-ai-studio-*.x86_64.rpm
-linux-ai-studio
-```
-
-### Option 3: Run from Source
+### Run from Source
 ```bash
 git clone https://github.com/Bayborahan/Linux-AI-Studio.git
-cd linux-ai-studio
+cd Linux-AI-Studio
 ./run.sh
 ```
 
-To add a desktop launcher shortcut when running from source:
+`./run.sh` automatically creates a Python `venv` and installs `requirements.txt` on first launch. Install only the native engines you need via the **Engine Setup Wizard** or **Settings → Engine Management**.
+
+### System Packages (.deb / .rpm) & Desktop Launcher
+* Pre-built Debian/Ubuntu (`.deb`) and Fedora/openSUSE/RHEL (`.rpm`) packages are published via [GitHub Releases](https://github.com/Bayborahan/Linux-AI-Studio/releases) (`.github/workflows/package.yml`).
+* To install a desktop menu icon for a source checkout:
+
 ```bash
 ./packaging/install_local_shortcut.sh
 ```
 
-### Optional System Packages
-* **Audio/Video export &amp; frame capture:** `ffmpeg`
-* **PDF attachment &amp; RAG support:** `poppler-utils` (`pdftotext`)
-* **Building C++ engines from source (fallback):** `cmake`, `g++`, `glslc`, `libvulkan-dev`
+---
+
+## Tips & Shortcuts
+
+* **Multi-Reference Photo Prompts:** Put the pose/body/framing anchor in `#1 · Base Scene` and the face/clothing/style source in `#2 · Transfer`, then reference `image 1` and `image 2` explicitly in your prompt.
+* **Music Player Shortcuts:** `Space` (Play / Pause), `←` / `→` (±5s seek), `M` (Mute), `L` (Single-track loop), and `Shift + Drag` on the waveform (A–B loop).
+* **Multi-GPU / APU Systems:** Assign separate primary and secondary GPUs (or CPU) independently for LLM, Photo, Video, and Music in **Settings → Hardware Allocation**.
 
 ---
 
-## Hardware Support
-* **AMD (RDNA2/RDNA3 dGPU &amp; Ryzen APU/iGPU):** Full Vulkan support with automatic UMA/GTT shared memory detection and live `/sys/class/drm` VRAM monitoring.
-* **NVIDIA:** Vulkan and CUDA backend selection per studio.
-* **Intel &amp; CPU-only:** Vulkan (iGPU/Arc) and optimized CPU fallback with automatic VRAM-to-RAM hybrid spillover.
-
 ## License
-MIT License
+
+Licensed under the [MIT License](LICENSE).

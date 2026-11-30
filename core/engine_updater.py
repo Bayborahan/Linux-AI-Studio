@@ -22,9 +22,9 @@ class EngineUpdater(QObject):
             installed = is_engine_installed(eng_id)
             local_display = get_installed_version(eng_id) if installed else ""
             local_raw = get_raw_installed_version(eng_id) if installed else ""
-            remote_ver = fetch_latest_remote_version(meta.get("repo", ""))
+            remote_ver = fetch_latest_remote_version(meta.get("repo", ""), eng_id=eng_id)
             has_update = (not installed) or (
-                remote_ver not in ("Erişilemedi", "Yerel", "") and local_raw != remote_ver
+                remote_ver not in ("Erişilemedi", "Yerel", "") and local_raw.removesuffix("-native") != remote_ver
             )
             results[eng_id] = {
                 "name": meta["name"],

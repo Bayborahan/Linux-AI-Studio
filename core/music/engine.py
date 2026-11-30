@@ -710,12 +710,51 @@ class MusicEngineManager(QObject):
     # =========================================================================
     # 3. MiniMax Music 3 (mm-synth --request JSON: lm_cfg, dit_cfg, wav24)
     # =========================================================================
+    @staticmethod
+    def _measure_audio_rms(audio_path: Path):
+        """WAV/MP3/FLAC ciktisinin ortalama ses genligini (RMS) hizlica olcer (sessiz/NaN veya clip tespiti)."""
+        try:
+            import wave
+            import numpy as np
+            if audio_path.suffix.lower() == ".wav":
+                with wave.open(str(audio_path), "rb") as w:
+                    sw = w.getsampwidth()
+                    raw = w.readframes(w.getnframes())
+                if not raw:
+                    return 0.0
+                if sw == 3:
+                    b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+                    vals = (
+                        b[:, 0].astype(np.int32)
+                        | (b[:, 1].astype(np.int32) << 8)
+                        | (b[:, 2].astype(np.int8).astype(np.int32) << 16)
+                    ).astype(np.float32) / 8388608.0
+                elif sw == 2:
+                    vals = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                else:
+                    return None
+                return float(np.sqrt(np.mean(vals ** 2))) if vals.size else 0.0
+            if shutil.which("ffmpeg"):
+                r = subprocess.run(
+                    ["ffmpeg", "-v", "error", "-i", str(audio_path), "-f", "s16le", "-ac", "1", "-ar", "16000", "-"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15
+                )
+                if r.returncode == 0 and r.stdout:
+                    vals = np.frombuffer(r.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+                    return float(np.sqrt(np.mean(vals ** 2))) if vals.size else 0.0
+        except Exception:
+            pass
+        return None
+
     def _run_minimax_pipeline(self, synth_bin: Path, active_backend: str, params: dict, t_start: float):
         comp = compile_prompt_for_engine("minimax_music", params)
         batch_count = max(1, min(4, int(params.get("batch_count", 1))))
         base_seed = int(params.get("seed", -1))
         seed_val = base_seed if base_seed >= 0 else random.randint(1, 2_000_000_000)
-        duration = comp["duration"]
+        duration = int(comp.get("duration") or 0)
+        if duration <= 0:
+            spoken_lns = [ln for ln in (comp.get("lyrics") or "").splitlines() if ln.strip() and not ln.strip().startswith("[")]
+            duration = max(120, min(240, len(spoken_lns) * 7 + 30)) if spoken_lns else 180
         steps = int(params.get("steps") or 30)
         dit_dev = self._resolve_device_arg(active_backend, params.get("dit_gpu", "auto"))
 
@@ -734,7 +773,10 @@ class MusicEngineManager(QObject):
             if src_folder and os.path.isdir(src_folder):
                 for key_pat in ("language_model", "vocoder", "condition_encoder", "rvq_depth"):
                     if not any(key_pat in n.lower() for n in linked):
-                        cands = sorted(Path(src_folder).glob(f"*{key_pat}*.gguf"), key=lambda x: x.stat().st_size, reverse=True)
+                        if key_pat == "rvq_depth":
+                            cands = sorted(Path(src_folder).glob(f"*{key_pat}*.gguf"), key=lambda x: (0 if "q8" in x.name.lower() else 1, x.stat().st_size))
+                        else:
+                            cands = sorted(Path(src_folder).glob(f"*{key_pat}*.gguf"), key=lambda x: x.stat().st_size, reverse=True)
                         if cands:
                             dst = stage_dir / cands[0].name
                             if not dst.exists():
@@ -788,7 +830,7 @@ class MusicEngineManager(QObject):
                     cmd.extend(["--duration", str(duration)])
                 mm_help = self._get_help_text(synth_bin)
                 if "--max-seq" in mm_help:
-                    opt_seq = max(2048, min(12288, int((duration or 120) * 25) + 768))
+                    opt_seq = max(2048, min(16384, int((duration or 180) * 28) + 1024))
                     cmd.extend(["--max-seq", str(opt_seq)])
                 if dit_dev:
                     cmd.extend(["--device", dit_dev])
@@ -813,13 +855,31 @@ class MusicEngineManager(QObject):
                     key=lambda x: x.stat().st_mtime, reverse=True
                 )[:1]
                 if found_audio:
+                    rms_val = self._measure_audio_rms(found_audio[0])
+                    if rms_val is not None and (rms_val < 0.0002 or rms_val > 0.85):
+                        kind_s = "tamamen sessiz (NaN)" if rms_val < 0.0002 else f"aşırı kırpılmış/patlamış (RMS={rms_val:.2f})"
+                        cur_m = os.path.basename(params.get("model_path", ""))
+                        cur_lm = os.path.basename(params.get("lm_path", ""))
+                        alt_hint = ""
+                        if src_folder and os.path.isdir(src_folder):
+                            alts = [p.name for p in sorted(Path(src_folder).glob("*transformer*.gguf")) if p.name != cur_m]
+                            if alts:
+                                alt_hint = f" Sağ panelden alternatif quant seçmeyi deneyin (örn. {alts[0]})."
+                        warn_msg = (
+                            f"MiniMax Music 3 {kind_s} çıktı üretti ({cur_m}"
+                            + (f" + {cur_lm}" if cur_lm else "")
+                            + f"). Seçili quant dosyası sayısal taşmaya (NaN) yol açıyor olabilir.{alt_hint}"
+                        )
+                        self.log_received.emit(f"[HATA] {warn_msg}")
+                        self.generation_finished.emit(False, warn_msg)
+                        return
                     ts = int(time.time())
                     slug = re.sub(r"[^a-zA-Z0-9]+", "_", (params.get("prompt") or "minimax")[:26]).strip("_") or "minimax"
                     dst = out_dir / f"{slug}_{ts}_v{idx + 1}{found_audio[0].suffix.lower()}"
                     shutil.move(str(found_audio[0]), str(dst))
                     elapsed = round(time.monotonic() - t_start, 1)
                     produced += 1
-                    self._emit_track_record(dst, params, "minimax_music", active_backend, s_now, steps, elapsed, idx, batch_count, duration or 60)
+                    self._emit_track_record(dst, params, "minimax_music", active_backend, s_now, steps, elapsed, idx, batch_count, duration or 180)
 
             if produced == 0:
                 self.generation_finished.emit(False, "mm-synth tamamlandı fakat ses dosyası oluşmadı.")

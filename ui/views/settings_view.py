@@ -5,7 +5,7 @@ from PyQt6.QtWidgets import (
     QCheckBox, QTextEdit, QScrollArea, QGridLayout, QSlider
 )
 from PyQt6.QtCore import Qt, pyqtSlot, pyqtSignal
-from core.config_manager import ConfigManager, DEFAULT_FONT_SIZES, sync_autostart_entry
+from core.config_manager import ConfigManager, DEFAULT_FONT_SIZES, sync_autostart_entry, is_autostart_enabled
 from core.i18n import i18n
 from core.ui_translator import translate_log_text
 from ui.widgets.music.icons import load_svg_icon
@@ -185,7 +185,7 @@ class SettingsView(QWidget):
         g.addWidget(self.start_in_tray_chk)
 
         self.autostart_chk = QCheckBox()
-        self.autostart_chk.setChecked(bool(self.config.get("autostart", False)))
+        self.autostart_chk.setChecked(is_autostart_enabled())
         self.autostart_chk.stateChanged.connect(self._on_autostart_toggled)
         g.addWidget(self.autostart_chk)
 
@@ -326,8 +326,17 @@ class SettingsView(QWidget):
         dlg.exec()
 
     def _on_autostart_toggled(self):
+        if not hasattr(self, "autostart_chk") or not hasattr(self, "start_in_tray_chk"):
+            return
         enabled = self.autostart_chk.isChecked()
         start_tray = self.start_in_tray_chk.isChecked()
+        self.config.set("autostart", enabled)
+        self.config.set("start_in_tray", start_tray)
+        ok, detail = sync_autostart_entry(enabled, minimized=start_tray)
+        if not ok:
+            self.autostart_chk.setToolTip(f"Autostart hatası: {detail}")
+        elif enabled:
+            self.autostart_chk.setToolTip(detail)
 
     def _on_appearance_live(self):
         theme = self.theme_combo.currentData()

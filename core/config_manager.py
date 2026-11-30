@@ -118,6 +118,20 @@ def get_autostart_file() -> Path:
     return Path(cfg_home) / "autostart" / "linux-ai-studio.desktop"
 
 
+def is_autostart_enabled() -> bool:
+    """~/.config/autostart/linux-ai-studio.desktop dosyasının gerçekten aktif olup olmadığını denetler."""
+    dst = get_autostart_file()
+    if not dst.is_file():
+        return False
+    try:
+        txt = dst.read_text(encoding="utf-8", errors="ignore").lower()
+        if "hidden=true" in txt or "x-gnome-autostart-enabled=false" in txt:
+            return False
+        return True
+    except Exception:
+        return False
+
+
 def sync_autostart_entry(enabled: bool, minimized: bool = False) -> tuple:
     """XDG standardına uygun ~/.config/autostart/linux-ai-studio.desktop dosyasını oluşturur veya kaldırır."""
     dst = get_autostart_file()
@@ -129,8 +143,15 @@ def sync_autostart_entry(enabled: bool, minimized: bool = False) -> tuple:
 
         dst.parent.mkdir(parents=True, exist_ok=True)
         root_dir = Path(__file__).resolve().parent.parent
-        run_sh = root_dir / "run.sh"
-        exec_bin = f'"{run_sh}"' if " " in str(run_sh) else str(run_sh)
+        sys_bin = Path("/usr/bin/linux-ai-studio")
+
+        # .deb / .rpm sistem kurulumunda (/opt/linux-ai-studio) doğrudan /usr/bin/linux-ai-studio kullan
+        if str(root_dir).startswith("/opt/") and sys_bin.exists():
+            exec_bin = str(sys_bin)
+        else:
+            run_sh = root_dir / "run.sh"
+            exec_bin = f'"{run_sh}"' if " " in str(run_sh) else str(run_sh)
+
         exec_cmd = f"{exec_bin} --minimized" if minimized else exec_bin
 
         icon_val = "linux-ai-studio"
@@ -141,16 +162,28 @@ def sync_autostart_entry(enabled: bool, minimized: bool = False) -> tuple:
 
         lines = [
             "[Desktop Entry]",
+            "Version=1.0",
             "Type=Application",
             "Name=Linux AI Studio",
+            "GenericName=Local AI Workspace",
             "Comment=Native Local AI Studio for Linux",
             f"Exec={exec_cmd}",
             f"Icon={icon_val}",
             "Terminal=false",
+            "Hidden=false",
+            "NoDisplay=false",
+            "StartupNotify=false",
             "Categories=Development;Science;Utility;",
             "X-GNOME-Autostart-enabled=true",
+            "X-MATE-Autostart-enabled=true",
+            "X-GNOME-Autostart-Delay=3",
+            "X-KDE-autostart-after=panel",
         ]
         dst.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        try:
+            dst.chmod(0o644)
+        except OSError:
+            pass
         return True, str(dst)
     except Exception as e:
         return False, str(e)

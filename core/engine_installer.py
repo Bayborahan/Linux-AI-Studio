@@ -242,17 +242,50 @@ def get_raw_installed_version(eng_id: str) -> str:
     return load_saved_versions().get(eng_id, {}).get("version", "")
 
 
-def fetch_latest_remote_version(repo: str) -> str:
+def _fetch_latest_commit_sha(repo: str) -> str:
+    for branch in ("main", "master"):
+        try:
+            r2 = requests.get(f"https://api.github.com/repos/{repo}/commits/{branch}", headers=_gh_headers(), timeout=6)
+            if r2.status_code == 200:
+                sha = (r2.json().get("sha") or "")[:7]
+                if sha:
+                    return sha
+        except Exception:
+            pass
+    return ""
+
+
+def fetch_latest_remote_version(repo: str, eng_id: str = "") -> str:
+    """Her motor icin gercekten kurulabilir en son Linux x64 surumunu (veya kaynak derlenenlerde son commit SHA'yi) dondurur."""
     if not repo:
         return "Yerel"
     try:
+        # 1) Cortiq: Linux x64 cortiq arsivi iceren en son surum etiketi
+        if eng_id == "cortiq":
+            r = requests.get(f"https://api.github.com/repos/{repo}/releases?per_page=6", headers=_gh_headers(), timeout=8)
+            if r.status_code == 200:
+                for rel in r.json():
+                    for a in rel.get("assets", []):
+                        low = (a.get("name") or "").lower()
+                        if "linux" in low and any(x in low for x in ("x86_64", "x64", "amd64")) and not any(b in low for b in ("sha256", "sig", "arm64", "aarch64")):
+                            return rel.get("tag_name") or "latest"
+
+        # 2) Linux x64 hazir arsivi olan surumler (llama_cpp, sd_cpp, video_sd, heartmula vb.)
+        assets = _find_release_assets_by_backend(repo, per_page=8)
+        if assets:
+            for pref_b in ("vulkan", "cpu", "cuda"):
+                if pref_b in assets:
+                    return assets[pref_b][0]
+            return next(iter(assets.values()))[0]
+
+        # 3) Hazir Linux x64 arsivi olmayan (kaynaktan derlenen: levo2, ace_step, yue2, minimax_music, video_ltx) motorlarda son commit SHA
+        sha = _fetch_latest_commit_sha(repo)
+        if sha:
+            return sha
+
         r = requests.get(f"https://api.github.com/repos/{repo}/releases/latest", headers=_gh_headers(), timeout=6)
         if r.status_code == 200:
             return r.json().get("tag_name") or "latest"
-        for branch in ("master", "main"):
-            r2 = requests.get(f"https://api.github.com/repos/{repo}/commits/{branch}", headers=_gh_headers(), timeout=6)
-            if r2.status_code == 200:
-                return r2.json().get("sha", "")[:7]
     except Exception:
         pass
     return "Erişilemedi"
@@ -669,7 +702,7 @@ def install_cortiq(log_cb=print):
                     built = src / "target" / "release" / "cortiq"
                     shutil.copy2(built, dst)
                     dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-                    save_engine_version("cortiq", f"{tag}-native")
+                    save_engine_version("cortiq", tag, {"native_build": True})
                     log_cb(f"  [✓] Cortiq ({tag}-native) yerel derlendi -> {dst}")
                     return True, f"Cortiq ({tag}-native) yerel derlenerek kuruldu."
             return False, "Hazır Cortiq ikilisi daha yeni GLIBC istiyor ve cargo bulunamadı."
@@ -798,11 +831,14 @@ def install_engine(eng_id: str, log_cb=print, backends=ALL_BACKENDS):
         elif kind == "sd_release":
             return _install_sd_to_base(ENGINES_ROOT / "Photo", "sd_cpp", backends=backends, log_cb=log_cb)
         elif kind == "video_sd_release":
+            photo_ver = get_raw_installed_version("sd_cpp")
+            latest_sd = fetch_latest_remote_version("leejet/stable-diffusion.cpp", eng_id="sd_cpp")
+            can_reuse = bool(photo_ver and latest_sd not in ("Erişilemedi", "") and photo_ver == latest_sd)
             return _install_sd_to_base(
                 ENGINES_ROOT / "Video" / "sd_video",
                 "video_sd",
                 backends=backends,
-                reuse_from=ENGINES_ROOT / "Photo",
+                reuse_from=(ENGINES_ROOT / "Photo" if can_reuse else None),
                 log_cb=log_cb
             )
         elif kind == "video_ltx_cmake":
