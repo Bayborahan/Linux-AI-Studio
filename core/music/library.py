@@ -241,11 +241,11 @@ class MusicAIPromptWorker(QThread):
 
         if self.mode == "prompt":
             eng_rules = {
-                "heartmula": "Output ONLY 8-12 short atomic comma-separated tags (e.g. dark electronic, chillout, 80 bpm, sub-bass, synth, nocturnal, instrumental). NO long sentences.",
-                "levo2": "Output ONLY a tight comma-separated list of genre, tempo, key instruments, mood, and mix style (max 14 short tags). NO prose sentences.",
-                "yue2": "Output a clear, structured English production style prompt with genre, BPM, instrumentation, arrangement dynamics, and mix texture.",
-                "minimax_music": "Output a clear, cohesive English music caption describing genre, BPM, rhythm, bass, instruments, mood, and mix focus.",
-                "ace_step": "Output a concise, high-impact comma-separated English prompt describing genre, BPM, instruments, mood, production texture, and stereo depth.",
+                "heartmula": "Output ONLY lowercase comma-separated tags with no spaces after commas (e.g. psytrance,142bpm,rolling sub bass,acid 303,fm synth,hypnotic,instrumental). Max 14 tags, no sentences.",
+                "levo2": "Output ONLY concise comma-separated English style tags for genre, mood, instruments, vocal timbre, and tempo ending with 'the bpm is <BPM>'. No prose sentences.",
+                "yue2": "Output a rich, natural English production prompt covering genre, BPM, key/mood, specific instruments, rhythm groove, and dynamic arrangement progression.",
+                "minimax_music": "Output a cohesive English MiniMax Music 3 style caption in 3 brief parts: (1) Genre, BPM, Key & Mood; (2) Lead Instruments or Vocal Timbre; (3) Section-by-section Arrangement progression from Intro to Outro.",
+                "ace_step": "Output a vivid, multi-dimensional English music caption covering genre, BPM, key, core instruments, synth/drum timbre, mood, and production texture.",
             }
             rule = eng_rules.get(self.target_engine, eng_rules["ace_step"])
             sys_p = f"You are an expert music producer adapting prompts for the local AI music engine '{self.target_engine}'. {rule} Never include quotes, explanations, or negative words like 'no rap'."
@@ -262,8 +262,9 @@ class MusicAIPromptWorker(QThread):
             "model": "local",
             "messages": [{"role": "system", "content": sys_p}, {"role": "user", "content": u_p}],
             "temperature": 0.8,
-            "max_tokens": 500,
-            "stream": False
+            "max_tokens": 700,
+            "stream": False,
+            "chat_template_kwargs": {"enable_thinking": False},
         }
         try:
             sess = requests.Session()

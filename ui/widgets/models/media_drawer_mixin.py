@@ -1,0 +1,394 @@
+"""Linux AI Studio — Medya (Müzik / Görsel / Video) Paket & Eksik Bileşen Çekmecesi Mixin'i."""
+import os
+import subprocess
+from pathlib import Path
+from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QPushButton
+from PyQt6.QtCore import Qt, pyqtSlot
+from core.i18n import i18n
+from core.hardware_detector import HardwareDetector
+from core.gguf_metadata import analyze_model_file
+from core.media_bundle_analyzer import HFBundleCompanionWorker
+from ui.widgets.models.cards import _format_ctx, _format_chip_spec
+
+
+class MediaDrawerMixin:
+    def _build_media_panel(self, m: dict):
+        cat = m.get("category", "photo")
+        alloc = self.config.get("hardware_allocation", {}).get(cat, {})
+        hw = HardwareDetector.resolve_allocated_gpu(alloc)
+
+        # ---- 1. Üst Paket Özeti & Format Rozetleri ----
+        top_box = QFrame()
+        top_box.setProperty("class", "settings-group")
+        tl = QVBoxLayout(top_box)
+        tl.setContentsMargins(10, 8, 10, 8)
+        tl.setSpacing(5)
+
+        name_lbl = QLabel(m["name"])
+        name_lbl.setProperty("role", "model-name")
+        name_lbl.setWordWrap(True)
+        tl.addWidget(name_lbl)
+
+        chip_row = QHBoxLayout()
+        chip_row.setSpacing(5)
+        for fmt in (m.get("formats") or [m.get("format", "MODEL")]):
+            lbl_t, cls_t, tip_t = _format_chip_spec(fmt)
+            fc = QLabel(lbl_t)
+            fc.setProperty("class", cls_t)
+            fc.setToolTip(tip_t)
+            chip_row.addWidget(fc)
+
+        if m.get("family"):
+            fam_c = QLabel(f"{m['family']} ({m.get('engine_hint', '')})")
+            fam_c.setProperty("class", "badge")
+            chip_row.addWidget(fam_c)
+
+        if m.get("is_ready", True):
+            rdy = QLabel(i18n.pick("✓ Hazır", "✓ Ready"))
+            rdy.setProperty("class", "badge-live")
+        else:
+            rdy = QLabel(f"⚠ {m.get('missing_count', 0)} {i18n.pick('Eksik', 'Missing')}")
+            rdy.setProperty("class", "cap-chip-audio")
+        chip_row.addWidget(rdy)
+        chip_row.addStretch()
+        tl.addLayout(chip_row)
+
+        prim = hw["primary"]
+        v_txt = f"{prim['effective_vram_gb']:.1f} GB" if not prim.get("is_cpu") else f"RAM {hw['ram_total_gb']:.1f} GB"
+        meta_lbl = QLabel(
+            f"{m.get('file_count', 1)} {i18n.pick('dosya', 'files')}  •  {i18n.pick('Toplam', 'Total')}: {m.get('size', '—')}  •  "
+            f"{i18n.pick('Donanım', 'Hardware')}: {hw['engine']} ({prim['name']} • {v_txt})"
+        )
+        meta_lbl.setProperty("role", "model-meta")
+        meta_lbl.setWordWrap(True)
+        tl.addWidget(meta_lbl)
+
+        folder_p = m.get("folder_path") or str(Path(m["path"]).parent)
+        p_lbl = QLabel(folder_p)
+        p_lbl.setProperty("role", "mono-path")
+        p_lbl.setWordWrap(True)
+        p_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        tl.addWidget(p_lbl)
+        self.body_layout.addWidget(top_box)
+
+        # ---- 2. Kaydırılabilir İçerik: Klasördeki Dosyalar (EN) + Eksik Bileşenler & Varyasyonlar ----
+        inner = QWidget()
+        il = QVBoxLayout(inner)
+        il.setContentsMargins(0, 0, 4, 0)
+        il.setSpacing(8)
+
+        # A) Eksik Bileşenler & Tamamlama Varyasyonları
+        missing_list = m.get("missing_components") or []
+        if missing_list:
+            warn_box = QFrame()
+            warn_box.setProperty("class", "missing-warn-card")
+            wl = QVBoxLayout(warn_box)
+            wl.setContentsMargins(10, 8, 10, 8)
+            wl.setSpacing(7)
+
+            wh = QHBoxLayout()
+            w_title = QLabel(f"⚠ Missing Required Components ({len(missing_list)})")
+            w_title.setProperty("role", "section-title")
+            wh.addWidget(w_title, 1)
+            wl.addLayout(wh)
+
+            w_sub = QLabel(
+                "This model folder is missing companion files required to run properly. "
+                "Pick any variation below to download directly into this model folder (4x multi-connection):"
+            )
+            w_sub.setProperty("role", "model-meta")
+            w_sub.setWordWrap(True)
+            wl.addWidget(w_sub)
+
+            for mc in missing_list:
+                comp_card = QFrame()
+                comp_card.setProperty("class", "bundle-file-row")
+                cl = QVBoxLayout(comp_card)
+                cl.setContentsMargins(8, 6, 8, 6)
+                cl.setSpacing(4)
+
+                ch = QHBoxLayout()
+                rl = QLabel(f"✖ {mc['role_label']}")
+                rl.setProperty("role", "meter-device-name")
+                ch.addWidget(rl, 1)
+                cl.addLayout(ch)
+
+                dlbl = QLabel(mc.get("desc_en", ""))
+                dlbl.setProperty("role", "model-meta")
+                dlbl.setWordWrap(True)
+                cl.addWidget(dlbl)
+
+                for var in (mc.get("variations") or []):
+                    vrow = QHBoxLayout()
+                    vrow.setSpacing(6)
+                    q_chip = QLabel(var.get("quant") or var.get("format", ""))
+                    q_chip.setProperty("class", "cap-chip-tech")
+                    vrow.addWidget(q_chip)
+
+                    vlbl = QLabel(f"{var['label']}  ({var.get('size', '—')})")
+                    vlbl.setProperty("role", "model-meta")
+                    vlbl.setWordWrap(True)
+                    vrow.addWidget(vlbl, 1)
+
+                    dl_b = QPushButton(i18n.pick("⬇ İndir (4x)", "⬇ Download (4x)"))
+                    dl_b.setProperty("class", "primary-btn")
+                    dl_b.setFixedHeight(26)
+                    dl_b.clicked.connect(
+                        lambda _c, v=var, b=dl_b, fdir=folder_p, ccat=cat: self._trigger_companion_download(v, b, fdir, ccat)
+                    )
+                    vrow.addWidget(dl_b)
+                    cl.addLayout(vrow)
+
+                wl.addWidget(comp_card)
+
+            il.addWidget(warn_box)
+
+        # A2) Ana Dosyanın Derin Teknik Kimliği (CMF / SafeTensors / ONNX / GGUF)
+        try:
+            prim_meta = analyze_model_file(m["path"], category=cat)
+            kv_p = prim_meta.get("inspector_kv") or {}
+            tech_parts = [
+                f"Quant: {prim_meta.get('quant', '—')}",
+                f"{i18n.pick('Parametre', 'Params')}: {prim_meta.get('params', '—')}",
+            ]
+            if prim_meta.get("block_count"):
+                tech_parts.append(f"{i18n.pick('Katman', 'Layers')}: {prim_meta['block_count']}")
+            if prim_meta.get("context_window"):
+                tech_parts.append(f"{i18n.pick('Bağlam', 'Context')}: {_format_ctx(prim_meta['context_window'])}")
+            if prim_meta.get("arch"):
+                tech_parts.append(f"{i18n.pick('Mimari', 'Arch')}: {prim_meta['arch'].upper()}")
+
+            tech_box = QFrame()
+            tech_box.setProperty("class", "settings-group")
+            t_lay = QVBoxLayout(tech_box)
+            t_lay.setContentsMargins(10, 8, 10, 8)
+            t_lay.setSpacing(4)
+            tt = QLabel(i18n.pick("🔬 Ana Dosya Teknik Kimliği", "🔬 Primary File Technical Identity"))
+            tt.setProperty("role", "section-title")
+            t_lay.addWidget(tt)
+            tl_m = QLabel("  •  ".join(tech_parts))
+            tl_m.setProperty("role", "model-meta")
+            tl_m.setWordWrap(True)
+            t_lay.addWidget(tl_m)
+
+            pm_caps = prim_meta.get("capabilities") or {}
+            p_chips = []
+            if pm_caps.get("moe"): p_chips.append((pm_caps.get("moe_label") or "MoE", "cap-chip-tech"))
+            if pm_caps.get("yarn"): p_chips.append(("YaRN", "cap-chip-tech"))
+            if pm_caps.get("mtp"): p_chips.append(("MTP", "cap-chip-tech"))
+            if pm_caps.get("vision"): p_chips.append((i18n.pick("👁 Görsel", "👁 Vision"), "cap-chip-vision"))
+            if pm_caps.get("audio"): p_chips.append((i18n.pick("🎧 Ses", "🎧 Audio"), "cap-chip-audio"))
+            if p_chips:
+                pc_row = QHBoxLayout(); pc_row.setSpacing(5)
+                for ptxt, pcls in p_chips:
+                    plb = QLabel(ptxt); plb.setProperty("class", pcls); pc_row.addWidget(plb)
+                pc_row.addStretch()
+                t_lay.addLayout(pc_row)
+            if kv_p:
+                sample_kv = "  •  ".join(f"{k.split('.')[-1]}={v}" for k, v in list(kv_p.items())[:5])
+                sk_l = QLabel(sample_kv)
+                sk_l.setProperty("role", "model-meta")
+                sk_l.setWordWrap(True)
+                t_lay.addWidget(sk_l)
+            il.addWidget(tech_box)
+        except Exception:
+            pass
+
+        # B) Klasördeki Mevcut Dosyalar (İngilizce Rol & Açıklama)
+        files_box = QFrame()
+        files_box.setProperty("class", "settings-group")
+        fl = QVBoxLayout(files_box)
+        fl.setContentsMargins(10, 8, 10, 8)
+        fl.setSpacing(6)
+
+        ftitle = QLabel(f"📁 Files in Model Folder ({len(m.get('files') or [])})")
+        ftitle.setProperty("role", "section-title")
+        fl.addWidget(ftitle)
+
+        for f_item in (m.get("files") or []):
+            frow = QFrame()
+            frow.setProperty("class", "bundle-file-row")
+            fv = QVBoxLayout(frow)
+            fv.setContentsMargins(8, 6, 8, 6)
+            fv.setSpacing(3)
+
+            fh = QHBoxLayout()
+            fh.setSpacing(5)
+            fn_lbl = QLabel(f_item["filename"])
+            fn_lbl.setProperty("role", "meter-device-name")
+            fn_lbl.setWordWrap(True)
+            fh.addWidget(fn_lbl, 1)
+
+            fmt_t, fmt_cls, _ = _format_chip_spec(f_item.get("format", ""))
+            f_chip = QLabel(fmt_t)
+            f_chip.setProperty("class", fmt_cls)
+            fh.addWidget(f_chip)
+
+            sz_lbl = QLabel(f_item.get("size_str", ""))
+            sz_lbl.setProperty("role", "model-meta")
+            fh.addWidget(sz_lbl)
+            fv.addLayout(fh)
+
+            role_row = QHBoxLayout()
+            role_row.setSpacing(6)
+            rc = QLabel(f_item.get("role_label", "Model File"))
+            rc.setProperty("class", "cap-chip-vision" if f_item.get("is_primary") else "badge")
+            role_row.addWidget(rc)
+            if f_item.get("quant") and f_item.get("quant") != f_item.get("format"):
+                qc = QLabel(f_item["quant"])
+                qc.setProperty("class", "cap-chip-tech")
+                role_row.addWidget(qc)
+            if f_item.get("compatible") is False:
+                ic_c = QLabel(i18n.pick("⚠ Uyumsuz", "⚠ Incompatible"))
+                ic_c.setProperty("class", "cap-chip-audio")
+                role_row.addWidget(ic_c)
+            role_row.addStretch()
+            if f_item.get("is_primary"):
+                use_q_btn = QPushButton(i18n.pick("▶ Bu Quant ile Aç", "▶ Open with Quant"))
+                use_q_btn.setProperty("class", "mini-btn")
+                use_q_btn.setToolTip(i18n.pick(f"Stüdyoda doğrudan bu quant dosyasını seç: {f_item['filename']}", f"Open this quant directly in Studio: {f_item['filename']}"))
+                use_q_btn.clicked.connect(
+                    lambda _c, c_cat=cat, fp_q=f_item["path"]: self.open_studio_requested.emit(c_cat, fp_q)
+                )
+                role_row.addWidget(use_q_btn)
+            fv.addLayout(role_row)
+
+            if f_item.get("compatible") is False and f_item.get("compat_reason"):
+                inc_r = QLabel(f"⚠ {f_item['compat_reason']}")
+                inc_r.setProperty("class", "lock-banner")
+                inc_r.setWordWrap(True)
+                fv.addWidget(inc_r)
+            desc_lbl = QLabel(f_item.get("desc_en", ""))
+            desc_lbl.setProperty("role", "model-meta")
+            desc_lbl.setWordWrap(True)
+            fv.addWidget(desc_lbl)
+            fl.addWidget(frow)
+
+        il.addWidget(files_box)
+
+        # C) Canlı Hugging Face Deposu Ek Dosya / Varyasyon Tarayıcı
+        hf_box = QFrame()
+        hf_box.setProperty("class", "settings-group")
+        hl_hf = QVBoxLayout(hf_box)
+        hl_hf.setContentsMargins(10, 8, 10, 8)
+        hl_hf.setSpacing(6)
+
+        hf_top = QHBoxLayout()
+        hf_t = QLabel("🤗 Hugging Face Companion Files")
+        hf_t.setProperty("role", "section-title")
+        hf_top.addWidget(hf_t, 1)
+
+        self.scan_hf_btn = QPushButton(i18n.pick("🔍 HF'de Varyasyon Tara", "🔍 Scan HF Variants"))
+        self.scan_hf_btn.setProperty("class", "mini-btn")
+        self.scan_hf_btn.clicked.connect(lambda: self._scan_hf_companions(m))
+        hf_top.addWidget(self.scan_hf_btn)
+        hl_hf.addLayout(hf_top)
+
+        self.hf_comp_status = QLabel("Scan the model's Hugging Face repo to find extra quants, VAE, encoders, or codecs.")
+        self.hf_comp_status.setProperty("role", "model-meta")
+        self.hf_comp_status.setWordWrap(True)
+        hl_hf.addWidget(self.hf_comp_status)
+
+        self.hf_comp_layout = QVBoxLayout()
+        self.hf_comp_layout.setSpacing(4)
+        hl_hf.addLayout(self.hf_comp_layout)
+        il.addWidget(hf_box)
+        il.addStretch()
+
+        self.body_layout.addWidget(self._wrap_in_vscroll(inner), 1)
+
+        # ---- 3. Alt Aksiyon Barı ----
+        open_dir_btn = QPushButton(i18n.pick("📂 Klasörü Aç", "📂 Open Folder"))
+        open_dir_btn.clicked.connect(lambda: subprocess.Popen(["xdg-open", folder_p]) if os.path.isdir(folder_p) else None)
+        self.footer_layout.addWidget(open_dir_btn)
+
+        self.goto_dl_btn = QPushButton(i18n.pick("⬇ İndirmeler →", "⬇ Downloads →"))
+        self.goto_dl_btn.setVisible(False)
+        self.goto_dl_btn.clicked.connect(self.open_downloads_requested.emit)
+        self.footer_layout.addWidget(self.goto_dl_btn)
+
+        self.footer_layout.addStretch()
+        studio_names = {"music": i18n.pick("Müzik Studio", "Music Studio"), "photo": i18n.pick("Görsel Studio", "Photo Studio"), "video": i18n.pick("Video Studio", "Video Studio")}
+        s_name = studio_names.get(cat, "Studio")
+        open_btn = QPushButton(i18n.pick(f"{s_name}'da Aç →", f"Open in {s_name} →"))
+        open_btn.setProperty("class", "primary-btn")
+        open_btn.clicked.connect(lambda: self.open_studio_requested.emit(cat, m["path"]))
+        self.footer_layout.addWidget(open_btn)
+        self._loading_ui = False
+
+    def _trigger_companion_download(self, var: dict, btn: QPushButton, target_folder: str, category: str):
+        if self.download_manager is None:
+            return
+        fname = os.path.basename(var["rpath"])
+        f_info = {
+            "display_name": fname,
+            "format": var.get("format", "SafeTensors"),
+            "quant": var.get("quant", ""),
+            "size_bytes": int(var.get("size_bytes") or 0),
+            "parts": [{"rpath": var["rpath"], "size": int(var.get("size_bytes") or 0)}],
+            "parts_count": 1,
+        }
+        self.download_manager.enqueue_download(var["repo_id"], category, f_info, custom_target_dir=target_folder)
+        btn.setEnabled(False)
+        btn.setText(i18n.pick("⏳ Kuyruğa Eklendi", "⏳ Queued"))
+        if hasattr(self, "goto_dl_btn"):
+            self.goto_dl_btn.setVisible(True)
+
+    def _scan_hf_companions(self, m: dict):
+        if not hasattr(self, "hf_comp_status"):
+            return
+        self.scan_hf_btn.setEnabled(False)
+        self.hf_comp_status.setText("⏳ Scanning Hugging Face repository for companion files...")
+        while self.hf_comp_layout.count():
+            it = self.hf_comp_layout.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+
+        existing = {f["filename"] for f in (m.get("files") or [])}
+        folder_p = m.get("folder_path") or str(Path(m["path"]).parent)
+        self._companion_worker = HFBundleCompanionWorker(
+            folder_path=folder_p,
+            guessed_repo=m.get("guessed_repo", ""),
+            search_hint=m.get("name", ""),
+            existing_names=existing,
+            parent=self
+        )
+        self._companion_worker.companions_ready.connect(self._on_hf_companions_ready, Qt.ConnectionType.QueuedConnection)
+        self._companion_worker.start()
+
+    @pyqtSlot(str, list, str)
+    def _on_hf_companions_ready(self, folder_path: str, items: list, err: str):
+        if not self.model_info or (self.model_info.get("folder_path") or str(Path(self.model_info["path"]).parent)) != folder_path:
+            return
+        if hasattr(self, "scan_hf_btn"):
+            self.scan_hf_btn.setEnabled(True)
+        if err:
+            self.hf_comp_status.setText(f"⚠ Scan failed: {err}")
+            return
+        if not items:
+            self.hf_comp_status.setText("No additional downloadable files found on Hugging Face for this repo.")
+            return
+
+        cat = self.model_info.get("category", "photo")
+        self.hf_comp_status.setText(f"Found {len(items)} available files / variations on Hugging Face:")
+        for var in items[:15]:
+            row_f = QFrame()
+            row_f.setProperty("class", "bundle-file-row")
+            rh = QHBoxLayout(row_f)
+            rh.setContentsMargins(6, 4, 6, 4)
+            rh.setSpacing(5)
+            qc = QLabel(var.get("quant") or var.get("format", ""))
+            qc.setProperty("class", "cap-chip-tech")
+            rh.addWidget(qc)
+            lb = QLabel(f"{var['label']} ({var.get('size', '—')})")
+            lb.setProperty("role", "model-meta")
+            lb.setWordWrap(True)
+            rh.addWidget(lb, 1)
+            dl_b = QPushButton("⬇ 4x")
+            dl_b.setProperty("class", "primary-btn")
+            dl_b.setFixedHeight(24)
+            dl_b.clicked.connect(
+                lambda _c, v=var, b=dl_b, fdir=folder_path, ccat=cat: self._trigger_companion_download(v, b, fdir, ccat)
+            )
+            rh.addWidget(dl_b)
+            self.hf_comp_layout.addWidget(row_f)

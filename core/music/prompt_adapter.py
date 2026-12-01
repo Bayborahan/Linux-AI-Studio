@@ -55,8 +55,8 @@ ENGINE_CAPABILITIES = {
         "ideal_steps": 1,
         "ideal_fidelity": 50,
         "ideal_creativity": 50,
-        "ref_modes": ("cover", "style"),
-        "ref_hint": "✓ HeartMuLa: MuLaCover modeli seçiliyse Referans Ses ile Cover/Stil transferi destekler.",
+        "ref_modes": ("cover", "style", "repaint"),
+        "ref_hint": "✓ HeartMuLa: Cover, Stil Referansı ve A-B Bölüm Yenileme (Repaint) destekler.",
     },
     "cortiq": {
         "name": "Cortiq Music (.cmf)",
@@ -153,9 +153,9 @@ def translate_offline_music_terms(raw_text: str) -> str:
 
 
 def strip_mastering_jargon(text: str) -> str:
-    """YuE 2 ve HeartMuLa etiket kodlayıcılarını şaşırtan teknik mastering jargonunu temizler."""
+    """Müzikal tariflere dokunmadan yalnızca dosya/kodek teknik etiketlerini (kbps, kHz, LUFS) temizler."""
     clean = re.sub(
-        r"\b(dolby atmos|320\s*kbps|48\s*khz|44\.1\s*khz|35\s*hz|lufs|binaural|high-headroom|headphone mastering|wide stereo mastering|club master|studio master)\b",
+        r"\b(320\s*kbps|256\s*kbps|192\s*kbps|48\s*khz|44\.1\s*khz|-?\d+\s*lufs|lufs)\b",
         "",
         text or "",
         flags=re.IGNORECASE,
@@ -277,8 +277,10 @@ def _apply_gentle_vocal_tag(prompt: str, intent: str) -> str:
     return re.sub(r"\s*,\s*,+", ", ", p).strip(" ,")
 
 
-def sanitize_structured_lyrics(lyrics: str, lowercase: bool = False, strip_parenthetical: bool = False) -> str:
-    """Standart bölüm etiketlerini ([Intro], [Verse], [Chorus]...) korur, uzun sahne tariflerini temizler."""
+def sanitize_structured_lyrics(
+    lyrics: str, lowercase: bool = False, strip_parenthetical: bool = False, preserve_directives: bool = False
+) -> str:
+    """Bölüm etiketlerini ([Intro], [Chorus - explosive drop]...) korur; gereksiz kırpma yapmaz."""
     raw = (lyrics or "").strip()
     if not raw or raw.lower() == "[instrumental]":
         return "[instrumental]" if lowercase else "[Instrumental]"
@@ -287,7 +289,9 @@ def sanitize_structured_lyrics(lyrics: str, lowercase: bool = False, strip_paren
         ("intro", "Intro"), ("pre-chorus", "Pre-Chorus"), ("prechorus", "Pre-Chorus"),
         ("chorus", "Chorus"), ("hook", "Chorus"), ("refrain", "Chorus"),
         ("verse", "Verse"), ("bridge", "Bridge"), ("solo", "Solo"),
-        ("build-up", "Build-up"), ("buildup", "Build-up"), ("build", "Build-up"), ("drop", "Drop"), ("breakdown", "Breakdown"), ("instrumental", "Instrumental"), ("interlude", "Instrumental"), ("inst", "Instrumental"),
+        ("build-up", "Build-up"), ("buildup", "Build-up"), ("build", "Build-up"),
+        ("drop", "Drop"), ("breakdown", "Breakdown"), ("break", "Breakdown"),
+        ("instrumental", "Instrumental"), ("interlude", "Instrumental"), ("inst", "Instrumental"),
         ("outro", "Outro"), ("ending", "Outro"),
     ]
     raw_norm = re.sub(r"\]\s*(?=\[)", "]\n", raw)
@@ -298,7 +302,11 @@ def sanitize_structured_lyrics(lyrics: str, lowercase: bool = False, strip_paren
             continue
         m_tag = re.match(r"^\[([^\]]+)\]$", s)
         if m_tag:
-            inner_low = m_tag.group(1).strip().lower()
+            inner_raw = m_tag.group(1).strip()
+            if preserve_directives and inner_raw:
+                parsed.append(("tag", f"[{inner_raw.lower()}]" if lowercase else f"[{inner_raw}]"))
+                continue
+            inner_low = inner_raw.lower()
             head_tok = re.sub(r"\s*\d+$", "", re.split(r"(?:[:–—]|\s+-\s+)", inner_low)[0].strip()).strip()
             matched_lbl = next(
                 (can for kw, can in section_keywords if head_tok == kw or head_tok.startswith(kw + " ") or head_tok.endswith(" " + kw)),
@@ -306,6 +314,8 @@ def sanitize_structured_lyrics(lyrics: str, lowercase: bool = False, strip_paren
             )
             if matched_lbl:
                 parsed.append(("tag", f"[{matched_lbl.lower()}]" if lowercase else f"[{matched_lbl}]"))
+            elif 1 <= len(inner_raw) <= 28:
+                parsed.append(("tag", f"[{inner_low}]" if lowercase else f"[{inner_raw}]"))
             continue
         line_txt = re.sub(r"\([^)]*\)", "", s).strip() if strip_parenthetical else s
         if line_txt:
@@ -353,10 +363,22 @@ def _build_vocal_fallback_lyrics(intent: str, engine_key: str, lowercase: bool =
     return f"{_tg('Intro')}\n\n{_tg('Verse')}\nOoh, ah, la la ah\nMmm, oh, ah\n\n{_tg('Chorus')}\nOh, ah, ooh\nLa la, ah, ooh\n\n{_tg('Outro')}"
 
 
+def _inject_drawer_bpm_key(prompt: str, bpm: int, musical_key: str) -> str:
+    """Sağ panelden açıkça seçilen BPM ve Müzikal Tonu (promptta zaten yoksa) tek seferde ekler."""
+    out = (prompt or "").strip()
+    low = out.lower()
+    if bpm and int(bpm) > 0 and not re.search(r"\b\d{2,3}\s*bpm\b", low):
+        out = f"{out}, {int(bpm)} BPM" if out else f"{int(bpm)} BPM"
+        low = out.lower()
+    mk = (musical_key or "").strip()
+    if mk and mk.lower() != "auto" and mk.lower() not in low:
+        out = f"{out}, {mk}" if out else mk
+    return out
+
+
 def _format_yue2_tags(prompt: str, is_inst: bool) -> str:
-    """YuE 2 için sade, 6-8 kısa İngilizce etiket formatı (mastering jargonu ve 'no vocals' olmadan)."""
+    """YuE 2 için tam promptu kesmeden ve kelime silmeden temizler (yalnızca tekrarları ayıklar)."""
     clean = strip_mastering_jargon(prompt)
-    clean = re.sub(r",?\s*\bno\s+vocals?\b", "", clean, flags=re.IGNORECASE)
     parts = []
     seen = set()
     for seg in re.split(r"[,;/]+", clean):
@@ -369,32 +391,25 @@ def _format_yue2_tags(prompt: str, is_inst: bool) -> str:
             parts.append(s)
     if is_inst and "instrumental" not in seen:
         parts.append("instrumental")
-    return ", ".join(parts[:10])
+    return ", ".join(parts)
 
 
-def _extract_clean_music_tags(prompt: str, max_tags: int = 10) -> list:
-    """Doğal İngilizce müzik tarifini ('Jazz lounge with brushed drums... at a slow smoky swing')
-    HeartMuLa ve LeVo 2'nin en doğru anladığı dolgusuz, temiz etiket listesine dönüştürür."""
+def _extract_clean_music_tags(prompt: str, max_tags: int = 18, keep_bpm: bool = True) -> list:
+    """Virgüllü etiketleri olduğu gibi korur; yalnızca düz uzun cümlelerde bağlaçlardan böler."""
     clean = strip_mastering_jargon(prompt or "")
-    clean = re.sub(r"\b\d{2,3}\s*bpm\b", "", clean, flags=re.IGNORECASE)
-    clean = re.sub(r",?\s*\bno\s+vocals?\b", "", clean, flags=re.IGNORECASE)
-    chunks = re.split(
-        r"[,;/|]+|\s+(?:with|and|featuring|feat\.|at\s+a|at\s+an|at|in\s+a|in\s+an|over\s+a|over|with\s+a|into)\s+",
-        clean,
-        flags=re.IGNORECASE,
-    )
+    if not keep_bpm:
+        clean = re.sub(r"\b\d{2,3}\s*bpm\b", "", clean, flags=re.IGNORECASE)
+    if "," in clean:
+        chunks = re.split(r"[,;/|]+", clean)
+    else:
+        chunks = re.split(r"[,;/|]+|\s+(?:with|featuring|feat\.|over\s+a|in\s+a)\s+", clean, flags=re.IGNORECASE)
     tags = []
     seen = set()
     for ch in chunks:
         s = ch.strip(" .;-–—")
         if not s:
             continue
-        s = re.sub(r"^(?:a|an|the|some|very|really|super|gentle|softly|slightly)\s+", "", s, flags=re.IGNORECASE).strip()
-        s = re.sub(r"\s+(?:phrases?|vibes?|feel|feeling|track|song|music)$", "", s, flags=re.IGNORECASE).strip()
-        words = s.split()
-        if len(words) > 4:
-            s = " ".join(words[:4])
-        k = s.lower()
+        k = re.sub(r"\s+", " ", s.lower())
         if k and len(k) >= 2 and k not in seen:
             seen.add(k)
             tags.append(k)
@@ -422,7 +437,7 @@ def _format_levo2_prompt_and_lyrics(prompt: str, lyrics: str, is_inst: bool, bpm
     m_bpm = re.search(r"\b(\d{2,3})\s*bpm\b", raw_low)
     eff_bpm = int(bpm or 0) or (int(m_bpm.group(1)) if m_bpm else _infer_tempo_bpm_hint(raw_low))
 
-    tags = _extract_clean_music_tags(prompt, max_tags=9)
+    tags = _extract_clean_music_tags(prompt, max_tags=14, keep_bpm=False)
     if is_inst and "instrumental" not in " ".join(tags):
         tags.insert(0, "instrumental")
     p_clean = ", ".join(tags) if tags else (prompt or "").strip()
@@ -430,6 +445,10 @@ def _format_levo2_prompt_and_lyrics(prompt: str, lyrics: str, is_inst: bool, bpm
         p_clean = f"{p_clean}, the bpm is {eff_bpm}" if p_clean else f"the bpm is {eff_bpm}"
 
     if is_inst:
+        user_tags = re.findall(r"\[[^\]]+\]", lyrics or "")
+        if len(user_tags) >= 3:
+            mid_cnt = max(1, min(9, len(user_tags) - 2))
+            return p_clean, "\n\n".join(["[intro-medium]"] + (["[inst-medium]"] * mid_cnt) + ["[outro-medium]"])
         target_d = min(270, max(60, int(duration_sec or 180)))
         n_mid = max(3, min(9, int(round((target_d - 42) / 24.0))))
         return p_clean, "\n\n".join(["[intro-medium]"] + (["[inst-medium]"] * n_mid) + ["[outro-medium]"])
@@ -469,10 +488,11 @@ def _format_levo2_prompt_and_lyrics(prompt: str, lyrics: str, is_inst: bool, bpm
 
 
 def _format_heartmula_tags(prompt: str, is_inst: bool) -> str:
-    tags = _extract_clean_music_tags(prompt, max_tags=9)
+    tags = _extract_clean_music_tags(prompt, max_tags=18, keep_bpm=True)
+    tags = [re.sub(r"\b(\d{2,3})\s+bpm\b", r"\1bpm", t) for t in tags]
     if is_inst and "instrumental" not in " ".join(tags):
-        tags.insert(0, "instrumental")
-    return ",".join(tags[:10])
+        tags.append("instrumental")
+    return ",".join(tags[:20])
 
 
 def resolve_autonomous_duration(prompt: str, lyrics: str, requested_dur: int, creativity_pct: int, engine_key: str) -> int:
@@ -542,12 +562,12 @@ def _compute_sampling_numbers(engine_key: str, fidelity: int, creativity: int, m
         elif is_sftturbo:
             cfg_dit = round(1.0 + 1.0 * a, 2)       # %50 -> 1.50
         else:
-            cfg_dit = round(1.0 + 5.0 * a, 2)       # %50 -> 3.50 (acestep.cpp SFT temiz bandı)
+            cfg_dit = round(3.0 + 6.0 * a, 2)       # %50 -> 6.00 (Resmi ACE-Step 1.5 SFT/Base bandı)
         return {
-            "cfg_lm": round(1.60 + 1.00 * a, 2),    # %50 -> 2.10 (türe sadakat)
+            "cfg_lm": round(1.50 + 1.00 * a, 2),    # %50 -> 2.00 (Resmi HF ACE-Step LM CFG)
             "cfg_dit": cfg_dit,
             "shift": 3.0,                           # Tüm ACE-Step 1.5 varyantlarında resmi 3.0
-            "temperature": round(0.60 + 0.40 * c, 2),  # %50 -> 0.80 (sapmayı azaltır)
+            "temperature": round(0.65 + 0.40 * c, 2),  # %50 -> 0.85 (Resmi HF ACE-Step LM Temp)
             "top_p": round(0.86 + 0.08 * c, 2),     # %50 -> 0.90
             "top_k": 0,                             # Resmi: 0 (64k 5Hz ses sözlüğünü kesmez!)
             "cover_strength": round(0.55 + 0.30 * a, 2),
@@ -586,12 +606,13 @@ def _compute_sampling_numbers(engine_key: str, fidelity: int, creativity: int, m
 
     if engine_key == "heartmula":
         return {
-            "cfg_lm": round(1.35 + 0.70 * a, 2),
-            "cfg_dit": round(1.35 + 0.70 * a, 2),
-            "temperature": round(0.70 + 0.25 * c, 2),
-            "top_p": 0.92,
+            "cfg_lm": round(1.00 + 1.00 * a, 2),    # %50 -> 1.50 (Resmi HeartMuLa HF varsayılanı)
+            "cfg_dit": round(1.00 + 1.00 * a, 2),   # %50 -> 1.50
+            "temperature": round(0.70 + 0.60 * c, 2),  # %50 -> 1.00 (Resmi HeartMuLa HF varsayılanı)
+            "top_p": 0.95,
             "top_k": 50,
-            "cover_strength": 0.70,
+            "repetition_penalty": round(1.08 - 0.06 * c, 2),  # %50 -> 1.05
+            "cover_strength": round(0.55 + 0.30 * a, 2),
         }
 
     return {
@@ -672,22 +693,26 @@ def compile_prompt_for_engine(engine_key: str, params: dict) -> dict:
     if ek == "ace_step":
         if is_inst:
             if user_struct_tags_only:
-                compiled_lyrics = sanitize_structured_lyrics(raw_lyrics, lowercase=False)
+                compiled_lyrics = raw_lyrics if raw_mode else sanitize_structured_lyrics(raw_lyrics, lowercase=False, preserve_directives=True)
             else:
                 compiled_lyrics = "[Instrumental]"
         else:
             if has_user_spoken or raw_mode:
-                compiled_lyrics = raw_lyrics if raw_mode else sanitize_structured_lyrics(raw_lyrics, lowercase=False)
+                compiled_lyrics = raw_lyrics if raw_mode else sanitize_structured_lyrics(raw_lyrics, lowercase=False, preserve_directives=True)
             else:
                 compiled_lyrics = _build_vocal_fallback_lyrics(intent, ek, lowercase=False)
-        # CoT caption genişletme yalnızca 1-4 kelimelik çok kısa fikirlerde çalışsın (detaylı tariflerde türe sadık kal!)
         if is_inst and (not raw_mode) and "instrumental" not in compiled_prompt.lower():
             compiled_prompt = f"{compiled_prompt}, instrumental" if compiled_prompt else "instrumental"
-        word_cnt = len(compiled_prompt.split())
-        use_cot_caption = (not raw_mode) and (0 < word_cnt <= 4)
+        # Kullanıcı arayüzden açıkça CoT seçtiyse ona uy; belirtilmediyse kısa fikirlerde (<=10 kelime) otomatik aç
+        if "use_cot" in params and params.get("use_cot") is not None:
+            use_cot_caption = (not raw_mode) and bool(params.get("use_cot"))
+        else:
+            word_cnt = len(compiled_prompt.split())
+            use_cot_caption = (not raw_mode) and (0 < word_cnt <= 10)
 
     elif ek == "yue2":
-        compiled_prompt = raw_prompt if raw_mode else _format_yue2_tags(base_prompt, is_inst)
+        p_yue = raw_prompt if raw_mode else _inject_drawer_bpm_key(base_prompt, bpm, musical_key)
+        compiled_prompt = p_yue if raw_mode else _format_yue2_tags(p_yue, is_inst)
         if is_inst:
             if user_struct_tags_only:
                 compiled_lyrics = sanitize_structured_lyrics(raw_lyrics, lowercase=True)
@@ -703,29 +728,32 @@ def compile_prompt_for_engine(engine_key: str, params: dict) -> dict:
                 compiled_lyrics = _build_vocal_fallback_lyrics(intent, ek, lowercase=True)
 
     elif ek == "minimax_music":
+        compiled_prompt = raw_prompt if raw_mode else _inject_drawer_bpm_key(base_prompt, bpm, musical_key)
         if is_inst:
             if user_struct_tags_only:
-                compiled_lyrics = sanitize_structured_lyrics(raw_lyrics, lowercase=False)
+                compiled_lyrics = raw_lyrics if raw_mode else sanitize_structured_lyrics(raw_lyrics, lowercase=False, preserve_directives=True)
             else:
                 mm_plan_dur = max(90, eff_dur or 180)
                 n_mid = max(3, min(8, int(round(mm_plan_dur / 45.0))))
                 compiled_lyrics = "\n\n".join(["[Intro]"] + (["[Instrumental]"] * n_mid) + ["[Outro]"])
         else:
             if has_user_spoken or raw_mode:
-                compiled_lyrics = raw_lyrics if raw_mode else sanitize_structured_lyrics(raw_lyrics, lowercase=False)
+                compiled_lyrics = raw_lyrics if raw_mode else sanitize_structured_lyrics(raw_lyrics, lowercase=False, preserve_directives=True)
             else:
                 compiled_lyrics = _build_vocal_fallback_lyrics(intent, ek, lowercase=False)
 
     elif ek == "levo2":
+        p_levo_in = raw_prompt if raw_mode else _inject_drawer_bpm_key(base_prompt, 0, musical_key)
         if (not is_inst) and (not has_user_spoken) and (not raw_mode):
             eff_lyr_in = _build_vocal_fallback_lyrics(intent, ek, lowercase=True)
-            compiled_prompt, _ = _format_levo2_prompt_and_lyrics(base_prompt, "", True, bpm, eff_dur or 180)
+            compiled_prompt, _ = _format_levo2_prompt_and_lyrics(p_levo_in, "", True, bpm, eff_dur or 180)
             compiled_lyrics = eff_lyr_in
         else:
-            compiled_prompt, compiled_lyrics = _format_levo2_prompt_and_lyrics(base_prompt, raw_lyrics, is_inst, bpm, eff_dur or 180)
+            compiled_prompt, compiled_lyrics = _format_levo2_prompt_and_lyrics(p_levo_in, raw_lyrics, is_inst, bpm, eff_dur or 180)
 
     elif ek == "heartmula":
-        compiled_prompt = raw_prompt if raw_mode else _format_heartmula_tags(base_prompt, is_inst)
+        p_hm = raw_prompt if raw_mode else _inject_drawer_bpm_key(base_prompt, bpm, musical_key)
+        compiled_prompt = p_hm if raw_mode else _format_heartmula_tags(p_hm, is_inst)
         if is_inst:
             compiled_lyrics = sanitize_structured_lyrics(raw_lyrics, lowercase=False, strip_parenthetical=True) if user_struct_tags_only else "[Instrumental]"
         else:
@@ -736,6 +764,7 @@ def compile_prompt_for_engine(engine_key: str, params: dict) -> dict:
         infinite_mode = (eff_dur > 240)
 
     elif ek == "cortiq":
+        compiled_prompt = raw_prompt if raw_mode else _inject_drawer_bpm_key(base_prompt, bpm, musical_key)
         compiled_lyrics = "" if is_inst else (sanitize_structured_lyrics(raw_lyrics, lowercase=True) if has_user_spoken else _build_vocal_fallback_lyrics(intent, ek, lowercase=True))
 
     samp = _compute_sampling_numbers(ek, fidelity, creativity, model_name=model_name)
@@ -768,12 +797,19 @@ def compile_prompt_for_engine(engine_key: str, params: dict) -> dict:
         "max_tokens": sem_max_tok,
     }
 
+    neg_prompt = (params.get("negative_prompt") or "").strip()
+    timesig_raw = str(params.get("timesignature") or "").strip()
+    timesig = "" if timesig_raw.lower() in ("", "auto", "otomatik") else timesig_raw
+
     return {
         "prompt": compiled_prompt,
+        "negative_prompt": neg_prompt,
         "lyrics": compiled_lyrics,
         "duration": eff_dur,
         "bpm": bpm,
         "musical_key": musical_key,
+        "timesignature": timesig,
+        "repetition_penalty": samp.get("repetition_penalty", 1.05),
         "vocal_intent": intent,
         "is_instrumental": is_inst,
         "vocal_language": vocal_lang,

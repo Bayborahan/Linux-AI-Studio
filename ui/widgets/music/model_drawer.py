@@ -1,5 +1,4 @@
 import os
-import random
 from pathlib import Path
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
@@ -211,73 +210,35 @@ class MusicModelDropdownPanel(QFrame):
         sync_note.setWordWrap(True)
         g2.addWidget(sync_note, 3, 0, 1, 2)
 
-        g2.addWidget(QLabel("Hedef Süre:"), 4, 0)
-        self.dur_combo = QComboBox()
-        for lbl, sec in [
-            ("Otonom (Modelin Kararı • 30–240 sn)", 0),
-            ("Kısa Loop (30 sn)", 30),
-            ("Standart Demo (60 sn)", 60),
-            ("Tam Parça (120 sn • 2 dk)", 120),
-            ("Uzun Parça (180 sn • 3 dk)", 180),
-            ("Genişletilmiş (240 sn • 4 dk)", 240),
-            ("Maksimum (300 sn • 5 dk)", 300),
-        ]:
-            self.dur_combo.addItem(lbl, sec)
-        g2.addWidget(self.dur_combo, 4, 1)
-
-        g2.addWidget(QLabel("DiT Adım:"), 5, 0)
+        g2.addWidget(QLabel("DiT Adım:"), 4, 0)
         self.steps_spin = QSpinBox()
         self.steps_spin.setRange(1, 100)
         self.steps_spin.setValue(8)
-        g2.addWidget(self.steps_spin, 5, 1)
+        g2.addWidget(self.steps_spin, 4, 1)
 
-        g2.addWidget(QLabel("Seed:"), 6, 0)
-        seed_row = QHBoxLayout()
-        seed_row.setSpacing(4)
-        self.seed_spin = QSpinBox()
-        self.seed_spin.setRange(-1, 2_000_000_000)
-        self.seed_spin.setValue(-1)
-        self.seed_spin.setSpecialValueText("Rastgele")
-        self.dice_btn = QPushButton()
-        self.dice_btn.setProperty("class", "music-icon-btn")
-        self.dice_btn.setFixedSize(28, 28)
-        self.dice_btn.setIcon(load_svg_icon("music_dice.svg", "#cbd5e1", 15))
-        self.dice_btn.setToolTip("Rastgele Seed Üret")
-        self.dice_btn.clicked.connect(lambda: self.seed_spin.setValue(random.randint(1, 999_999_999)))
-        seed_row.addWidget(self.seed_spin, 1)
-        seed_row.addWidget(self.dice_btn)
-        g2.addLayout(seed_row, 6, 1)
-
-        g2.addWidget(QLabel("Tempo (BPM):"), 7, 0)
-        self.bpm_spin = QSpinBox()
-        self.bpm_spin.setRange(0, 220)
-        self.bpm_spin.setValue(0)
-        self.bpm_spin.setSpecialValueText("Otomatik")
-        self.bpm_spin.setSuffix(" BPM")
-        g2.addWidget(self.bpm_spin, 7, 1)
-
-        g2.addWidget(QLabel("Müzikal Ton:"), 8, 0)
-        self.key_combo = QComboBox()
-        self.key_combo.addItem("Otomatik", "Auto")
-        for k in ("C Minor", "A Minor", "D Minor", "E Minor", "G Minor", "F# Minor", "C Major", "G Major", "D Major", "F Major"):
-            self.key_combo.addItem(k, k)
-        g2.addWidget(self.key_combo, 8, 1)
-
-        g2.addWidget(QLabel("Varyasyon (Batch):"), 9, 0)
+        g2.addWidget(QLabel("Varyasyon (Batch):"), 5, 0)
         self.batch_combo = QComboBox()
         self.batch_combo.addItem("1 Parça (Tek Çekim)", 1)
         self.batch_combo.addItem("2 Varyasyon (Suno A/B)", 2)
         self.batch_combo.addItem("4 Varyasyon (Stüdyo)", 4)
-        g2.addWidget(self.batch_combo, 9, 1)
+        g2.addWidget(self.batch_combo, 5, 1)
 
-        g2.addWidget(QLabel("VRAM Profili:"), 10, 0)
+        g2.addWidget(QLabel("VRAM Profili:"), 6, 0)
         self.vram_combo = QComboBox()
         self.vram_combo.addItem("Otomatik (En Hızlı — Önerilen)", "auto")
         self.vram_combo.addItem("Düşük VRAM (8 GB Altı • Chunked)", "low")
         self.vram_combo.addItem("Tam Performans (16+ GB)", "high")
-        g2.addWidget(self.vram_combo, 10, 1)
+        g2.addWidget(self.vram_combo, 6, 1)
 
-        g2.setRowStretch(11, 1)
+        self.timesig_lbl = QLabel("Ölçü (Time Sig):")
+        g2.addWidget(self.timesig_lbl, 7, 0)
+        self.timesig_combo = QComboBox()
+        self.timesig_combo.addItem("Otomatik (Modelin Kararı)", "")
+        for ts_v in ("4/4", "3/4", "6/8", "2/4"):
+            self.timesig_combo.addItem(ts_v, ts_v)
+        g2.addWidget(self.timesig_combo, 7, 1)
+
+        g2.setRowStretch(8, 1)
         g2.setColumnStretch(1, 1)
         self.tabs.addTab(self._wrap_scroll(t2), "Donanım && Sentez")
 
@@ -288,15 +249,12 @@ class MusicModelDropdownPanel(QFrame):
             hw_cb.currentIndexChanged.connect(self._on_hardware_ui_changed)
 
         self.engine_override_combo.currentIndexChanged.connect(self._on_engine_override_changed)
-        for cb in (self.lora_combo, self.dur_combo, self.key_combo, self.batch_combo, self.vram_combo):
+        for cb in (self.lora_combo, self.batch_combo, self.vram_combo, self.timesig_combo):
             cb.currentIndexChanged.connect(self._emit_cfg_changed)
-        for sp in (self.lora_weight, self.steps_spin, self.seed_spin, self.bpm_spin):
+        for sp in (self.lora_weight, self.steps_spin):
             sp.valueChanged.connect(self._emit_cfg_changed)
 
     def _on_engine_override_changed(self):
-        ov = self.engine_override_combo.currentData()
-        ek = ov if (ov and ov != "auto") else (self._current_inspected["engine_key"] if self._current_inspected else "ace_step")
-        self._rebuild_duration_options(ek)
         self._emit_cfg_changed()
 
     def retranslate_ui(self):
@@ -385,31 +343,6 @@ class MusicModelDropdownPanel(QFrame):
                     self.model_combo.setCurrentIndex(i)
                 return
 
-    def _rebuild_duration_options(self, engine_key: str):
-        spec = ENGINE_SPEC_META.get(engine_key, ENGINE_SPEC_META["ace_step"])
-        max_sec = int(spec["max_sec"])
-        presets = list(spec.get("dur_presets") or [30, 60, 120, 180, 240])
-        prev_val = int(self.dur_combo.currentData() or 0) if self.dur_combo.count() else 0
-
-        self.dur_combo.blockSignals(True)
-        self.dur_combo.clear()
-        max_min_s = f"{max_sec // 60} dk" if max_sec % 60 == 0 else f"{max_sec / 60:.1f} dk"
-        self.dur_combo.addItem(f"Otonom (Modelin Kararı • Maks {max_min_s})", 0)
-        for sec in presets:
-            if sec < 60:
-                lbl = f"Kısa Loop ({sec} sn)"
-            elif sec % 60 == 0:
-                m = sec // 60
-                tag = " — Maks" if sec == max_sec else ""
-                lbl = f"{m} dk ({sec} sn{tag})"
-            else:
-                tag = " — Maks" if sec == max_sec else ""
-                lbl = f"{sec / 60:.1f} dk ({sec} sn{tag})"
-            self.dur_combo.addItem(lbl, sec)
-        idx = self.dur_combo.findData(prev_val if prev_val <= max_sec else 0)
-        self.dur_combo.setCurrentIndex(idx if idx >= 0 else 0)
-        self.dur_combo.blockSignals(False)
-
     def _on_bundle_changed(self, _idx: int = 0, preferred_quant_path: str = ""):
         idx = self.bundle_combo.currentIndex()
         self._current_bundle = self._bundles[idx] if (0 <= idx < len(self._bundles)) else None
@@ -458,7 +391,6 @@ class MusicModelDropdownPanel(QFrame):
             for lr in ins["lora_files"]:
                 self.lora_combo.addItem(f"✨ {lr['filename']} ({lr['size_str']})", lr["path"])
 
-            self._rebuild_duration_options(ins["engine_key"])
             if ins.get("default_steps"):
                 self.steps_spin.blockSignals(True)
                 self.steps_spin.setValue(int(ins["default_steps"]))
@@ -515,10 +447,9 @@ class MusicModelDropdownPanel(QFrame):
             (self.lm_combo, "lm_path"),
             (self.codec_combo, "codec_path"),
             (self.lora_combo, "lora_path"),
-            (self.dur_combo, "duration"),
-            (self.key_combo, "musical_key"),
             (self.batch_combo, "batch_count"),
             (self.vram_combo, "vram_profile"),
+            (self.timesig_combo, "timesignature"),
         ]:
             if k in cfg:
                 i = cb.findData(cfg[k])
@@ -528,10 +459,6 @@ class MusicModelDropdownPanel(QFrame):
             self.lora_weight.setValue(float(cfg["lora_weight"]))
         if "steps" in cfg:
             self.steps_spin.setValue(int(cfg["steps"]))
-        if "seed" in cfg:
-            self.seed_spin.setValue(int(cfg["seed"]))
-        if "bpm" in cfg:
-            self.bpm_spin.setValue(int(cfg["bpm"]))
         self._loading = False
         self.sync_hardware_from_config()
         self._refresh_pkg_card_text()
@@ -544,7 +471,6 @@ class MusicModelDropdownPanel(QFrame):
                 "backend": (self.backend_combo.currentData() or "Vulkan").lower(),
                 "model_path": "",
                 "steps": self.steps_spin.value(),
-                "seed": self.seed_spin.value()
             }
 
         ins = self._current_inspected
@@ -576,13 +502,10 @@ class MusicModelDropdownPanel(QFrame):
             "lora_weight": self.lora_weight.value(),
             "lm_gpu": self.lm_gpu_combo.currentData() or "none",
             "dit_gpu": self.dit_gpu_combo.currentData() or "auto",
-            "duration": int(self.dur_combo.currentData() or 0),
             "steps": self.steps_spin.value(),
-            "seed": self.seed_spin.value(),
-            "bpm": self.bpm_spin.value(),
-            "musical_key": self.key_combo.currentData() or "Auto",
             "batch_count": int(self.batch_combo.currentData() or 1),
             "vram_profile": self.vram_combo.currentData() or "auto",
+            "timesignature": self.timesig_combo.currentData() or "",
         }
 
     def summary_pill_text(self) -> str:

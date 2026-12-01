@@ -40,6 +40,10 @@ class TrayManager(QObject):
 
         self.tray_icon.setContextMenu(menu)
         self.tray_icon.activated.connect(self._on_activated)
+        if self.tray_icon.icon().isNull():
+            _fallback_ico = Path(__file__).resolve().parent.parent / "assets" / "icons" / "app_logo.svg"
+            if _fallback_ico.is_file():
+                self.tray_icon.setIcon(QIcon(str(_fallback_ico)))
         self.tray_icon.show()
 
     def _on_activated(self, reason):

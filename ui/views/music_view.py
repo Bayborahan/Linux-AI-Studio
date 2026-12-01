@@ -1,13 +1,14 @@
 import os
 import time
+import random
 import threading
 import subprocess
 from pathlib import Path
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QTextEdit,
-    QPushButton, QComboBox, QProgressBar, QFileDialog,
+    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QTextEdit,
+    QPushButton, QComboBox, QSpinBox, QProgressBar, QFileDialog,
     QFrame, QSplitter, QSlider, QScrollArea, QLineEdit,
-    QMessageBox, QCheckBox, QSizePolicy, QApplication
+    QMessageBox, QCheckBox, QSizePolicy, QApplication, QMenu
 )
 from PyQt6.QtGui import QShortcut, QKeySequence
 from PyQt6.QtCore import Qt, QUrl, QSize, QTimer, pyqtSignal, pyqtSlot, QPropertyAnimation, QParallelAnimationGroup, QEasingCurve
@@ -32,12 +33,15 @@ from core.music_engine import (
 from core.i18n import i18n
 from core.ui_translator import translate_log_text
 from core.music.prompt_adapter import ENGINE_CAPABILITIES, describe_engine_params
+from core.music.library import ENGINE_SPEC_META
 from ui.widgets.music.analyzer_dialog import MusicAudioAnalyzerDialog
 from ui.widgets.music.mastering_dialog import MusicMasteringDialog
 from core.music.audio_utils import extract_waveform_and_duration
 from core.music.stem_mixer import LiveStemMixer
 from core.music.stem_midi import get_track_stem_dir
 from ui.widgets.missing_components_dialog import check_bundle_missing_components, MissingComponentsDialog
+from ui.widgets.music.composer_mixin import MusicComposerMixin
+from ui.widgets.music.playback_mixin import MusicPlaybackMixin
 from ui.widgets.music_widgets import (
     load_svg_icon,
     fmt_mmss,
@@ -48,8 +52,21 @@ from ui.widgets.music_widgets import (
 LYRICS_SECTION_TAGS = ["[Intro]", "[Build-up]", "[Drop]", "[Breakdown]", "[Verse]", "[Chorus]", "[Bridge]", "[Solo]", "[Instrumental]", "[Outro]"]
 QUICK_STYLE_TAGS = ["Trance", "Techno", "Classical", "Jazz", "Synthwave", "Ambient", "Cinematic", "Lo-Fi", "Epic"]
 
+STRUCTURE_PRESETS = [
+    ("psytrance", "Psytrance / Trance (5 dk Set)", "Psytrance / Trance (5m Set)",
+     "[Intro]\n\n[Build-up]\n\n[Drop]\n\n[Instrumental]\n\n[Breakdown]\n\n[Build-up]\n\n[Main Drop]\n\n[Bridge]\n\n[Build-up]\n\n[Main Drop]\n\n[Outro]"),
+    ("techno", "Hypnotic Techno (Kulüp Akışı)", "Hypnotic Techno (Club Flow)",
+     "[Intro]\n\n[Build-up]\n\n[Drop]\n\n[Instrumental]\n\n[Breakdown]\n\n[Build-up]\n\n[Main Drop]\n\n[Outro]"),
+    ("cinematic", "Sinematik / Klasik (3 Bölüm)", "Cinematic / Classical (3-Act)",
+     "[Intro]\n\n[Verse]\n\n[Build-up]\n\n[Bridge]\n\n[Solo]\n\n[Main Drop]\n\n[Outro]"),
+    ("jazz", "Jazz / Enstrümantal (Sololu)", "Jazz / Instrumental (With Solo)",
+     "[Intro]\n\n[Instrumental]\n\n[Solo]\n\n[Bridge]\n\n[Instrumental]\n\n[Outro]"),
+    ("song", "Şarkı Yapısı (Vokal / Pop-Rock)", "Song Structure (Vocal / Pop-Rock)",
+     "[Intro]\n\n[Verse]\n\n[Pre-Chorus]\n\n[Chorus]\n\n[Verse]\n\n[Pre-Chorus]\n\n[Chorus]\n\n[Bridge]\n\n[Chorus]\n\n[Outro]"),
+]
 
-class MusicStudioView(QWidget):
+
+class MusicStudioView(QWidget, MusicComposerMixin, MusicPlaybackMixin):
     hardware_changed = pyqtSignal()
     open_downloads_requested = pyqtSignal()
 
@@ -79,6 +96,7 @@ class MusicStudioView(QWidget):
         self._is_generating = False
         self._loop_single = False
         self._ab_bounds = None
+        self._repaint_bounds_sec = None
         self._ai_worker = None
         self._filter_favorites = False
         self._drawer_anim = None
@@ -141,9 +159,14 @@ class MusicStudioView(QWidget):
         self.lbl_prompt.setProperty("role", "section-title")
         p_hdr.addWidget(self.lbl_prompt, 1)
 
+        self.cot_chk = QCheckBox("CoT")
+        self.cot_chk.setToolTip("ACE-Step Beste LLM'inin kısa fikrinizi genişletmesine izin ver (resmi HF Think/CaptionRewrite). Detaylı İngilizce promptlarda kapalı bırakmak türe sadakati korur.")
+        self.cot_chk.stateChanged.connect(self._save_current_music_cfg)
+        p_hdr.addWidget(self.cot_chk)
+
         self.raw_prompt_chk = QCheckBox("Ham")
         self.raw_prompt_chk.setToolTip("İşaretliyken yazdığınız prompt ve sözlere hiçbir çeviri, etiket veya CoT genişletmesi uygulanmadan doğrudan motora gönderilir.")
-        self.raw_prompt_chk.stateChanged.connect(self._save_current_music_cfg)
+        self.raw_prompt_chk.stateChanged.connect(self._on_raw_prompt_toggled)
         p_hdr.addWidget(self.raw_prompt_chk)
 
         self.ai_prompt_btn = QPushButton("AI Yaz")
@@ -186,6 +209,11 @@ class MusicStudioView(QWidget):
         style_row2.addStretch()
         c.addLayout(style_row2)
 
+        self.neg_prompt_edit = QLineEdit()
+        self.neg_prompt_edit.setPlaceholderText("Negatif İstem (Hariç tutulacaklar — örn: vocals, pop, acoustic guitar...)")
+        self.neg_prompt_edit.editingFinished.connect(self._save_current_music_cfg)
+        c.addWidget(self.neg_prompt_edit)
+
         # 2. Vokal Modu
         v_row = QHBoxLayout()
         self.v_lbl = QLabel("Vokal Modu:")
@@ -208,6 +236,18 @@ class MusicStudioView(QWidget):
         self.lbl_lyrics = QLabel("Şarkı Sözleri / Bölüm:")
         self.lbl_lyrics.setProperty("role", "section-title")
         l_hdr.addWidget(self.lbl_lyrics, 1)
+
+        self.struct_preset_btn = QPushButton("Şablon ▾")
+        self.struct_preset_btn.setProperty("class", "mini-btn")
+        self.struct_preset_btn.setToolTip("Seçili tarza uygun hazır bölüm akışını ([Intro], [Build-up], [Drop]...) tek tıkla doldur")
+        self._struct_menu = QMenu(self.struct_preset_btn)
+        self._struct_actions = []
+        for _sid, tr_lbl, en_lbl, body in STRUCTURE_PRESETS:
+            act = self._struct_menu.addAction(i18n.pick(tr_lbl, en_lbl))
+            act.triggered.connect(lambda _c, b_txt=body: self._apply_structure_preset(b_txt))
+            self._struct_actions.append((act, tr_lbl, en_lbl))
+        self.struct_preset_btn.setMenu(self._struct_menu)
+        l_hdr.addWidget(self.struct_preset_btn)
 
         self.ai_lyrics_btn = QPushButton("AI Söz")
         self.ai_lyrics_btn.setProperty("class", "mini-btn")
@@ -281,6 +321,93 @@ class MusicStudioView(QWidget):
         self.ref_cap_lbl.setProperty("role", "model-meta")
         self.ref_cap_lbl.setWordWrap(True)
         c.addWidget(self.ref_cap_lbl)
+
+        self.repaint_info_bar = QFrame()
+        self.repaint_info_bar.setProperty("class", "bundle-file-row")
+        self.repaint_info_bar.setVisible(False)
+        ri_l = QHBoxLayout(self.repaint_info_bar)
+        ri_l.setContentsMargins(7, 4, 6, 4)
+        ri_l.setSpacing(6)
+        self.repaint_info_lbl = QLabel("")
+        self.repaint_info_lbl.setProperty("role", "meter-device-name")
+        ri_clr = QPushButton()
+        ri_clr.setProperty("class", "mini-btn")
+        ri_clr.setFixedWidth(24)
+        ri_clr.setIcon(load_svg_icon("ui_close.svg", "#f87171", 11))
+        ri_clr.setToolTip("Repaint aralığını temizle")
+        ri_clr.clicked.connect(self._clear_repaint_bounds)
+        ri_l.addWidget(self.repaint_info_lbl, 1)
+        ri_l.addWidget(ri_clr)
+        c.addWidget(self.repaint_info_bar)
+
+        # 4b. Hızlı Beste Parametreleri (2x2: Hedef Süre, Seed, Tempo BPM, Müzikal Ton)
+        quick_box = QFrame()
+        quick_box.setProperty("class", "bundle-file-row")
+        qg = QGridLayout(quick_box)
+        qg.setContentsMargins(8, 7, 8, 7)
+        qg.setHorizontalSpacing(8)
+        qg.setVerticalSpacing(6)
+
+        self.dur_lbl = QLabel("Hedef Süre:")
+        self.dur_lbl.setProperty("role", "model-meta")
+        self.dur_combo = QComboBox()
+        self.dur_combo.currentIndexChanged.connect(self._save_current_music_cfg)
+
+        self.seed_lbl = QLabel("Seed:")
+        self.seed_lbl.setProperty("role", "model-meta")
+        seed_row = QHBoxLayout()
+        seed_row.setContentsMargins(0, 0, 0, 0)
+        seed_row.setSpacing(4)
+        self.seed_spin = QSpinBox()
+        self.seed_spin.setRange(-1, 2_000_000_000)
+        self.seed_spin.setValue(-1)
+        self.seed_spin.setSpecialValueText("Rastgele")
+        self.seed_spin.valueChanged.connect(self._save_current_music_cfg)
+        self.dice_btn = QPushButton()
+        self.dice_btn.setProperty("class", "music-icon-btn")
+        self.dice_btn.setFixedSize(28, 28)
+        self.dice_btn.setIcon(load_svg_icon("music_dice.svg", "#cbd5e1", 15))
+        self.dice_btn.setToolTip("Rastgele Seed Üret")
+        self.dice_btn.clicked.connect(lambda: self.seed_spin.setValue(random.randint(1, 999_999_999)))
+        seed_row.addWidget(self.seed_spin, 1)
+        seed_row.addWidget(self.dice_btn)
+
+        self.bpm_lbl = QLabel("Tempo (BPM):")
+        self.bpm_lbl.setProperty("role", "model-meta")
+        self.bpm_spin = QSpinBox()
+        self.bpm_spin.setRange(0, 220)
+        self.bpm_spin.setValue(0)
+        self.bpm_spin.setSpecialValueText("Otomatik")
+        self.bpm_spin.setSuffix(" BPM")
+        self.bpm_spin.valueChanged.connect(self._save_current_music_cfg)
+
+        self.key_lbl = QLabel("Müzikal Ton:")
+        self.key_lbl.setProperty("role", "model-meta")
+        self.key_combo = QComboBox()
+        self.key_combo.addItem("Otomatik", "Auto")
+        for k_item in ("C Minor", "A Minor", "D Minor", "E Minor", "G Minor", "F# Minor", "C Major", "G Major", "D Major", "F Major"):
+            self.key_combo.addItem(k_item, k_item)
+        self.key_combo.currentIndexChanged.connect(self._save_current_music_cfg)
+
+        dur_cell = QVBoxLayout(); dur_cell.setContentsMargins(0, 0, 0, 0); dur_cell.setSpacing(2)
+        dur_cell.addWidget(self.dur_lbl); dur_cell.addWidget(self.dur_combo)
+
+        seed_cell = QVBoxLayout(); seed_cell.setContentsMargins(0, 0, 0, 0); seed_cell.setSpacing(2)
+        seed_cell.addWidget(self.seed_lbl); seed_cell.addLayout(seed_row)
+
+        bpm_cell = QVBoxLayout(); bpm_cell.setContentsMargins(0, 0, 0, 0); bpm_cell.setSpacing(2)
+        bpm_cell.addWidget(self.bpm_lbl); bpm_cell.addWidget(self.bpm_spin)
+
+        key_cell = QVBoxLayout(); key_cell.setContentsMargins(0, 0, 0, 0); key_cell.setSpacing(2)
+        key_cell.addWidget(self.key_lbl); key_cell.addWidget(self.key_combo)
+
+        qg.addLayout(dur_cell, 0, 0)
+        qg.addLayout(seed_cell, 0, 1)
+        qg.addLayout(bpm_cell, 1, 0)
+        qg.addLayout(key_cell, 1, 1)
+        qg.setColumnStretch(0, 1)
+        qg.setColumnStretch(1, 1)
+        c.addWidget(quick_box)
 
         # 5. Prompta Sadakat & Yaratıcılık Slider'ları (Modele Özel Kalibre)
         fid_hdr = QHBoxLayout()
@@ -544,6 +671,12 @@ class MusicStudioView(QWidget):
         self.deck_title_lbl = QLabel("Çalınan Parça: —")
         self.deck_title_lbl.setProperty("role", "meter-device-name")
 
+        self.ab_repaint_btn = QPushButton("🎨 A-B Yenile")
+        self.ab_repaint_btn.setProperty("class", "mini-btn")
+        self.ab_repaint_btn.setVisible(False)
+        self.ab_repaint_btn.setToolTip("Seçili A-B aralığını Bölüm Yenile (Repaint) hedefi olarak sol panele aktar")
+        self.ab_repaint_btn.clicked.connect(self._use_ab_for_repaint)
+
         self.ab_clear_btn = QPushButton("A-B Loop ✖")
         self.ab_clear_btn.setProperty("class", "mini-btn")
         self.ab_clear_btn.setVisible(False)
@@ -562,6 +695,7 @@ class MusicStudioView(QWidget):
         for w in (self.prev_btn, self.deck_play_btn, self.next_btn, self.loop_btn):
             dl.addWidget(w)
         dl.addWidget(self.deck_title_lbl, 1)
+        dl.addWidget(self.ab_repaint_btn)
         dl.addWidget(self.ab_clear_btn)
         self.speed_combo = QComboBox()
         self.speed_combo.setFixedWidth(64)
@@ -616,6 +750,19 @@ class MusicStudioView(QWidget):
         self.title_lbl.setText(i18n.tr("music.title_short", "Müzik Studio"))
         self.lbl_prompt.setText(i18n.tr("music.prompt_label", "Müzik Tarzı & Atmosfer:"))
         self.prompt_text.setPlaceholderText(i18n.tr("music.prompt_placeholder", self.prompt_text.placeholderText()))
+        if hasattr(self, "cot_chk"):
+            self.cot_chk.setText("CoT")
+        if hasattr(self, "neg_prompt_edit"):
+            self.neg_prompt_edit.setPlaceholderText(i18n.pick(
+                "Negatif İstem (Hariç tutulacaklar — örn: vocals, pop, acoustic guitar...)",
+                "Negative Prompt (Exclude — e.g. vocals, pop, acoustic guitar...)"
+            ))
+        if hasattr(self, "struct_preset_btn"):
+            self.struct_preset_btn.setText(i18n.pick("Şablon ▾", "Presets ▾"))
+            for act, tr_l, en_l in getattr(self, "_struct_actions", []):
+                act.setText(i18n.pick(tr_l, en_l))
+        if hasattr(self, "ab_repaint_btn"):
+            self.ab_repaint_btn.setText(i18n.pick("🎨 A-B Yenile", "🎨 Repaint A-B"))
         self.raw_prompt_chk.setText(i18n.tr("music.raw_prompt", "Ham"))
         self.raw_prompt_chk.setToolTip(i18n.tr("music.raw_prompt_tip", "Ham istem"))
         self.ai_prompt_btn.setText(i18n.tr("music.ai_write", "AI Yaz"))
@@ -659,6 +806,17 @@ class MusicStudioView(QWidget):
             if ir < self.ref_mode_combo.count():
                 self.ref_mode_combo.setItemText(ir, tr_s)
 
+        if hasattr(self, "dur_lbl"):
+            self.dur_lbl.setText(i18n.pick("Hedef Süre:", "Target Duration:"))
+            self.seed_lbl.setText("Seed:")
+            self.bpm_lbl.setText(i18n.pick("Tempo (BPM):", "Tempo (BPM):"))
+            self.key_lbl.setText(i18n.pick("Müzikal Ton:", "Musical Key:"))
+            self.seed_spin.setSpecialValueText(i18n.pick("Rastgele", "Random"))
+            self.dice_btn.setToolTip(i18n.pick("Rastgele Seed Üret", "Generate Random Seed"))
+            self.bpm_spin.setSpecialValueText(i18n.pick("Otomatik", "Auto"))
+            if self.key_combo.count() > 0:
+                self.key_combo.setItemText(0, i18n.pick("Otomatik", "Auto"))
+            self._sync_creative_controls_for_engine()
         if hasattr(self, "fid_t"):
             self.fid_t.setText(i18n.tr("music.fidelity_label", "● Prompta Sadakat:"))
         if hasattr(self, "cre_t"):
@@ -751,263 +909,6 @@ class MusicStudioView(QWidget):
         self._update_stage_pills(stage_idx)
         self._tick_gen_clock()
 
-    # ---- Sol Panel Yardımcıları ----
-    def _append_style_tag(self, tag: str):
-        cur = self.prompt_text.toPlainText().strip()
-        if tag.lower() in cur.lower():
-            return
-        self.prompt_text.setPlainText(f"{cur}, {tag}" if cur else tag)
-
-    def _insert_lyrics_tag(self, tag: str):
-        cursor = self.lyrics_text.textCursor()
-        cur_txt = self.lyrics_text.toPlainText()
-        prefix = "\n\n" if (cur_txt and not cur_txt.endswith("\n")) else ("\n" if cur_txt and not cur_txt.endswith("\n\n") else "")
-        cursor.movePosition(cursor.MoveOperation.End)
-        cursor.insertText(f"{prefix}{tag}\n")
-        self.lyrics_text.setTextCursor(cursor)
-        self.lyrics_text.setFocus()
-
-    def _on_vocal_mode_changed(self):
-        vm = self.vocal_combo.currentData() or "auto"
-        if vm == "instrumental":
-            ph = i18n.pick(
-                "Enstrümantal mod seçili — yalnızca bölüm yapısı ([Intro], [Build-up], [Drop], [Outro]) ekleyebilirsiniz.",
-                "Instrumental mode — optionally add structure tags ([Intro], [Build-up], [Drop], [Outro])."
-            )
-        elif vm in ("vocal_fx", "choir"):
-            ph = i18n.pick(
-                "Sözsüz vokal / koro seçili — boş bırakabilirsiniz (otomatik sözsüz vokal şablonu kullanılır).",
-                "Wordless vocal / choir mode — leave blank for automatic vocalize textures."
-            )
-        elif vm in ("female", "male", "duet"):
-            ph = i18n.pick(
-                "Vokal modu seçili — şarkı sözü yazın veya 'AI Söz' ile üretin (boş bırakılırsa melodik vokal kullanılır).",
-                "Vocal mode active — enter lyrics or click 'AI Lyrics' (blank uses melodic vocalization)."
-            )
-        else:
-            ph = i18n.tr("music.lyrics_placeholder", "Şarkı sözlerini veya bölüm yapısını ([Intro], [Verse], [Chorus]...) buraya yazabilirsiniz...")
-        self.lyrics_text.setPlaceholderText(ph)
-        self._save_current_music_cfg()
-
-    def _pick_ref_audio(self):
-        fp, _ = QFileDialog.getOpenFileName(self, "Referans Ses / Cover Seç", os.path.expanduser("~/Music"), "Audio (*.wav *.mp3 *.ogg *.flac)")
-        if fp:
-            self._set_ref_audio(fp)
-
-    def _set_ref_audio(self, fp: str):
-        self._ref_audio_path = fp
-        short = Path(fp).name
-        if len(short) > 26:
-            short = short[:23] + "..."
-        self.ref_btn.setText(f"Referans: {short}")
-        self.ref_clear_btn.setVisible(True)
-
-    def _clear_ref_audio(self):
-        self._ref_audio_path = ""
-        self.ref_btn.setText("Ses Seç (--ref-audio)")
-        self.ref_clear_btn.setVisible(False)
-
-    def _refresh_calibrated_params_preview(self):
-        if not hasattr(self, "cal_params_lbl") or not hasattr(self, "model_panel"):
-            return
-        cfg = self.model_panel.collect_config()
-        eng = cfg.get("engine_type", "ace_step")
-        mname = os.path.basename(cfg.get("model_path", ""))
-        self.cal_params_lbl.setText(
-            "⚙ " + describe_engine_params(eng, self.fid_slider.value(), self.cre_slider.value(), model_name=mname)
-        )
-
-    def _apply_ideal_engine_preset(self):
-        cfg = self.model_panel.collect_config()
-        eng = cfg.get("engine_type", "ace_step")
-        cap = ENGINE_CAPABILITIES.get(eng, ENGINE_CAPABILITIES["ace_step"])
-        mpath = str(cfg.get("model_path") or "").lower()
-        steps_ideal = (16 if "sftturbo" in mpath else (8 if "turbo" in mpath else 50)) if eng == "ace_step" else int(cap.get("ideal_steps", 20))
-
-        self.fid_slider.setValue(int(cap.get("ideal_fidelity", 50)))
-        self.cre_slider.setValue(int(cap.get("ideal_creativity", 50)))
-        self.model_panel.steps_spin.setValue(steps_ideal)
-        self._refresh_calibrated_params_preview()
-        self.status_lbl.setText(f"🎯 {eng.upper()} için en kararlı resmi ayarlar yüklendi ({steps_ideal} adım).")
-
-    def _on_fidelity_changed(self, val: int):
-        lbl = i18n.pick("Serbest", "Free") if val < 35 else (i18n.pick("Model İdeali", "Model Ideal") if val < 65 else (i18n.pick("Yüksek Sadakat", "High Fidelity") if val < 88 else i18n.pick("Çok Sıkı", "Strict")))
-        self.fid_val_lbl.setText(f"%{val} ({lbl})")
-        self._refresh_calibrated_params_preview()
-        self._save_current_music_cfg()
-
-    def _on_creativity_changed(self, val: int):
-        lbl = i18n.pick("Kararlı / Sade", "Stable / Clean") if val < 35 else (i18n.pick("Model İdeali", "Model Ideal") if val < 68 else i18n.pick("Deneysel / Doğaçlama", "Experimental"))
-        self.cre_val_lbl.setText(f"%{val} ({lbl})")
-        self._refresh_calibrated_params_preview()
-        self._save_current_music_cfg()
-
-    def _ask_local_llm(self, mode: str):
-        if not self.llm_engine or not self.llm_engine.is_running():
-            QMessageBox.information(
-                self, "Yerel LLM Gerekli",
-                "AI Stil / Söz yazıcısını kullanmak için önce Modeller sekmesinden bir Dil Modeli (LLM) yükleyin."
-            )
-            return
-        port = self.gateway.port if self.gateway else self.llm_engine.internal_port
-        key = self.gateway.api_key if self.gateway else ""
-        seed_txt = self.prompt_text.toPlainText().strip()
-        self.ai_prompt_btn.setEnabled(False)
-        self.ai_lyrics_btn.setEnabled(False)
-        self.status_lbl.setText("✨ Yerel LLM müzik istemi / söz yazıyor...")
-        eng_now = self.model_panel.collect_config().get("engine_type", "ace_step")
-        self._ai_worker = MusicAIPromptWorker(port, key, mode, seed_txt, self.vocal_combo.currentData() or "auto", target_engine=eng_now, parent=self)
-        self._ai_worker.result_ready.connect(self._on_ai_prompt_ready, Qt.ConnectionType.QueuedConnection)
-        self._ai_worker.start()
-
-    @pyqtSlot(str, str, str)
-    def _on_ai_prompt_ready(self, mode: str, text: str, err: str):
-        self.ai_prompt_btn.setEnabled(True)
-        self.ai_lyrics_btn.setEnabled(True)
-        if err:
-            self.status_lbl.setText(f"⚠ AI Yazıcı hatası: {err}")
-            return
-        if mode == "prompt" and text:
-            self.prompt_text.setPlainText(text)
-            self.status_lbl.setText("✓ AI müzik tarzı istemi oluşturuldu.")
-        elif mode == "lyrics" and text:
-            self.lyrics_text.setPlainText(text)
-            self.status_lbl.setText("✓ AI şarkı sözleri oluşturuldu.")
-
-    # ---- Sağdan Kayan Çekmece & Konsol ----
-    def _set_console_visible(self, visible: bool):
-        self.console_frame.setVisible(visible)
-        self.top_log_btn.blockSignals(True)
-        self.top_log_btn.setChecked(visible)
-        self.top_log_btn.blockSignals(False)
-
-    def _toggle_model_panel(self, checked: bool):
-        if self._drawer_anim is not None:
-            self._drawer_anim.stop()
-        target_w = 445 if checked else 0
-        if checked:
-            self.model_panel.setVisible(True)
-        cur_w = self.model_panel.width() if self.model_panel.isVisible() else 0
-
-        a1 = QPropertyAnimation(self.model_panel, b"minimumWidth")
-        a1.setDuration(220); a1.setStartValue(cur_w); a1.setEndValue(target_w); a1.setEasingCurve(QEasingCurve.Type.OutCubic)
-        a2 = QPropertyAnimation(self.model_panel, b"maximumWidth")
-        a2.setDuration(220); a2.setStartValue(cur_w); a2.setEndValue(target_w); a2.setEasingCurve(QEasingCurve.Type.OutCubic)
-
-        grp = QParallelAnimationGroup(self)
-        grp.addAnimation(a1); grp.addAnimation(a2)
-        if not checked:
-            grp.finished.connect(lambda: self.model_panel.setVisible(False))
-        self._drawer_anim = grp
-        grp.start()
-        self._update_model_pill(opened=checked)
-
-    def _update_model_pill(self, opened: bool = None):
-        is_open = self.model_dropdown_btn.isChecked() if opened is None else opened
-        arrow = " ▶" if is_open else " ◀"
-        self.model_dropdown_btn.setText(self.model_panel.summary_pill_text() + arrow)
-
-    def _refresh_models(self):
-        music_dir = self.config.get("paths", {}).get("music", "")
-        bundles = ModelScanner.scan_media_bundles(music_dir, category="music")
-        cortiq_dir = self.config.get("paths", {}).get("cortiq", "")
-        if cortiq_dir and os.path.isdir(cortiq_dir):
-            from core.media_bundle_analyzer import classify_cortiq_cmf_category, analyze_media_bundle
-            seen = {b["path"] for b in bundles}
-            for cm in ModelScanner.scan_directory(cortiq_dir, category="llm"):
-                if cm.get("format") == "CMF" and classify_cortiq_cmf_category(cm["path"]) == "music" and cm["path"] not in seen:
-                    bundles.append(analyze_media_bundle(
-                        folder_path=str(Path(cm["path"]).parent),
-                        files_with_sizes=[(Path(cm["path"]), int(cm.get("size_bytes") or 0))],
-                        category="music",
-                        publisher=cm.get("publisher", ""),
-                        model_folder=cm.get("model_folder", ""),
-                        is_single_root_file=True
-                    ))
-                    seen.add(cm["path"])
-
-        last_m = self.model_store.get_last_selected("music")
-        self.model_panel.set_bundles(bundles, preferred_path=last_m)
-        if last_m:
-            saved = self.model_store.get_media_config("music", last_m, {})
-            if saved:
-                self.model_panel.apply_saved_config(saved)
-                if "vocal_mode" in saved and (i := self.vocal_combo.findData(saved["vocal_mode"])) >= 0:
-                    self.vocal_combo.setCurrentIndex(i)
-                if "fidelity" in saved:
-                    self.fid_slider.setValue(int(saved["fidelity"]))
-                if "creativity" in saved:
-                    self.cre_slider.setValue(int(saved["creativity"]))
-                if "raw_prompt" in saved:
-                    self.raw_prompt_chk.setChecked(bool(saved["raw_prompt"]))
-        self._update_model_pill()
-
-    def _update_ref_capabilities_ui(self):
-        if not hasattr(self, "ref_cap_lbl"):
-            return
-        eng = self.model_panel.collect_config().get("engine_type", "ace_step")
-        cap = ENGINE_CAPABILITIES.get(eng, ENGINE_CAPABILITIES["ace_step"])
-        modes = cap.get("ref_modes") or ()
-        has_any = len(modes) > 0
-        self.ref_btn.setEnabled(has_any)
-        self.ref_mode_combo.setEnabled(has_any)
-        self.ref_cap_lbl.setText(cap.get("ref_hint", ""))
-
-    def _open_audio_analyzer(self, audio_path: str = ""):
-        if not audio_path and self._current_track_id:
-            t = self._find_track(self._current_track_id)
-            audio_path = t.get("path", "")
-        dlg = MusicAudioAnalyzerDialog(initial_audio=audio_path, parent=self)
-        dlg.apply_to_studio_requested.connect(self._on_analysis_applied)
-        dlg.exec()
-
-    @pyqtSlot(dict)
-    def _on_analysis_applied(self, data: dict):
-        if data.get("caption"):
-            self.prompt_text.setPlainText(data["caption"])
-        if data.get("lyrics"):
-            self.lyrics_text.setPlainText(data["lyrics"])
-        if data.get("audio_path"):
-            self._set_ref_audio(data["audio_path"])
-        upd = {}
-        if int(data.get("bpm") or 0) > 0:
-            upd["bpm"] = int(data["bpm"])
-        if data.get("keyscale"):
-            upd["musical_key"] = data["keyscale"]
-        if upd:
-            self.model_panel.apply_saved_config(upd)
-        self.status_lbl.setText("✓ Ses analizi (Stil / Söz / BPM / Ton) Müzik Studio'ya aktarıldı.")
-
-    def _on_model_panel_changed(self):
-        self._update_model_pill()
-        self._update_ref_capabilities_ui()
-        self._refresh_calibrated_params_preview()
-        self._save_current_music_cfg()
-
-    def _save_current_music_cfg(self):
-        cfg = self.model_panel.collect_config()
-        mpath = cfg.get("model_path", "")
-        if mpath:
-            cfg["vocal_mode"] = self.vocal_combo.currentData() or "auto"
-            cfg["fidelity"] = self.fid_slider.value()
-            cfg["creativity"] = self.cre_slider.value()
-            cfg["raw_prompt"] = self.raw_prompt_chk.isChecked()
-            self.model_store.set_last_selected("music", mpath)
-            clean_cfg = {k: v for k, v in cfg.items() if k not in ("backend", "dit_gpu", "lm_gpu")}
-            self.model_store.save_media_config("music", mpath, clean_cfg)
-
-    def _on_preload_clicked(self):
-        cfg = self.model_panel.collect_config()
-        self.model_panel.preload_btn.setEnabled(False)
-        self.model_panel.preload_btn.setText("⏳ Paket belleğe ön-yükleniyor...")
-        threading.Thread(target=self.engine_mgr.toggle_preload, args=(cfg,), daemon=True).start()
-
-    @pyqtSlot(bool, str)
-    def _on_preload_state(self, ready: bool, msg: str):
-        self.model_panel.preload_btn.setEnabled(True)
-        self.model_panel.preload_btn.setText("✓ Paket Bellekte Hazır (Tekrar Ön-Yükle)" if ready else "⚡ Paketi Bellekte Hazır Tut (Ön-Yükle)")
-        self.status_lbl.setText(msg)
-
     # ---- Müzik Üretimi ----
     def _start_generation(self):
         if self._is_generating:
@@ -1029,15 +930,25 @@ class MusicStudioView(QWidget):
                 return
 
         cfg["prompt"] = self.prompt_text.toPlainText().strip()
+        cfg["negative_prompt"] = self.neg_prompt_edit.text().strip() if (hasattr(self, "neg_prompt_edit") and self.neg_prompt_edit.isEnabled()) else ""
+        cfg["use_cot"] = self.cot_chk.isChecked() if (hasattr(self, "cot_chk") and self.cot_chk.isEnabled()) else False
         cfg["raw_prompt"] = self.raw_prompt_chk.isChecked()
         cfg["lyrics"] = self.lyrics_text.toPlainText().strip()
         if not cfg["prompt"] and not cfg["lyrics"] and not self._ref_audio_path:
             self.status_lbl.setText("⚠ Lütfen sol kutuya bir müzik tarzı/prompt veya şarkı sözü girin.")
             self.prompt_text.setFocus()
             return
+        cfg.update(self._collect_creative_controls())
         cfg["vocal_mode"] = self.vocal_combo.currentData() or "auto"
         cfg["ref_audio"] = self._ref_audio_path
         cfg["ref_mode"] = self.ref_mode_combo.currentData() or "cover"
+        if cfg["ref_mode"] == "repaint":
+            bounds = self._repaint_bounds_sec
+            if not bounds and self._ab_bounds:
+                bounds = (self._ab_bounds[0] / 1000.0, self._ab_bounds[1] / 1000.0)
+            if bounds and bounds[1] > bounds[0] >= 0.0:
+                cfg["repaint_start"] = round(float(bounds[0]), 2)
+                cfg["repaint_end"] = round(float(bounds[1]), 2)
         cfg["fidelity"] = self.fid_slider.value()
         cfg["creativity"] = self.cre_slider.value()
         self._save_current_music_cfg()
@@ -1106,344 +1017,6 @@ class MusicStudioView(QWidget):
         self.progress_bar.style().unpolish(self.progress_bar)
         self.progress_bar.style().polish(self.progress_bar)
 
-    # ---- Parça Listesi & Oynatma ----
-    def _toggle_fav_filter(self, checked: bool):
-        self._filter_favorites = checked
-        self._render_track_list()
-
-    def _render_track_list(self):
-        while self.tracks_layout.count():
-            it = self.tracks_layout.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
-        self._track_cards.clear()
-
-        q = self.track_search.text().strip().lower() if hasattr(self, "track_search") else ""
-        shown = []
-        for t in self.library.tracks:
-            if self._filter_favorites and not t.get("favorite"):
-                continue
-            if q and (q not in t.get("title", "").lower() and q not in t.get("prompt", "").lower() and q not in t.get("engine", "").lower()):
-                continue
-            shown.append(t)
-
-        if not shown:
-            empty = QFrame()
-            empty.setProperty("class", "settings-group")
-            el = QVBoxLayout(empty)
-            el.setContentsMargins(20, 26, 20, 26)
-            lbl = QLabel(i18n.tr("music.empty_tracks", "🎵 Henüz üretilmiş bir parça yok."))
-            lbl.setProperty("role", "muted")
-            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            lbl.setWordWrap(True)
-            el.addWidget(lbl)
-            self.tracks_layout.addWidget(empty)
-            return
-
-        is_playing = bool((self._using_stem_mixer and self.stem_mixer.is_playing()) or (self.player and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState))
-        for t in shown:
-            card = MusicTrackCard(t, parent=self.tracks_container)
-            card.play_toggled.connect(self._on_card_play_toggled)
-            card.seek_requested.connect(self._on_card_seek)
-            card.ab_loop_requested.connect(self._on_card_ab_loop)
-            card.export_format_requested.connect(self._on_card_export_format)
-            card.open_folder_requested.connect(self._on_card_open_folder)
-            card.delete_requested.connect(self._on_card_delete)
-            card.favorite_toggled.connect(self._on_card_fav_toggled)
-            card.remix_requested.connect(self._on_card_remix)
-            card.use_as_ref_requested.connect(self._set_ref_audio)
-            card.rename_requested.connect(self.library.rename_track)
-            card.mastering_requested.connect(self._open_mastering_dialog)
-            card.analyze_requested.connect(self._open_audio_analyzer)
-            card.stem_mix_changed.connect(self._on_card_stem_mix_changed)
-            card.stem_bounce_requested.connect(self._on_card_stem_bounce)
-
-            is_cur = (t["id"] == self._current_track_id)
-            card.set_playing_state(is_cur and is_playing, is_cur)
-            self._track_cards[t["id"]] = card
-            self.tracks_layout.addWidget(card)
-
-    def _find_track(self, tid: str) -> dict:
-        for t in self.library.tracks:
-            if t.get("id") == tid:
-                return t
-        return {}
-
-    def _play_track_by_id(self, tid: str):
-        if not self.player:
-            return
-        t = self._find_track(tid)
-        if not t or not os.path.isfile(t.get("path", "")):
-            return
-        self._ab_bounds = None
-        if hasattr(self, 'stem_mixer'):
-            self.stem_mixer.set_ab_bounds_ms(None)
-        self.ab_clear_btn.setVisible(False)
-        self._current_track_id = tid
-        self.deck_title_lbl.setText(f"🎵 {t.get('title', Path(t['path']).name)}")
-        self._stop_stem_mixer_if_active()
-        self.player.setSource(QUrl.fromLocalFile(t["path"]))
-        self.player.play()
-        self._sync_all_card_states()
-
-    @pyqtSlot(str)
-    def _on_card_play_toggled(self, tid: str):
-        if not self.player:
-            return
-        if tid == self._current_track_id:
-            self._toggle_current_playback()
-        else:
-            self._play_track_by_id(tid)
-
-    def _toggle_current_playback(self):
-        if self._using_stem_mixer and self.stem_mixer.is_loaded_for(self._current_track_id):
-            if self.stem_mixer.is_playing():
-                self.stem_mixer.pause()
-            else:
-                self.stem_mixer.play()
-            self._sync_all_card_states()
-            return
-        if not self.player:
-            return
-        if not self._current_track_id and self.library.tracks:
-            self._play_track_by_id(self.library.tracks[0]["id"])
-            return
-        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-            self.player.pause()
-        else:
-            self.player.play()
-        self._sync_all_card_states()
-
-    def _step_track(self, delta: int):
-        ids = list(self._track_cards.keys())
-        if not ids:
-            return
-        nxt = (ids.index(self._current_track_id) + delta) % len(ids) if self._current_track_id in ids else 0
-        self._play_track_by_id(ids[nxt])
-
-    @pyqtSlot(str, float)
-    def _on_card_seek(self, tid: str, ratio: float):
-        if self._using_stem_mixer and tid == self._current_track_id and self.stem_mixer.is_loaded_for(tid):
-            self.stem_mixer.seek_ratio(ratio)
-            self._on_stem_mixer_position(self.stem_mixer.position_ms(), self.stem_mixer.duration_ms())
-            return
-        if not self.player:
-            return
-        if tid != self._current_track_id:
-            self._play_track_by_id(tid)
-        dur = self.player.duration()
-        if dur > 0:
-            self.player.setPosition(int(ratio * dur))
-
-    @pyqtSlot(str, float, float)
-    def _on_card_ab_loop(self, tid: str, a_ratio: float, b_ratio: float):
-        if not self.player:
-            return
-        if tid != self._current_track_id:
-            self._play_track_by_id(tid)
-        use_mix = bool(self._using_stem_mixer and tid == self._current_track_id and self.stem_mixer.is_loaded_for(tid))
-        dur = self.stem_mixer.duration_ms() if use_mix else self.player.duration()
-        if dur > 0:
-            a_ms, b_ms = int(a_ratio * dur), int(b_ratio * dur)
-            self._ab_bounds = (a_ms, b_ms)
-            self.ab_clear_btn.setText(f"A-B: {fmt_mmss(a_ms / 1000)}–{fmt_mmss(b_ms / 1000)} ✖")
-            self.ab_clear_btn.setVisible(True)
-            if use_mix:
-                self.stem_mixer.set_ab_bounds_ms(self._ab_bounds)
-                self.stem_mixer.seek_ms(a_ms)
-            else:
-                self.player.setPosition(a_ms)
-
-    def _clear_ab_loop(self):
-        self._ab_bounds = None
-        self.ab_clear_btn.setVisible(False)
-        card = self._track_cards.get(self._current_track_id)
-        if card:
-            card.waveform.clear_ab_loop()
-
-    def _on_loop_toggled(self, checked: bool):
-        self._loop_single = checked
-        self.loop_btn.setIcon(load_svg_icon("music_loop.svg", "#3584e4" if checked else "#94a3b8", 15))
-
-    def _on_player_position(self, pos_ms: int):
-        dur_ms = self.player.duration() if self.player else 0
-        if self._ab_bounds and pos_ms >= self._ab_bounds[1]:
-            self.player.setPosition(self._ab_bounds[0])
-            return
-        self.deck_time_lbl.setText(f"{fmt_mmss(pos_ms / 1000)} / {fmt_mmss(dur_ms / 1000)}")
-        card = self._track_cards.get(self._current_track_id)
-        if card:
-            card.set_playback_progress(pos_ms, dur_ms)
-
-    def _on_player_duration(self, dur_ms: int):
-        self.deck_time_lbl.setText(f"00:00 / {fmt_mmss(dur_ms / 1000)}")
-
-    def _on_playback_state_changed(self, _st):
-        self._sync_all_card_states()
-
-    def _on_media_status(self, status):
-        if HAS_AUDIO_PLAYER and status == QMediaPlayer.MediaStatus.EndOfMedia:
-            if self._loop_single and self.player:
-                self.player.setPosition(0)
-                self.player.play()
-            elif len(self._track_cards) > 1:
-                self._step_track(1)
-            else:
-                self._sync_all_card_states()
-
-    def _sync_all_card_states(self):
-        is_playing = bool((self._using_stem_mixer and self.stem_mixer.is_playing()) or (self.player and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState))
-        self.deck_play_btn.setIcon(load_svg_icon("music_pause.svg" if is_playing else "music_play.svg", "#ffffff", 16))
-        for tid, card in self._track_cards.items():
-            is_cur = (tid == self._current_track_id)
-            card.set_playing_state(is_cur and is_playing, is_cur)
-
-    # ---- Dışa Aktarma, Klasör, Sil, Favori, Remix ----
-    @pyqtSlot(str, str, bool)
-    def _on_card_export_format(self, tid: str, target_fmt: str, normalize: bool):
-        t = self._find_track(tid)
-        if not t or not os.path.isfile(t.get("path", "")):
-            return
-        safe_name = Path(t["path"]).stem + ("_mastered" if normalize else "")
-        default_dst = os.path.expanduser(f"~/Music/{safe_name}.{target_fmt}")
-        filt_map = {
-            "wav": "WAV Audio (*.wav)",
-            "mp3": "MP3 Audio (*.mp3)",
-            "ogg": "OGG Vorbis (*.ogg)",
-            "flac": "FLAC Lossless (*.flac)",
-        }
-        dest, _ = QFileDialog.getSaveFileName(self, f"{target_fmt.upper()} Olarak İndir / Kaydet", default_dst, filt_map.get(target_fmt, "*"))
-        if not dest:
-            return
-        if not dest.lower().endswith(f".{target_fmt}"):
-            dest += f".{target_fmt}"
-        self.status_lbl.setText(f"⏳ {target_fmt.upper()} formatına dönüştürülüyor...")
-        ok, msg = export_audio_format(t["path"], dest, target_fmt, normalize=normalize, metadata=t)
-        self.status_lbl.setText(f"{'✓' if ok else '⚠'} {msg}")
-        if not ok:
-            QMessageBox.warning(self, "Dışa Aktarma Hatası", msg)
-
-    @pyqtSlot(str)
-    def _on_card_open_folder(self, audio_path: str):
-        folder = str(Path(audio_path).parent) if audio_path else str(get_music_output_dir())
-        if os.path.isdir(folder):
-            subprocess.Popen(["xdg-open", folder])
-
-    @pyqtSlot(str)
-    def _on_card_delete(self, tid: str):
-        t = self._find_track(tid)
-        if not t:
-            return
-        msg_box = QMessageBox(self)
-        msg_box.setWindowTitle("Parçayı Sil")
-        msg_box.setText(f"'{t.get('title', 'Parça')}' kaydını nasıl silmek istiyorsunuz?")
-        b_disk = msg_box.addButton("Listeden ve Diskten Sil", QMessageBox.ButtonRole.DestructiveRole)
-        b_list = msg_box.addButton("Sadece Listeden Kaldır", QMessageBox.ButtonRole.AcceptRole)
-        b_cancel = msg_box.addButton("İptal", QMessageBox.ButtonRole.RejectRole)
-        msg_box.exec()
-        clicked = msg_box.clickedButton()
-        if clicked == b_cancel:
-            return
-        if tid == self._current_track_id and self.player:
-            self.player.stop()
-            self._current_track_id = ""
-            self.deck_title_lbl.setText("Çalınan Parça: —")
-        self.library.remove_track(tid, delete_file=(clicked == b_disk))
-        self._render_track_list()
-
-    @pyqtSlot(str)
-    def _on_card_fav_toggled(self, tid: str):
-        new_fav = self.library.toggle_favorite(tid)
-        card = self._track_cards.get(tid)
-        if card:
-            card.set_favorite(new_fav)
-        if self._filter_favorites:
-            self._render_track_list()
-
-    @pyqtSlot(dict)
-    def _on_card_remix(self, track: dict):
-        if track.get("prompt"):
-            self.prompt_text.setPlainText(track["prompt"])
-        if track.get("lyrics"):
-            self.lyrics_text.setPlainText(track["lyrics"])
-        if (i := self.vocal_combo.findData(track.get("vocal_mode", "auto"))) >= 0:
-            self.vocal_combo.setCurrentIndex(i)
-        if "fidelity" in track:
-            self.fid_slider.setValue(int(track["fidelity"]))
-        if "creativity" in track:
-            self.cre_slider.setValue(int(track["creativity"]))
-        self.model_panel.apply_saved_config({
-            "steps": int(track.get("steps") or 8),
-            "seed": int(track.get("seed") if track.get("seed") is not None else -1),
-            "bpm": int(track.get("bpm") or 0),
-            "musical_key": track.get("musical_key", "Auto"),
-        })
-        self.status_lbl.setText(f"♻ '{track.get('title', 'Parça')}' ayarları sol panele yüklendi.")
-
-
-    # ---- Pro Oynatıcı, İçe Aktarma, Sürükle-Bırak, Mastering & Kısayollar ----
-    def _setup_shortcuts(self):
-        def _bind(key_seq, fn):
-            sc = QShortcut(QKeySequence(key_seq), self)
-            sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-            sc.activated.connect(fn)
-            return sc
-
-        self._sc_play = _bind("Space", self._shortcut_play_pause)
-        self._sc_back = _bind("Left", lambda: self._shortcut_seek_delta(-5000))
-        self._sc_fwd = _bind("Right", lambda: self._shortcut_seek_delta(5000))
-        self._sc_mute = _bind("M", self._shortcut_mute)
-        self._sc_loop = _bind("L", self._shortcut_loop)
-
-    def _is_typing_focused(self) -> bool:
-        fw = QApplication.focusWidget()
-        return isinstance(fw, (QTextEdit, QLineEdit))
-
-    def _shortcut_play_pause(self):
-        if not self._is_typing_focused():
-            self._toggle_current_playback()
-
-    def _shortcut_seek_delta(self, delta_ms: int):
-        if self._is_typing_focused() or not self._current_track_id:
-            return
-        if self._using_stem_mixer and self.stem_mixer.is_loaded_for(self._current_track_id):
-            dur = self.stem_mixer.duration_ms()
-            if dur > 0:
-                self.stem_mixer.seek_ms(max(0, min(dur, self.stem_mixer.position_ms() + delta_ms)))
-                self._on_stem_mixer_position(self.stem_mixer.position_ms(), dur)
-            return
-        if not self.player:
-            return
-        dur = self.player.duration()
-        if dur > 0:
-            self.player.setPosition(max(0, min(dur, self.player.position() + delta_ms)))
-
-    def _shortcut_mute(self):
-        if not self._is_typing_focused():
-            self._toggle_mute()
-
-    def _shortcut_loop(self):
-        if not self._is_typing_focused():
-            self.loop_btn.setChecked(not self.loop_btn.isChecked())
-
-    def _on_playback_speed_changed(self):
-        if self.player and hasattr(self, "speed_combo"):
-            rate = float(self.speed_combo.currentData() or 1.0)
-            self.player.setPlaybackRate(rate)
-
-    def _toggle_mute(self):
-        if not self.audio_output:
-            return
-        self._is_muted = not self._is_muted
-        self.audio_output.setMuted(self._is_muted)
-        if hasattr(self, 'stem_mixer'):
-            self.stem_mixer.set_muted(self._is_muted)
-        self.mute_btn.setIcon(load_svg_icon(
-            "music_mute.svg" if self._is_muted else "music_volume.svg",
-            "#f87171" if self._is_muted else "#cbd5e1",
-            15,
-        ))
-
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
             for u in event.mimeData().urls():
@@ -1461,134 +1034,3 @@ class MusicStudioView(QWidget):
                     event.acceptProposedAction()
                     return
         super().dropEvent(event)
-
-    def _pick_import_audio(self):
-        fp, _ = QFileDialog.getOpenFileName(
-            self,
-            i18n.pick("Ses Dosyası İçe Aktar", "Import Audio File"),
-            os.path.expanduser("~/Music"),
-            "Audio (*.wav *.mp3 *.flac *.ogg *.m4a)",
-        )
-        if fp:
-            self._import_external_audio(fp)
-
-    def _import_external_audio(self, fp: str):
-        if not os.path.isfile(fp):
-            return
-        peaks, dur = extract_waveform_and_duration(fp)
-        rec = {
-            "id": f"imp_{int(time.time() * 1000)}",
-            "title": Path(fp).stem,
-            "path": os.path.abspath(fp),
-            "engine": "IMPORT",
-            "model_name": i18n.pick("İçe Aktarıldı", "Imported"),
-            "prompt": "",
-            "lyrics": "",
-            "duration_sec": dur,
-            "peaks": peaks,
-            "seed": -1,
-            "bpm": 0,
-            "musical_key": "Auto",
-            "favorite": False,
-            "created": int(time.time()),
-        }
-        self.library.add_track(rec)
-        self._render_track_list()
-        self._play_track_by_id(rec["id"])
-        self.status_lbl.setText(i18n.pick(f"✓ Ses dosyası kütüphaneye eklendi: {Path(fp).name}", f"✓ Audio imported: {Path(fp).name}"))
-
-    @pyqtSlot(dict)
-    def _open_mastering_dialog(self, track: dict):
-        if not track or not os.path.isfile(track.get("path", "")):
-            return
-        ab_sec = None
-        if self._ab_bounds and track.get("id") == self._current_track_id:
-            ab_sec = (self._ab_bounds[0] / 1000.0, self._ab_bounds[1] / 1000.0)
-        dlg = MusicMasteringDialog(track, ab_bounds_sec=ab_sec, parent=self)
-        dlg.track_created.connect(self._on_track_generated)
-        dlg.exec()
-
-
-    # ---- Canlı 4-Kanal Stem Mikseri & Bounce ----
-    def _on_volume_changed(self, v: int):
-        vol = v / 100.0
-        if self.audio_output:
-            self.audio_output.setVolume(vol)
-        if hasattr(self, "stem_mixer"):
-            self.stem_mixer.set_master_volume(vol)
-
-    def _stop_stem_mixer_if_active(self):
-        if getattr(self, "_using_stem_mixer", False) and hasattr(self, "stem_mixer"):
-            self.stem_mixer.stop()
-            self._using_stem_mixer = False
-
-    @pyqtSlot(str, dict, dict)
-    def _on_card_stem_mix_changed(self, tid: str, stems_info: dict, mix_state: dict):
-        if not self.stem_mixer.is_available():
-            return
-        t = self._find_track(tid)
-        if not t:
-            return
-        if self._using_stem_mixer and self.stem_mixer.is_loaded_for(tid):
-            self.stem_mixer.update_mix_state(mix_state)
-            return
-
-        # Normal QMediaPlayer çalıyorsa mevcut konumdan sıfır kesintiyle LiveStemMixer'a geç!
-        resume_ms = 0
-        was_playing = False
-        if self.player and tid == self._current_track_id:
-            resume_ms = max(0, int(self.player.position()))
-            was_playing = (self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
-            self.player.pause()
-        elif self.player:
-            self.player.stop()
-
-        if self.stem_mixer.load_stems(tid, stems_info, mix_state):
-            self._using_stem_mixer = True
-            self._current_track_id = tid
-            self.stem_mixer.set_master_volume(self.vol_slider.value() / 100.0)
-            self.stem_mixer.set_muted(self._is_muted)
-            self.stem_mixer.set_ab_bounds_ms(self._ab_bounds)
-            self.deck_title_lbl.setText(f"🎚 {t.get('title', 'Parça')} [Canlı Mikser]")
-            self.stem_mixer.play(start_ms=resume_ms)
-            if not was_playing and resume_ms > 0:
-                pass
-            self._sync_all_card_states()
-
-    @pyqtSlot(int, int)
-    def _on_stem_mixer_position(self, pos_ms: int, dur_ms: int):
-        self.deck_time_lbl.setText(f"{fmt_mmss(pos_ms / 1000)} / {fmt_mmss(dur_ms / 1000)}")
-        card = self._track_cards.get(self._current_track_id)
-        if card:
-            card.set_playback_progress(pos_ms, dur_ms)
-
-    def _on_stem_mixer_ended(self):
-        if self._loop_single and self._using_stem_mixer:
-            self.stem_mixer.play(start_ms=0)
-        else:
-            self._sync_all_card_states()
-
-    @pyqtSlot(str, dict, dict)
-    def _on_card_stem_bounce(self, tid: str, stems_info: dict, mix_state: dict):
-        t = self._find_track(tid)
-        if not t:
-            return
-        tmp_mixer = self.stem_mixer if self.stem_mixer.is_loaded_for(tid) else LiveStemMixer(self)
-        if not tmp_mixer.is_loaded_for(tid):
-            if not tmp_mixer.load_stems(tid, stems_info, mix_state):
-                return
-        else:
-            tmp_mixer.update_mix_state(mix_state)
-        stem_name = Path(t["path"]).stem
-        dst = str(get_music_output_dir() / f"{stem_name}_mix_{int(time.time())}.wav")
-        if tmp_mixer.bounce_current_mix_wav(dst):
-            peaks, dur = extract_waveform_and_duration(dst)
-            rec = dict(t)
-            rec["id"] = f"mix_{int(time.time() * 1000)}"
-            rec["title"] = f"{t.get('title', 'Parça')} (Özel Miks)"
-            rec["path"] = os.path.abspath(dst)
-            rec["peaks"] = peaks
-            rec["duration_sec"] = dur
-            rec["created"] = int(time.time())
-            self._on_track_generated(rec)
-            self.status_lbl.setText(i18n.pick("✓ Özel kanal miksi yeni parça olarak kütüphaneye eklendi!", "✓ Custom stem mix bounced to library!"))

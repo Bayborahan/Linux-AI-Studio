@@ -1,0 +1,164 @@
+"""Linux AI Studio — Yue2RunnerMixin müzik motoru boru hattı."""
+import os
+import re
+import json
+import time
+import random
+import shutil
+import tempfile
+import subprocess
+from pathlib import Path
+from core.hardware_detector import HardwareDetector
+from core.music.audio_utils import (
+    get_music_output_dir,
+    eliminate_mid_track_silent_gaps,
+)
+from core.music.prompt_adapter import compile_prompt_for_engine
+
+
+class Yue2RunnerMixin:
+    def _run_yue2_request_pipeline(self, synth_bin: Path, active_backend: str, params: dict, t_start: float):
+        comp = compile_prompt_for_engine("yue2", params)
+        model_path = params.get("model_path", "")
+        codec_path = params.get("codec_path", "")
+        lora_path = (params.get("lora_path") or "").strip()
+        ref_audio = (params.get("ref_audio") or "").strip()
+        ref_mode = str(params.get("ref_mode") or "cover")
+        src_folder = Path(params.get("folder_path") or Path(model_path).parent)
+
+        batch_count = max(1, min(4, int(params.get("batch_count", 1))))
+        base_seed = int(params.get("seed", -1))
+        seed_val = base_seed if base_seed >= 0 else random.randint(1, 2_000_000_000)
+        duration = comp["duration"]
+        steps = int(params.get("steps") or 24)
+        dit_dev = self._resolve_device_arg(active_backend, params.get("dit_gpu", "auto"))
+
+        out_dir = get_music_output_dir()
+        env = os.environ.copy()
+        env["LD_LIBRARY_PATH"] = f"{synth_bin.parent}:{env.get('LD_LIBRARY_PATH', '')}"
+
+        self.stage_changed.emit(1, "Hazırlık")
+        self.generation_progress.emit(6, f"YuE 2 hazırlanıyor ({os.path.basename(model_path)} • {active_backend.upper()})...")
+
+        with tempfile.TemporaryDirectory(prefix="las_yue2_") as tmp:
+            work_dir = Path(tmp)
+            ref_score_path = None
+            ref_tokens_path = None
+
+            # Referans Ses -> Cover (yue-transcribe -> --score) veya Stil/Devam (yue-tokenize -> --tokens)
+            if ref_audio and os.path.isfile(ref_audio):
+                if ref_mode == "cover":
+                    tr_bin = synth_bin.parent / "yue-transcribe"
+                    ss_cands = sorted(src_folder.glob("*SheetSage*.gguf"), key=lambda x: x.stat().st_size)
+                    if tr_bin.is_file() and ss_cands:
+                        out_abc = work_dir / "ref_score.abc"
+                        tr_cmd = [str(tr_bin), "--model", str(ss_cands[0]), "--audio", ref_audio, "--out", str(out_abc)]
+                        if dit_dev:
+                            tr_cmd.extend(["--device", dit_dev])
+                        self.log_received.emit(f"[+] YuE 2 Cover: Referans sesten nota çıkarılıyor ({ss_cands[0].name})...")
+                        rc_t, _ = self._run_subprocess_stream(tr_cmd, env, str(work_dir), "yue-transcribe", 6, 6, "Nota Analizi")
+                        if rc_t == 0 and out_abc.is_file():
+                            ref_score_path = out_abc
+                else:
+                    tk_bin = synth_bin.parent / "yue-tokenize"
+                    tk_cands = sorted(src_folder.glob("*tokenizer*.gguf"), key=lambda x: x.stat().st_size)
+                    if tk_bin.is_file() and tk_cands:
+                        out_csv = work_dir / "ref_codes.csv"
+                        tk_cmd = [str(tk_bin), "--model", str(tk_cands[0]), "--audio", ref_audio, "--out", str(out_csv)]
+                        if dit_dev:
+                            tk_cmd.extend(["--device", dit_dev])
+                        self.log_received.emit(f"[+] YuE 2 Stil/Devam: Referans ses tokenize ediliyor ({tk_cands[0].name})...")
+                        rc_k, _ = self._run_subprocess_stream(tk_cmd, env, str(work_dir), "yue-tokenize", 6, 6, "Ses Tokenizasyon")
+                        if rc_k == 0 and out_csv.is_file():
+                            ref_tokens_path = out_csv
+
+            yue_fmt, yue_ext = self._pick_best_output_format(synth_bin)
+            out_audio = work_dir / f"song{yue_ext}"
+
+            # yue-synth kesin JSON anahtarları: style, lyrics, cot, output_format, lm_seed, seed, steps, cfg_scale, temperature, top_k, top_p
+            req_obj = {
+                "style": comp["prompt"],
+                "tags": comp["prompt"],
+                "caption": comp["prompt"],
+                "lyrics": comp["lyrics"],
+                "cot": "melody" if ref_score_path else "full",
+                "output_format": yue_fmt,
+                "lm_seed": seed_val,
+                "seed": seed_val,
+                "steps": steps,
+                "lm_batch_size": batch_count,
+                "synth_batch_size": 1,
+                "cfg_scale": comp["cfg_dit"],
+                "temperature": comp["temperature"],
+                "top_k": comp["top_k"],
+                "top_p": comp["top_p"],
+                "abc_sampling": comp["abc_sampling"],
+                "semantic_sampling": comp["semantic_sampling"],
+            }
+            if duration > 0:
+                req_obj["duration"] = float(duration)
+            if lora_path and os.path.isfile(lora_path):
+                req_obj["adapter"] = os.path.basename(lora_path)
+                req_obj["adapter_scale"] = round(float(params.get("lora_weight", 0.85)), 2)
+
+            req_json = work_dir / "request.json"
+            req_json.write_text(json.dumps(req_obj, indent=2, ensure_ascii=False), encoding="utf-8")
+
+            cmd = [str(synth_bin), "--model", model_path]
+            if codec_path and os.path.isfile(codec_path):
+                cmd.extend(["--vae", codec_path])
+            cmd.extend([
+                "--request", str(req_json),
+                "--out", str(out_audio),
+                "--steps", str(steps),
+                "--lm-seed", str(seed_val),
+                "--seed", str(seed_val),
+            ])
+            if duration > 0:
+                cmd.extend(["--duration", str(duration)])
+            if dit_dev:
+                cmd.extend(["--device", dit_dev])
+            yue_help = self._get_help_text(synth_bin)
+            if "--max-seq" in yue_help:
+                cmd.extend(["--max-seq", str(int(comp.get("yue_max_seq") or 16384))])
+            if ref_score_path:
+                cmd.extend(["--score", str(ref_score_path)])
+            if ref_tokens_path:
+                cmd.extend(["--tokens", str(ref_tokens_path)])
+            if lora_path and os.path.isfile(lora_path):
+                cmd.extend(["--adapters", str(Path(lora_path).parent)])
+
+            self.log_received.emit(
+                f"[+] YuE 2 başlatılıyor ({active_backend.upper()} • Cihaz={dit_dev or 'Oto'} • "
+                f"CFG={comp['cfg_dit']} • Temp={comp['temperature']} • TopK={comp['top_k']} • TopP={comp['top_p']} • Adım={steps})"
+            )
+            self.stage_changed.emit(2, "Nota & Kodlar")
+            self.generation_progress.emit(12, f"YuE 2 nota ve ses kodlarını besteliyor ({active_backend.upper()})...")
+            rc, lines = self._run_subprocess_stream(cmd, env, str(work_dir), "yue-synth", 12, 82, "YuE 2 Sentez", detect_vae=True)
+            if self._cancel_requested:
+                self.generation_finished.emit(False, "Üretim kullanıcı tarafından durduruldu.")
+                return
+            if rc != 0:
+                detail = " | ".join(lines[-3:]) if lines else f"çıkış kodu {rc}"
+                self.generation_finished.emit(False, f"yue-synth hatası (kod {rc}): {detail}")
+                return
+
+            produced = sorted(
+                [f for f in work_dir.rglob("*") if f.is_file() and f.suffix.lower() in (".wav", ".mp3", ".flac", ".ogg")],
+                key=lambda x: x.stat().st_mtime
+            )
+            if not produced:
+                self.generation_finished.emit(False, "yue-synth tamamlandı fakat ses dosyası bulunamadı.")
+                return
+
+            elapsed = round(time.monotonic() - t_start, 1)
+            ts = int(time.time())
+            slug = re.sub(r"[^a-zA-Z0-9]+", "_", (params.get("prompt") or "yue2")[:26]).strip("_") or "yue2"
+            for idx, src_f in enumerate(produced):
+                dst = out_dir / f"{slug}_{ts}_v{idx + 1}{src_f.suffix.lower()}"
+                shutil.move(str(src_f), str(dst))
+                self._emit_track_record(dst, params, "yue2", active_backend, seed_val + idx, steps, elapsed, idx, len(produced), duration or 60)
+
+            self.stage_changed.emit(5, "Tamamlandı")
+            self.generation_progress.emit(100, f"✓ {len(produced)} parça üretildi ({elapsed:.1f} sn)")
+            self.generation_finished.emit(True, f"✓ {len(produced)} parça üretildi ({active_backend.upper()} • {elapsed:.1f} sn).")
