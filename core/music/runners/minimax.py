@@ -58,6 +58,8 @@ class MiniMaxRunnerMixin:
         batch_count = max(1, min(4, int(params.get("batch_count", 1))))
         base_seed = int(params.get("seed", -1))
         seed_val = base_seed if base_seed >= 0 else random.randint(1, 2_000_000_000)
+        raw_lm_seed = int(params.get("lm_seed", -1))
+        lm_seed_base = raw_lm_seed if raw_lm_seed >= 0 else seed_val
         duration = int(comp.get("duration") or 0)
         if duration <= 0:
             spoken_lns = [ln for ln in (comp.get("lyrics") or "").splitlines() if ln.strip() and not ln.strip().startswith("[")]
@@ -101,6 +103,7 @@ class MiniMaxRunnerMixin:
                     self.generation_finished.emit(False, "Üretim kullanıcı tarafından durduruldu.")
                     return
                 s_now = seed_val + idx
+                lm_s_now = lm_seed_base if raw_lm_seed >= 0 else s_now
                 out_f = work_dir / f"mm_{idx}{mm_ext}"
                 # mm-synth kesin JSON anahtarları: caption, lyrics, output_format, lm_cfg, dit_cfg, lm_seed, seed, steps, duration
                 req_obj = {
@@ -109,7 +112,7 @@ class MiniMaxRunnerMixin:
                     "output_format": mm_fmt,
                     "steps": steps,
                     "seed": s_now,
-                    "lm_seed": s_now,
+                    "lm_seed": lm_s_now,
                     "lm_cfg": comp["cfg_lm"],
                     "dit_cfg": comp["cfg_dit"],
                     "lm_temperature": comp["temperature"],
@@ -131,7 +134,7 @@ class MiniMaxRunnerMixin:
                     "--out", str(out_f),
                     "--steps", str(steps),
                     "--seed", str(s_now),
-                    "--lm-seed", str(s_now),
+                    "--lm-seed", str(lm_s_now),
                 ]
                 if duration > 0:
                     cmd.extend(["--duration", str(duration)])

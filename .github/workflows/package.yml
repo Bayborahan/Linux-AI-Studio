@@ -33,7 +33,13 @@ jobs:
       - name: Sözdizimi ve Derleme Kontrolü
         run: |
           flake8 . --exclude=venv,engines,dist --count --select=E9,F63,F7,F82 --show-source --statistics
-          python3 -m compileall -q main.py core ui
+          python3 -m compileall -q main.py core ui tests
+
+      - name: Birim Testleri (Core & Güvenlik)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python3 -m unittest discover -s tests -v
 
       - name: Uygulama Simgelerini Üret
         run: |

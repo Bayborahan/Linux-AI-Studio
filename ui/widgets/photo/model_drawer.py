@@ -109,18 +109,30 @@ class PhotoModelDrawerPanel(QFrame):
         self.vae_combo.currentIndexChanged.connect(self._emit_changed)
         l1.addWidget(self.vae_combo)
 
-        l1.addWidget(QLabel("✨ Stil / Karakter LoRA:"))
+        l1.addWidget(QLabel("✨ Stil / Karakter LoRA (Çoklu Yığın):"))
         lora_row = QHBoxLayout()
         lora_row.setSpacing(5)
         self.lora_combo = QComboBox()
-        self.lora_combo.addItem("LoRA Yok", "")
+        self.lora_combo.addItem("LoRA #1 Yok", "")
         self.lora_weight = QDoubleSpinBox()
         self.lora_weight.setRange(0.0, 2.0); self.lora_weight.setSingleStep(0.05); self.lora_weight.setValue(0.85); self.lora_weight.setFixedWidth(64)
-        b_lora = QPushButton("Seç"); b_lora.setFixedWidth(44); b_lora.clicked.connect(self._browse_lora)
+        b_lora = QPushButton("Seç"); b_lora.setFixedWidth(44); b_lora.clicked.connect(lambda: self._browse_lora(self.lora_combo))
         lora_row.addWidget(self.lora_combo, 1)
         lora_row.addWidget(self.lora_weight)
         lora_row.addWidget(b_lora)
         l1.addLayout(lora_row)
+
+        lora2_row = QHBoxLayout()
+        lora2_row.setSpacing(5)
+        self.lora2_combo = QComboBox()
+        self.lora2_combo.addItem("+ Ek LoRA #2 Yok", "")
+        self.lora2_weight = QDoubleSpinBox()
+        self.lora2_weight.setRange(0.0, 2.0); self.lora2_weight.setSingleStep(0.05); self.lora2_weight.setValue(0.65); self.lora2_weight.setFixedWidth(64)
+        b_lora2 = QPushButton("Seç"); b_lora2.setFixedWidth(44); b_lora2.clicked.connect(lambda: self._browse_lora(self.lora2_combo))
+        lora2_row.addWidget(self.lora2_combo, 1)
+        lora2_row.addWidget(self.lora2_weight)
+        lora2_row.addWidget(b_lora2)
+        l1.addLayout(lora2_row)
 
         l1.addWidget(QLabel("🔍 Upscaler Modeli (ESRGAN — Opsiyonel):"))
         up_row = QHBoxLayout()
@@ -265,9 +277,9 @@ class PhotoModelDrawerPanel(QFrame):
 
         for hw_cb in (self.backend_combo, self.dit_gpu_combo, self.te_gpu_combo):
             hw_cb.currentIndexChanged.connect(self._on_hw_changed)
-        for cb in (self.lora_combo, self.upscale_combo, self.sampler_combo, self.sched_combo, self.batch_combo, self.ref_mode_combo):
+        for cb in (self.lora_combo, self.lora2_combo, self.upscale_combo, self.sampler_combo, self.sched_combo, self.batch_combo, self.ref_mode_combo):
             cb.currentIndexChanged.connect(self._emit_changed)
-        for sp in (self.lora_weight, self.steps_spin, self.cfg_spin, self.guid_spin, self.seed_spin, self.strength_spin):
+        for sp in (self.lora_weight, self.lora2_weight, self.steps_spin, self.cfg_spin, self.guid_spin, self.seed_spin, self.strength_spin):
             sp.valueChanged.connect(self._emit_changed)
         for ck in (self.chk_autofit, self.chk_fa, self.chk_tiling, self.chk_offload, self.chk_live_preview):
             ck.stateChanged.connect(self._emit_changed)
@@ -354,10 +366,11 @@ class PhotoModelDrawerPanel(QFrame):
         self._cur_ins = self._inspected[idx] if (0 <= idx < len(self._inspected)) else None
 
         self._loading = True
-        for cb in (self.model_combo, self.llm_enc_combo, self.clip_l_combo, self.vae_combo, self.lora_combo, self.upscale_combo):
+        for cb in (self.model_combo, self.llm_enc_combo, self.clip_l_combo, self.vae_combo, self.lora_combo, self.lora2_combo, self.upscale_combo):
             cb.blockSignals(True)
             cb.clear()
-        self.lora_combo.addItem("LoRA Yok", "")
+        self.lora_combo.addItem("LoRA #1 Yok", "")
+        self.lora2_combo.addItem("+ Ek LoRA #2 Yok", "")
         self.upscale_combo.addItem("Dahili Lanczos 2x (Hızlı)", "")
 
         if not self._cur_ins:
@@ -395,10 +408,11 @@ class PhotoModelDrawerPanel(QFrame):
 
             for lr in ins["lora_files"]:
                 self.lora_combo.addItem(f"✨ {lr['filename']} ({lr['size_str']})", lr["path"])
+                self.lora2_combo.addItem(f"✨ {lr['filename']} ({lr['size_str']})", lr["path"])
             for up in ins["upscale_files"]:
                 self.upscale_combo.addItem(f"🔍 {up['filename']} ({up['size_str']})", up["path"])
 
-        for cb in (self.model_combo, self.llm_enc_combo, self.clip_l_combo, self.vae_combo, self.lora_combo, self.upscale_combo):
+        for cb in (self.model_combo, self.llm_enc_combo, self.clip_l_combo, self.vae_combo, self.lora_combo, self.lora2_combo, self.upscale_combo):
             cb.blockSignals(False)
         self._loading = False
         self.apply_ideal_preset(silent=True)
@@ -452,12 +466,13 @@ class PhotoModelDrawerPanel(QFrame):
             f"İdeal: {p['steps']} adım • CFG {p['cfg']} • Min VRAM ~{p['min_vram_gb']} GB"
         )
 
-    def _browse_lora(self):
+    def _browse_lora(self, target_combo=None):
+        cb = target_combo if target_combo is not None else self.lora_combo
         start = (self._cur_ins.get("folder_path") if self._cur_ins else "") or os.path.expanduser("~")
         fp, _ = QFileDialog.getOpenFileName(self, "Görsel LoRA Seç", start, "Weights (*.safetensors *.gguf *.pt);;All (*)")
         if fp:
-            self.lora_combo.addItem(f"✨ {Path(fp).name}", fp)
-            self.lora_combo.setCurrentIndex(self.lora_combo.count() - 1)
+            cb.addItem(f"✨ {Path(fp).name}", fp)
+            cb.setCurrentIndex(cb.count() - 1)
 
     def _browse_upscaler(self):
         start = (self._cur_ins.get("folder_path") if self._cur_ins else "") or os.path.expanduser("~")
@@ -494,6 +509,14 @@ class PhotoModelDrawerPanel(QFrame):
             "vae_path": self.vae_combo.currentData() or "",
             "lora_path": self.lora_combo.currentData() or "",
             "lora_weight": self.lora_weight.value(),
+            "loras": [
+                {"path": p, "weight": w}
+                for p, w in (
+                    (self.lora_combo.currentData() or "", self.lora_weight.value()),
+                    (self.lora2_combo.currentData() or "", self.lora2_weight.value()),
+                )
+                if p
+            ],
             "upscale_model": self.upscale_combo.currentData() or "",
             "backend": (self.backend_combo.currentData() or "Vulkan").lower(),
             "dit_gpu": self.dit_gpu_combo.currentData() or "auto",

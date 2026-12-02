@@ -2,6 +2,8 @@ import os
 import re
 import sys
 import ast
+import csv
+import html as _html
 import json
 import time
 import shutil
@@ -12,12 +14,23 @@ from pathlib import Path
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QFrame, QTextEdit, QApplication, QFileDialog, QInputDialog,
-    QLineEdit, QSlider, QColorDialog, QScrollArea, QSizePolicy
+    QLineEdit, QSlider, QColorDialog, QScrollArea, QSizePolicy,
+    QTableWidget, QTableWidgetItem, QHeaderView
 )
 from PyQt6.QtGui import QPixmap, QImage, QPainter, QPen, QColor, QPolygonF, QFont, QLinearGradient
 from PyQt6.QtCore import Qt, QPoint, QPointF, QRectF, QByteArray, QThread, pyqtSignal, pyqtSlot, QTimer
 from PyQt6.QtSvg import QSvgRenderer
 from core.terminal_runner import TerminalRunner
+from core.command_safety import should_auto_run
+from core.chat_renderers import (
+    render_mermaid_to_svg,
+    parse_tabular_data,
+    parse_unified_diff,
+    pretty_format_latex,
+    render_latex_png_bytes,
+)
+from core.local_tts import LocalTTSSpeaker
+from core.i18n import i18n
 
 DESTRUCTIVE_KEYWORDS = (
     "sudo", "rm ", "mkfs", "dd ", "reboot", "shutdown", "poweroff",
@@ -306,6 +319,13 @@ class CodeBlockCard(QFrame):
             self.run_py_btn.clicked.connect(self._run_python)
             hdr.addWidget(self.run_py_btn)
 
+        if self.language in ("html", "htm", "xhtml"):
+            self.preview_html_btn = QPushButton("🌐 Canlı Önizle")
+            self.preview_html_btn.setProperty("class", "primary-btn")
+            self.preview_html_btn.setToolTip("HTML/CSS/JS kodunu sistem tarayıcısında canlı olarak aç")
+            self.preview_html_btn.clicked.connect(self._open_html_preview)
+            hdr.addWidget(self.preview_html_btn)
+
         self.save_btn = QPushButton("Kaydet")
         self.save_btn.setProperty("class", "mini-btn")
         self.save_btn.clicked.connect(self._save_file)
@@ -340,6 +360,22 @@ class CodeBlockCard(QFrame):
         QApplication.clipboard().setText(self.code)
         self.copy_btn.setText("Kopyalandı ✓")
         QTimer.singleShot(1500, lambda: self.copy_btn.setText("Kopyala"))
+
+    def _open_html_preview(self):
+        try:
+            prev_dir = Path(os.path.expanduser("~/.config/linux_ai_studio/tmp_previews"))
+            prev_dir.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            prev_dir = Path(tempfile.gettempdir())
+        fp = prev_dir / f"preview_{int(time.time() * 1000)}.html"
+        fp.write_text(self.code, encoding="utf-8")
+        try:
+            subprocess.Popen(["xdg-open", str(fp)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if hasattr(self, "preview_html_btn"):
+                self.preview_html_btn.setText("🌐 Açıldı ✓")
+                QTimer.singleShot(1600, lambda: self.preview_html_btn.setText("🌐 Canlı Önizle"))
+        except Exception:
+            pass
 
     def _save_file(self):
         ext_map = {
@@ -1045,6 +1081,309 @@ class InlinePaintCanvas(QFrame):
         self.attach_sketch_requested.emit(fp)
 
 
+class InlineMermaidCard(QFrame):
+    """Çevrimdışı Mermaid (flowchart / graph / sequenceDiagram) canlı SVG önizleme ve düzenleme kartı."""
+    def __init__(self, mermaid_code: str, svg_code: str, parent=None):
+        super().__init__(parent)
+        self.setProperty("class", "svg-card")
+        self.mermaid_code = (mermaid_code or "").strip()
+        self.svg_code = svg_code or ""
+        self._init_ui()
+        self._render_svg()
+
+    def _init_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
+        b_lbl = QLabel("📊 MERMAID DİYAGRAM")
+        b_lbl.setProperty("class", "badge")
+        hdr.addWidget(b_lbl)
+        hdr.addStretch()
+
+        self.code_toggle_btn = QPushButton("Kodu Düzenle")
+        self.code_toggle_btn.setProperty("class", "mini-btn")
+        self.code_toggle_btn.setCheckable(True)
+        self.code_toggle_btn.toggled.connect(self._toggle_code)
+        hdr.addWidget(self.code_toggle_btn)
+
+        save_btn = QPushButton("SVG Kaydet")
+        save_btn.setProperty("class", "mini-btn")
+        save_btn.clicked.connect(self._save_svg)
+        hdr.addWidget(save_btn)
+
+        self.copy_btn = QPushButton("Kopyala")
+        self.copy_btn.setProperty("class", "mini-btn")
+        self.copy_btn.clicked.connect(self._copy)
+        hdr.addWidget(self.copy_btn)
+        layout.addLayout(hdr)
+
+        self.preview_lbl = QLabel()
+        self.preview_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_lbl.setMinimumHeight(140)
+        layout.addWidget(self.preview_lbl)
+
+        self.code_edit = QTextEdit()
+        self.code_edit.setObjectName("TerminalBox")
+        self.code_edit.setPlainText(self.mermaid_code)
+        self.code_edit.setFixedHeight(130)
+        self.code_edit.setVisible(False)
+        self.code_edit.textChanged.connect(self._on_code_edited)
+        layout.addWidget(self.code_edit)
+
+    def _toggle_code(self, checked: bool):
+        self.code_edit.setVisible(checked)
+        self.code_toggle_btn.setText("Kodu Gizle" if checked else "Kodu Düzenle")
+
+    def _on_code_edited(self):
+        self.mermaid_code = self.code_edit.toPlainText().strip()
+        new_svg = render_mermaid_to_svg(self.mermaid_code)
+        if new_svg:
+            self.svg_code = new_svg
+            self._render_svg()
+
+    def _render_svg(self):
+        if not self.svg_code:
+            return
+        renderer = QSvgRenderer(QByteArray(self.svg_code.encode("utf-8")))
+        if not renderer.isValid():
+            return
+        ds = renderer.defaultSize()
+        w = max(240, min(680, ds.width() or 520))
+        h = max(120, min(460, int(w * (ds.height() / float(max(1, ds.width())))) if ds.width() else 260))
+        img = QImage(w, h, QImage.Format.Format_ARGB32)
+        img.fill(Qt.GlobalColor.transparent)
+        p = QPainter(img)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        renderer.render(p)
+        p.end()
+        self.preview_lbl.setPixmap(QPixmap.fromImage(img))
+
+    def _save_svg(self):
+        fp, _ = QFileDialog.getSaveFileName(self, "Diyagramı Kaydet", os.path.expanduser("~/diyagram.svg"), "SVG (*.svg);;PNG (*.png)")
+        if not fp:
+            return
+        if fp.lower().endswith(".png"):
+            pix = self.preview_lbl.pixmap()
+            if pix and not pix.isNull():
+                pix.save(fp, "PNG")
+        else:
+            Path(fp).write_text(self.svg_code, encoding="utf-8")
+
+    def _copy(self):
+        QApplication.clipboard().setText(self.mermaid_code)
+        self.copy_btn.setText("Kopyalandı ✓")
+        QTimer.singleShot(1400, lambda: self.copy_btn.setText("Kopyala"))
+
+
+class InlineTableCard(QFrame):
+    """CSV / TSV / JSON verileri için aranabilir, sıralanabilir etkileşimli tablo ve dışa aktarma kartı."""
+    def __init__(self, lang: str, raw_code: str, headers: list, rows: list, parent=None):
+        super().__init__(parent)
+        self.setProperty("class", "code-card")
+        self.lang = (lang or "csv").lower()
+        self.raw_code = raw_code
+        self.headers = list(headers)
+        self.rows = list(rows)
+        self._init_ui()
+
+    def _init_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
+        b_lbl = QLabel(f"📋 TABLO ({len(self.rows)} satır × {len(self.headers)} sütun)")
+        b_lbl.setProperty("class", "badge")
+        hdr.addWidget(b_lbl)
+
+        self.filter_input = QLineEdit()
+        self.filter_input.setPlaceholderText("Tabloda filtrele...")
+        self.filter_input.setFixedWidth(160)
+        self.filter_input.textChanged.connect(self._filter_rows)
+        hdr.addWidget(self.filter_input)
+        hdr.addStretch()
+
+        self.raw_btn = QPushButton("Ham Kod")
+        self.raw_btn.setProperty("class", "mini-btn")
+        self.raw_btn.setCheckable(True)
+        self.raw_btn.toggled.connect(self._toggle_raw)
+        hdr.addWidget(self.raw_btn)
+
+        exp_btn = QPushButton("CSV Kaydet")
+        exp_btn.setProperty("class", "primary-btn")
+        exp_btn.clicked.connect(self._export_csv)
+        hdr.addWidget(exp_btn)
+        layout.addLayout(hdr)
+
+        self.table = QTableWidget(len(self.rows), len(self.headers))
+        self.table.setHorizontalHeaderLabels(self.headers)
+        self.table.setSortingEnabled(True)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        for ri, row in enumerate(self.rows):
+            for ci, val in enumerate(row):
+                self.table.setItem(ri, ci, QTableWidgetItem(str(val)))
+        self.table.resizeColumnsToContents()
+        self.table.setFixedHeight(min(280, max(110, (len(self.rows) + 1) * 28 + 18)))
+        layout.addWidget(self.table)
+
+        self.raw_box = QTextEdit()
+        self.raw_box.setObjectName("TerminalBox")
+        self.raw_box.setReadOnly(True)
+        self.raw_box.setPlainText(self.raw_code)
+        self.raw_box.setFixedHeight(160)
+        self.raw_box.setVisible(False)
+        layout.addWidget(self.raw_box)
+
+    def _filter_rows(self, text: str):
+        q = (text or "").strip().lower()
+        for r in range(self.table.rowCount()):
+            if not q:
+                self.table.setRowHidden(r, False)
+                continue
+            matched = any(
+                (self.table.item(r, c) and q in self.table.item(r, c).text().lower())
+                for c in range(self.table.columnCount())
+            )
+            self.table.setRowHidden(r, not matched)
+
+    def _toggle_raw(self, checked: bool):
+        self.table.setVisible(not checked)
+        self.raw_box.setVisible(checked)
+        self.raw_btn.setText("Tabloyu Gör" if checked else "Ham Kod")
+
+    def _export_csv(self):
+        fp, _ = QFileDialog.getSaveFileName(self, "Tabloyu CSV Olarak Kaydet", os.path.expanduser("~/tablo.csv"), "CSV (*.csv)")
+        if not fp:
+            return
+        with open(fp, "w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(self.headers)
+            w.writerows(self.rows)
+
+
+class InlineDiffCard(QFrame):
+    """Unified diff / patch blokları için renkli (+ yeşil / - kırmızı) kod farkı önizleme kartı."""
+    def __init__(self, diff_code: str, parent=None):
+        super().__init__(parent)
+        self.setProperty("class", "code-card")
+        self.diff_code = (diff_code or "").rstrip("\n")
+        self.parsed = parse_unified_diff(self.diff_code)
+        self._init_ui()
+
+    def _init_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
+        files_s = (" • " + ", ".join(self.parsed["files"][:2])) if self.parsed["files"] else ""
+        b_lbl = QLabel(f"± DIFF{files_s}  (+{self.parsed['added']} / -{self.parsed['removed']})")
+        b_lbl.setProperty("class", "badge")
+        hdr.addWidget(b_lbl)
+        hdr.addStretch()
+
+        save_btn = QPushButton(".patch Kaydet")
+        save_btn.setProperty("class", "mini-btn")
+        save_btn.clicked.connect(self._save_patch)
+        hdr.addWidget(save_btn)
+
+        self.copy_btn = QPushButton("Kopyala")
+        self.copy_btn.setProperty("class", "mini-btn")
+        self.copy_btn.clicked.connect(self._copy)
+        hdr.addWidget(self.copy_btn)
+        layout.addLayout(hdr)
+
+        view = QTextEdit()
+        view.setObjectName("TerminalBox")
+        view.setReadOnly(True)
+        html_lines = []
+        for kind, ln in self.parsed["lines"]:
+            esc = _html.escape(ln)
+            if kind == "add":
+                html_lines.append(f'<div style="background:rgba(34,197,94,0.16); color:#4ade80;">{esc}</div>')
+            elif kind == "del":
+                html_lines.append(f'<div style="background:rgba(248,113,113,0.16); color:#f87171;">{esc}</div>')
+            elif kind == "hunk":
+                html_lines.append(f'<div style="color:#38bdf8; font-weight:600;">{esc}</div>')
+            elif kind == "hdr":
+                html_lines.append(f'<div style="color:#fbbf24; font-weight:700;">{esc}</div>')
+            else:
+                html_lines.append(f'<div style="color:#cbd5e1;">{esc}</div>')
+        view.setHtml(
+            '<pre style="margin:0; font-family:monospace; font-size:12px; white-space:pre-wrap;">'
+            + "".join(html_lines)
+            + "</pre>"
+        )
+        n_ln = min(18, max(3, len(self.parsed["lines"]) + 1))
+        view.setFixedHeight(min(320, n_ln * 19 + 18))
+        layout.addWidget(view)
+
+    def _save_patch(self):
+        fp, _ = QFileDialog.getSaveFileName(self, "Yamayı Kaydet", os.path.expanduser("~/degisiklik.patch"), "Patch (*.patch *.diff)")
+        if fp:
+            Path(fp).write_text(self.diff_code + "\n", encoding="utf-8")
+
+    def _copy(self):
+        QApplication.clipboard().setText(self.diff_code)
+        self.copy_btn.setText("Kopyalandı ✓")
+        QTimer.singleShot(1400, lambda: self.copy_btn.setText("Kopyala"))
+
+
+class InlineMathCard(QFrame):
+    """LaTeX $$...$$ blokları için yüksek DPI (matplotlib) veya Unicode matematik kartı."""
+    def __init__(self, raw_latex: str, parent=None):
+        super().__init__(parent)
+        self.setProperty("class", "code-card")
+        self.raw_latex = (raw_latex or "").strip()
+        self._init_ui()
+
+    def _init_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 6, 10, 8)
+        layout.setSpacing(4)
+
+        hdr = QHBoxLayout()
+        lbl = QLabel("∑ MATEMATİK (LaTeX)")
+        lbl.setProperty("class", "badge")
+        hdr.addWidget(lbl)
+        hdr.addStretch()
+        self.copy_btn = QPushButton("LaTeX Kopyala")
+        self.copy_btn.setProperty("class", "mini-btn")
+        self.copy_btn.clicked.connect(self._copy)
+        hdr.addWidget(self.copy_btn)
+        layout.addLayout(hdr)
+
+        png_bytes = render_latex_png_bytes(self.raw_latex)
+        if png_bytes:
+            pix = QPixmap()
+            if pix.loadFromData(png_bytes, "PNG"):
+                img_lbl = QLabel()
+                img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                img_lbl.setPixmap(pix.scaledToWidth(min(560, pix.width()), Qt.TransformationMode.SmoothTransformation))
+                layout.addWidget(img_lbl)
+                return
+
+        txt_lbl = QLabel(pretty_format_latex(self.raw_latex))
+        txt_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        txt_lbl.setWordWrap(True)
+        txt_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        txt_lbl.setStyleSheet("font-size: 16px; font-weight: 600; padding: 6px 8px; color: #f8fafc;")
+        layout.addWidget(txt_lbl)
+
+    def _copy(self):
+        QApplication.clipboard().setText(self.raw_latex)
+        self.copy_btn.setText("Kopyalandı ✓")
+        QTimer.singleShot(1400, lambda: self.copy_btn.setText("LaTeX Kopyala"))
+
+
 class StudioBridgeCard(QFrame):
     open_studio_requested = pyqtSignal(str, str)
 
@@ -1117,15 +1456,12 @@ class InlineTerminalCard(QFrame):
         self._is_running = False
         self._collapsed = self._is_replay
 
-        is_destructive = any(k in self.command.lower() for k in DESTRUCTIVE_KEYWORDS)
-        if self._is_replay:
-            will_auto = False
-        elif not auto_run or permission_mode == "manual":
-            will_auto = False
-        elif permission_mode == "full":
-            will_auto = not self.is_sudo
-        else:
-            will_auto = (not is_destructive) and (not self.is_sudo)
+        will_auto, self._safety = should_auto_run(
+            self.command,
+            permission_mode=permission_mode,
+            auto_run=(not self._is_replay) and auto_run,
+        )
+        self.is_sudo = self._safety.is_sudo
 
         self._init_ui(will_auto, replay_exit_code)
         if will_auto:
@@ -1170,6 +1506,8 @@ class InlineTerminalCard(QFrame):
             st_txt = "Otonom Çalışıyor..." if auto_run else "Onay Bekliyor"
         self.status_badge = QLabel(st_txt)
         self.status_badge.setProperty("class", "badge")
+        if getattr(self, "_safety", None) and self._safety.reasons and not auto_run and not self._is_replay:
+            self.status_badge.setToolTip("Güvenlik Onayı Nedeni:\n• " + "\n• ".join(self._safety.reasons))
         header.addWidget(self.status_badge)
         layout.addLayout(header)
 
@@ -1445,12 +1783,18 @@ class AssistantTurnWidget(QWidget):
         self.stats_lbl.setProperty("role", "bubble-stats")
         foot.addWidget(self.stats_lbl, 1)
 
+        self.tts_btn = QPushButton("🔊")
+        self.tts_btn.setProperty("class", "msg-action-btn")
+        self.tts_btn.setToolTip("Yanıtı yerel TTS ile sesli oku / durdur")
+        self.tts_btn.clicked.connect(self._toggle_tts)
+        self._is_speaking_here = False
+
         self.copy_btn = QPushButton("Kopyala"); self.copy_btn.setProperty("class", "mini-btn"); self.copy_btn.clicked.connect(self._copy)
         self.regen_btn = QPushButton("↻"); self.regen_btn.setProperty("class", "msg-action-btn"); self.regen_btn.setToolTip("Bu yanıtı yeniden üret"); self.regen_btn.clicked.connect(lambda: self.regenerate_requested.emit(self.msg_id))
         self.fork_btn = QPushButton("⑂"); self.fork_btn.setProperty("class", "msg-action-btn"); self.fork_btn.setToolTip("Bu yanıttan yeni sohbet dallandır (Fork)"); self.fork_btn.clicked.connect(lambda: self.fork_requested.emit(self.msg_id))
         self.del_btn = QPushButton("🗑"); self.del_btn.setProperty("class", "msg-action-btn"); self.del_btn.setToolTip("Bu yanıtı sil"); self.del_btn.clicked.connect(lambda: self.delete_requested.emit(self.msg_id))
 
-        for b in (self.copy_btn, self.regen_btn, self.fork_btn, self.del_btn):
+        for b in (self.tts_btn, self.copy_btn, self.regen_btn, self.fork_btn, self.del_btn):
             foot.addWidget(b)
         root.addLayout(foot)
 
@@ -1503,16 +1847,36 @@ class AssistantTurnWidget(QWidget):
         return False
 
     def _add_prose_or_unfenced_paint(self, prose_chunk: str) -> bool:
-        """Düz metin içindeki çitsiz 'paint [ {...}, ... ]' bloklarını ayıklayıp kanvas olarak ekler."""
+        """Düz metin içindeki çitsiz paint bloklarını ve $$...$$ LaTeX matematik ifadelerini ayıklayıp kart olarak ekler."""
         added = False
+        math_re = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
         for seg in split_unfenced_paint_segments(prose_chunk):
             if seg[0] == "paint":
                 self._add_paint_card(seg[2], pre_parsed_ops=seg[1])
                 added = True
             else:
                 txt_piece = seg[1]
-                if txt_piece:
-                    lbl = QLabel(txt_piece)
+                if not txt_piece:
+                    continue
+                m_pos = 0
+                for mm in math_re.finditer(txt_piece):
+                    before = txt_piece[m_pos:mm.start()].strip()
+                    if before:
+                        lbl = QLabel(before)
+                        lbl.setWordWrap(True)
+                        lbl.setTextFormat(Qt.TextFormat.MarkdownText)
+                        lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                        lbl.setProperty("role", "chat-body")
+                        self.answer_layout.addWidget(lbl)
+                        added = True
+                    expr = mm.group(1).strip()
+                    if expr:
+                        self.answer_layout.addWidget(InlineMathCard(expr, parent=self.answer_frame))
+                        added = True
+                    m_pos = mm.end()
+                rem = txt_piece[m_pos:].strip()
+                if rem:
+                    lbl = QLabel(rem)
                     lbl.setWordWrap(True)
                     lbl.setTextFormat(Qt.TextFormat.MarkdownText)
                     lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -1562,6 +1926,20 @@ class AssistantTurnWidget(QWidget):
                 if lang == "svg" or ("<svg" in code.lower() and "</svg>" in code.lower()):
                     m_svg = re.search(r"<svg\b[^>]*>.*?</svg>", code, flags=re.DOTALL | re.IGNORECASE)
                     self.answer_layout.addWidget(InlineSvgCard(m_svg.group(0) if m_svg else code, parent=self.answer_frame))
+                elif lang == "mermaid":
+                    m_svg = render_mermaid_to_svg(code)
+                    if m_svg:
+                        self.answer_layout.addWidget(InlineMermaidCard(code, m_svg, parent=self.answer_frame))
+                    else:
+                        self.answer_layout.addWidget(CodeBlockCard("mermaid", code, parent=self.answer_frame))
+                elif lang in ("diff", "patch"):
+                    self.answer_layout.addWidget(InlineDiffCard(code, parent=self.answer_frame))
+                elif lang in ("csv", "tsv", "json"):
+                    headers, rows = parse_tabular_data(lang, code)
+                    if headers and rows:
+                        self.answer_layout.addWidget(InlineTableCard(lang, code, headers, rows, parent=self.answer_frame))
+                    else:
+                        self.answer_layout.addWidget(CodeBlockCard(lang, code, parent=self.answer_frame))
                 else:
                     self.answer_layout.addWidget(CodeBlockCard(lang or "text", code, parent=self.answer_frame))
                 added_any = True
@@ -1613,6 +1991,30 @@ class AssistantTurnWidget(QWidget):
             self.thinking_card.collapse()
         if answer_stats:
             self.stats_lbl.setText(answer_stats)
+
+    def _toggle_tts(self):
+        if self._is_speaking_here and LocalTTSSpeaker.is_speaking():
+            LocalTTSSpeaker.stop()
+            self._is_speaking_here = False
+            self.tts_btn.setText("🔊")
+            return
+        ok, msg = LocalTTSSpeaker.speak(
+            self._answer_text or "",
+            lang=i18n.current_lang,
+            on_done=lambda: QTimer.singleShot(0, self._on_tts_done),
+        )
+        if ok:
+            self._is_speaking_here = True
+            self.tts_btn.setText("⏹")
+        else:
+            self.tts_btn.setToolTip(msg)
+            self.tts_btn.setText("🔇")
+            QTimer.singleShot(2500, lambda: self.tts_btn.setText("🔊"))
+
+    def _on_tts_done(self):
+        self._is_speaking_here = False
+        if hasattr(self, "tts_btn"):
+            self.tts_btn.setText("🔊")
 
     def _copy(self):
         QApplication.clipboard().setText(self._answer_text or "")

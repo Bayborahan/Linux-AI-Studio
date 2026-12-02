@@ -548,7 +548,11 @@ class PhotoControlsMixin:
             return
         self.magic_enhance_btn.setEnabled(False)
         self.status_lbl.setText(i18n.pick("✨ İstem zenginleştiriliyor ve İngilizceye çevriliyor...", "✨ Enhancing prompt..."))
-        self._enh_thread = PromptEnhanceThread(raw, parent=self)
+        cfg = self.model_drawer.collect_config() if hasattr(self, "model_drawer") else {}
+        fam = str(cfg.get("preset_key") or cfg.get("family_label") or "flux")
+        gw_port = self.gateway.port if getattr(self, "gateway", None) else None
+        gw_key = self.gateway.api_key if getattr(self, "gateway", None) else None
+        self._enh_thread = PromptEnhanceThread(raw, model_family=fam, port=gw_port, api_key=gw_key, parent=self)
         self._enh_thread.finished_prompt.connect(lambda ok, res: self._on_prompt_enhanced(field_widget, ok, res))
         self._enh_thread.start()
 

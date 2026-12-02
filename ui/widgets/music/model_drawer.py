@@ -238,7 +238,19 @@ class MusicModelDropdownPanel(QFrame):
             self.timesig_combo.addItem(ts_v, ts_v)
         g2.addWidget(self.timesig_combo, 7, 1)
 
-        g2.setRowStretch(8, 1)
+        self.lm_seed_lbl = QLabel("Beste Seed (LM):")
+        g2.addWidget(self.lm_seed_lbl, 8, 0)
+        self.lm_seed_spin = QSpinBox()
+        self.lm_seed_spin.setRange(-1, 2_000_000_000)
+        self.lm_seed_spin.setValue(-1)
+        self.lm_seed_spin.setSpecialValueText("Ana Seed ile Aynı")
+        self.lm_seed_spin.setToolTip(
+            "Çift Seed Ayrımı: Beste LLM (melodi/yapı) için ayrı seed kilidi.\n"
+            "Beğendiğiniz melodiyi koruyup sadece ses dokusu/miksi yenilemek için Beste Seed'i sabit tutup Ana Seed'i değiştirin."
+        )
+        g2.addWidget(self.lm_seed_spin, 8, 1)
+
+        g2.setRowStretch(9, 1)
         g2.setColumnStretch(1, 1)
         self.tabs.addTab(self._wrap_scroll(t2), "Donanım && Sentez")
 
@@ -251,7 +263,7 @@ class MusicModelDropdownPanel(QFrame):
         self.engine_override_combo.currentIndexChanged.connect(self._on_engine_override_changed)
         for cb in (self.lora_combo, self.batch_combo, self.vram_combo, self.timesig_combo):
             cb.currentIndexChanged.connect(self._emit_cfg_changed)
-        for sp in (self.lora_weight, self.steps_spin):
+        for sp in (self.lora_weight, self.steps_spin, self.lm_seed_spin):
             sp.valueChanged.connect(self._emit_cfg_changed)
 
     def _on_engine_override_changed(self):
@@ -459,6 +471,8 @@ class MusicModelDropdownPanel(QFrame):
             self.lora_weight.setValue(float(cfg["lora_weight"]))
         if "steps" in cfg:
             self.steps_spin.setValue(int(cfg["steps"]))
+        if "lm_seed" in cfg and hasattr(self, "lm_seed_spin"):
+            self.lm_seed_spin.setValue(int(cfg["lm_seed"] if cfg["lm_seed"] is not None else -1))
         self._loading = False
         self.sync_hardware_from_config()
         self._refresh_pkg_card_text()
@@ -506,6 +520,7 @@ class MusicModelDropdownPanel(QFrame):
             "batch_count": int(self.batch_combo.currentData() or 1),
             "vram_profile": self.vram_combo.currentData() or "auto",
             "timesignature": self.timesig_combo.currentData() or "",
+            "lm_seed": self.lm_seed_spin.value() if (hasattr(self, "lm_seed_spin") and self.lm_seed_spin.isEnabled()) else -1,
         }
 
     def summary_pill_text(self) -> str:

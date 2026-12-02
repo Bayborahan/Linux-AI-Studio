@@ -27,6 +27,7 @@ from ui.views.models_view import ModelsView
 from ui.views.server_view import ServerView
 from ui.views.settings_view import SettingsView
 from ui.views.hf_view import HuggingFaceView
+from core.logger import setup_logging, get_logger, install_global_excepthook
 from core.config_manager import ConfigManager
 from core.model_config_store import ModelConfigStore
 from core.model_scanner import ModelScanner
@@ -451,6 +452,9 @@ class LinuxAIStudio(QMainWindow):
 
 
 def main():
+    setup_logging()
+    install_global_excepthook()
+    get_logger("main").info("Linux AI Studio başlatılıyor")
     app = QApplication(sys.argv)
     app.setApplicationName("Linux AI Studio")
     app.setDesktopFileName("linux-ai-studio")

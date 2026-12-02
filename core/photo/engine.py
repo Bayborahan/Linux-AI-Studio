@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import time
 import random
 import shutil
@@ -14,6 +15,121 @@ from PyQt6.QtCore import QObject, pyqtSignal
 from core.config_manager import ConfigManager
 from core.hardware_detector import HardwareDetector
 from core.photo.library import get_photo_output_dir, STYLE_PROMPT_MAP
+from core.logger import get_logger
+
+logger = get_logger("photo.engine")
+
+
+def normalize_lora_stack(lora_path: str = "", lora_weight: float = 0.85, loras: list = None) -> list:
+    """Tekli veya çoklu LoRA listesini geçerli, tekilleştirilmiş [{path, weight}] yığınına çevirir."""
+    stack = []
+    seen = set()
+    for item in (loras or []):
+        if not isinstance(item, dict):
+            continue
+        p = str(item.get("path") or "").strip()
+        if p and os.path.isfile(p) and p not in seen:
+            seen.add(p)
+            stack.append({"path": p, "weight": round(float(item.get("weight", 0.85)), 2)})
+    lp = (lora_path or "").strip()
+    if lp and os.path.isfile(lp) and lp not in seen:
+        seen.add(lp)
+        stack.insert(0, {"path": lp, "weight": round(float(lora_weight), 2)})
+    return stack
+
+
+def prepare_outpaint_canvas(
+    src_path: str,
+    pad_left: int = 0,
+    pad_right: int = 0,
+    pad_top: int = 0,
+    pad_bottom: int = 0,
+    out_dir: Path = None,
+    max_edge: int = 1536,
+) -> tuple:
+    """
+    Outpainting (Tuval Genişletme) için:
+    - Orijinal görseli belirtilen yönlerde genişletir; yeni kenarları yumuşak bulanıklaştırılmış
+      kenar uzantısıyla doldurur (sert siyah kenar çizgisi oluşturmaz).
+    - Genişleyen bölgeyi beyaz (255 = üret), orijinal iç alanı siyah (0 = koru) olacak şekilde
+      maske PNG'si üretir (6px geçiş bindirmesiyle).
+    Dönen değer: (init_png_path, mask_png_path, out_w, out_h)
+    """
+    if not src_path or not os.path.isfile(src_path):
+        raise FileNotFoundError("Outpainting için kaynak görsel bulunamadı.")
+    target_dir = Path(out_dir) if out_dir else Path(tempfile.gettempdir())
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    with Image.open(src_path) as raw_im:
+        orig = raw_im.convert("RGB")
+    ow, oh = orig.size
+
+    pl = max(0, int(pad_left))
+    pr = max(0, int(pad_right))
+    pt = max(0, int(pad_top))
+    pb = max(0, int(pad_bottom))
+    if (pl + pr + pt + pb) <= 0:
+        raise ValueError("En az bir yönde genişletme miktarı > 0 olmalıdır.")
+
+    tot_w = ow + pl + pr
+    tot_h = oh + pt + pb
+
+    # Uzun kenarı max_edge içinde tut ve 64px katına hizala
+    scale = min(1.0, float(max_edge) / float(max(tot_w, tot_h, 1)))
+    final_w = max(256, int(round((tot_w * scale) / 64.0)) * 64)
+    final_h = max(256, int(round((tot_h * scale) / 64.0)) * 64)
+
+    sx = final_w / float(tot_w)
+    sy = final_h / float(tot_h)
+    new_ow = max(64, int(round(ow * sx)))
+    new_oh = max(64, int(round(oh * sy)))
+    off_x = max(0, min(final_w - new_ow, int(round(pl * sx))))
+    off_y = max(0, min(final_h - new_oh, int(round(pt * sy))))
+
+    resized_orig = orig.resize((new_ow, new_oh), Image.Resampling.LANCZOS) if (new_ow, new_oh) != (ow, oh) else orig
+
+    # Kenar uzantılı yumuşak arka plan (difüzyonun ton/ışık devamlılığını kolaylaştırır)
+    bg = resized_orig.resize((final_w, final_h), Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(radius=28))
+    bg.paste(resized_orig, (off_x, off_y))
+
+    # Maske: Beyaz (255) = yeni üretilecek alan, Siyah (0) = orijinal piksel
+    seam = 6
+    mask = Image.new("L", (final_w, final_h), 255)
+    inner_x0 = off_x + (seam if off_x > 0 else 0)
+    inner_y0 = off_y + (seam if off_y > 0 else 0)
+    inner_x1 = off_x + new_ow - (seam if (off_x + new_ow) < final_w else 0)
+    inner_y1 = off_y + new_oh - (seam if (off_y + new_oh) < final_h else 0)
+    if inner_x1 > inner_x0 and inner_y1 > inner_y0:
+        black_box = Image.new("L", (inner_x1 - inner_x0, inner_y1 - inner_y0), 0)
+        mask.paste(black_box, (inner_x0, inner_y0))
+
+    ts = int(time.time() * 1000)
+    init_p = str(target_dir / f"outpaint_init_{ts}.png")
+    mask_p = str(target_dir / f"outpaint_mask_{ts}.png")
+    bg.save(init_p, format="PNG")
+    mask.save(mask_p, format="PNG")
+    return init_p, mask_p, final_w, final_h
+
+
+def _embed_png_recipe(dst: Path, recipe: dict) -> bool:
+    """PNG dosyasına eksiksiz üretim tarifini (prompt, negatif, model, steps, cfg, guidance, seed, sampler, scheduler, loras) gömer."""
+    if not dst or dst.suffix.lower() != ".png" or not dst.is_file():
+        return False
+    try:
+        with Image.open(dst) as im_meta:
+            meta = PngInfo()
+            for k, v in (recipe or {}).items():
+                if v is None or v == "":
+                    continue
+                if isinstance(v, (list, dict)):
+                    meta.add_text(str(k), json.dumps(v, ensure_ascii=False))
+                else:
+                    meta.add_text(str(k), str(v))
+            im_meta.save(dst, format="PNG", pnginfo=meta)
+        return True
+    except Exception as e:
+        logger.debug("PNG tarif metadatası yazılamadı (%s): %s", dst, e)
+        return False
 
 
 
@@ -137,7 +253,7 @@ class PhotoEngineManager(QObject):
         return out_dir / f"{stem}.{ext}"
 
     @staticmethod
-    def _compose_prompt(raw_prompt: str, styles: list, lora_path: str, lora_weight: float) -> str:
+    def _compose_prompt(raw_prompt: str, styles: list, lora_path: str = "", lora_weight: float = 0.85, loras: list = None) -> str:
         parts = []
         if (raw_prompt or "").strip():
             parts.append(raw_prompt.strip())
@@ -145,9 +261,10 @@ class PhotoEngineManager(QObject):
             if st in STYLE_PROMPT_MAP:
                 parts.append(STYLE_PROMPT_MAP[st])
         txt = ", ".join(parts) or "masterpiece, high detail atmospheric landscape"
-        if lora_path and os.path.isfile(lora_path):
-            stem = Path(lora_path).stem
-            txt = f"{txt} <lora:{stem}:{lora_weight:.2f}>"
+        stack = normalize_lora_stack(lora_path=lora_path, lora_weight=lora_weight, loras=loras)
+        for lr in stack:
+            stem = Path(lr["path"]).stem
+            txt = f"{txt} <lora:{stem}:{float(lr['weight']):.2f}>"
         return txt
 
     def _run_process(self, cmd: list, env: dict, cwd: str, preview_file: Path = None) -> tuple:
@@ -251,12 +368,13 @@ class PhotoEngineManager(QObject):
         styles = params.get("styles") or []
         lora_path = (params.get("lora_path") or "").strip()
         lora_weight = float(params.get("lora_weight", 0.85))
+        lora_stack = normalize_lora_stack(lora_path=lora_path, lora_weight=lora_weight, loras=params.get("loras"))
         if not raw_prompt and str(params.get("edit_mode") or "").lower() == "restore":
             raw_prompt = (
                 "high resolution photo restoration, sharp natural details, clean skin texture, "
                 "remove noise, scratches and compression artifacts, preserve exact face, identity and composition"
             )
-        full_prompt = self._compose_prompt(raw_prompt, styles, lora_path, lora_weight)
+        full_prompt = self._compose_prompt(raw_prompt, styles, loras=lora_stack)
 
         width = int(params.get("width") or 1024)
         height = int(params.get("height") or 1024)
@@ -389,6 +507,15 @@ class PhotoEngineManager(QObject):
                             rw, rh = im.size
                     except Exception:
                         pass
+                    _embed_png_recipe(dst_p, {
+                        "prompt": raw_prompt,
+                        "negative_prompt": neg_prompt,
+                        "model": os.path.basename(model_path),
+                        "steps": cmf_steps,
+                        "cfg": f"{cfg_scale:.2f}",
+                        "seed": seed_val + idx_c,
+                        "engine": f"cortiq-{active_backend}",
+                    })
                     self._emit_result(dst_p, raw_prompt, neg_prompt, model_path, rw, rh, cmf_steps, cfg_scale, seed_val + idx_c, elapsed, f"cortiq-{active_backend}")
                 self.stage_changed.emit(5, "Tamamlandı")
                 self.generation_progress.emit(100, f"✓ Görsel üretildi ({elapsed:.1f} sn)")
@@ -461,8 +588,23 @@ class PhotoEngineManager(QObject):
                         cmd.extend(["--llm_vision", llm_vision_path])
                         self.log_received.emit(f"[+] Vision Projektör (--llm_vision): {mm_cands[0].name}")
 
-            if lora_path and os.path.isfile(lora_path):
-                cmd.extend(["--lora-model-dir", str(Path(lora_path).parent)])
+            if lora_stack:
+                unique_dirs = {str(Path(lr["path"]).parent) for lr in lora_stack}
+                if len(unique_dirs) == 1:
+                    cmd.extend(["--lora-model-dir", next(iter(unique_dirs))])
+                else:
+                    lora_stage = work_dir / "loras"
+                    lora_stage.mkdir(parents=True, exist_ok=True)
+                    for lr in lora_stack:
+                        dst_l = lora_stage / Path(lr["path"]).name
+                        if not dst_l.exists():
+                            try:
+                                os.symlink(os.path.abspath(lr["path"]), dst_l)
+                            except OSError:
+                                shutil.copy2(lr["path"], dst_l)
+                    cmd.extend(["--lora-model-dir", str(lora_stage)])
+                lora_summary = ", ".join(f"{Path(lr['path']).stem}:{lr['weight']:.2f}" for lr in lora_stack)
+                self.log_received.emit(f"[+] Aktif LoRA Yığını ({len(lora_stack)}): {lora_summary}")
 
             # Dinamik modül-bazlı cihaz ataması (--backend)
             if active_backend == "cpu":
@@ -655,20 +797,19 @@ class PhotoEngineManager(QObject):
                         rw, rh = im.size
                 except Exception:
                     pass
-                try:
-                    if dst.suffix.lower() == ".png":
-                        with Image.open(dst) as im_meta:
-                            meta = PngInfo()
-                            meta.add_text("prompt", str(raw_prompt or ""))
-                            meta.add_text("negative_prompt", str(neg_prompt or ""))
-                            meta.add_text("model", os.path.basename(model_path))
-                            meta.add_text("steps", str(steps))
-                            meta.add_text("cfg", f"{cfg_scale:.2f}")
-                            meta.add_text("seed", str(seed_val + idx))
-                            meta.add_text("sampler", str(sampler))
-                            im_meta.save(dst, format="PNG", pnginfo=meta)
-                except Exception:
-                    pass
+                _embed_png_recipe(dst, {
+                    "prompt": raw_prompt,
+                    "negative_prompt": neg_prompt,
+                    "model": os.path.basename(model_path),
+                    "steps": steps,
+                    "cfg": f"{cfg_scale:.2f}",
+                    "guidance": f"{guidance:.2f}",
+                    "seed": seed_val + idx,
+                    "sampler": sampler,
+                    "scheduler": scheduler,
+                    "strength": f"{strength:.2f}" if ref_images else "",
+                    "loras": [{"name": Path(lr["path"]).name, "weight": lr["weight"]} for lr in lora_stack] if lora_stack else "",
+                })
                 self._emit_result(dst, raw_prompt, neg_prompt, model_path, rw, rh, steps, cfg_scale, seed_val + idx, elapsed, active_backend)
 
             self.stage_changed.emit(5, "Tamamlandı")

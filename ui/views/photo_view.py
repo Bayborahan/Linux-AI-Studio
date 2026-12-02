@@ -8,7 +8,7 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QTextEdit,
     QLineEdit, QPushButton, QComboBox, QSpinBox, QSlider, QProgressBar,
     QFileDialog, QFrame, QSplitter, QScrollArea, QTabWidget, QMessageBox, QCheckBox,
-    QSizePolicy, QApplication
+    QSizePolicy, QApplication, QMenu
 )
 from PyQt6.QtGui import QPixmap, QIcon
 from PyQt6.QtCore import (
@@ -19,6 +19,7 @@ from core.config_manager import ConfigManager
 from core.model_config_store import ModelConfigStore
 from core.model_scanner import ModelScanner
 from core.photo.library import resolve_photo_ref_capability
+from core.photo.engine import prepare_outpaint_canvas
 from core.photo.prompt_enhancer import PromptEnhanceThread
 from core.photo import (
     PhotoEngineManager,
@@ -477,6 +478,26 @@ class PhotoStudioView(QWidget, PhotoControlsMixin, PhotoCanvasGalleryMixin):
         self.upscale_btn.clicked.connect(self._run_upscale)
         top_bar.addWidget(self.upscale_btn)
 
+        self.outpaint_btn = QPushButton(i18n.pick("Genişlet ▾", "Outpaint ▾"))
+        self.outpaint_btn.setProperty("class", "mini-btn")
+        self.outpaint_btn.setIcon(load_svg_icon("photo_fit.svg", "#c084fc", 14))
+        self.outpaint_btn.setToolTip(i18n.pick(
+            "Outpainting (Tuval Genişletme): Görselin sınırlarını yapay zeka ile doğal biçimde genişlet",
+            "Outpainting (Uncrop): Expand image borders seamlessly with AI"
+        ))
+        self._outpaint_menu = QMenu(self.outpaint_btn)
+        for om_key, tr_lbl, en_lbl in (
+            ("wide", "↔ Yatay Genişlet (+%35 • 16:9)", "↔ Expand Horizontally (+35% • 16:9)"),
+            ("tall", "↕ Dikey Genişlet (+%35 • 9:16)", "↕ Expand Vertically (+35% • 9:16)"),
+            ("all",  "⤢ Her Yönden Genişlet (+%25)",   "⤢ Expand All Sides (+25%)"),
+            ("right", "→ Sağa Genişlet (+%40)",        "→ Expand Right (+40%)"),
+            ("left",  "← Sola Genişlet (+%40)",        "← Expand Left (+40%)"),
+        ):
+            act = self._outpaint_menu.addAction(i18n.pick(tr_lbl, en_lbl))
+            act.triggered.connect(lambda _c, k=om_key: self._run_outpaint(k))
+        self.outpaint_btn.setMenu(self._outpaint_menu)
+        top_bar.addWidget(self.outpaint_btn)
+
         self.remix_btn = QPushButton()
         self.remix_btn.setProperty("class", "music-icon-btn")
         self.remix_btn.setFixedSize(28, 28)
@@ -776,6 +797,8 @@ class PhotoStudioView(QWidget, PhotoControlsMixin, PhotoCanvasGalleryMixin):
         self.stop_btn.setVisible(True)
         self.magic_go_btn.setEnabled(False)
         self.upscale_btn.setEnabled(False)
+        if hasattr(self, "outpaint_btn"):
+            self.outpaint_btn.setEnabled(False)
         self.elapsed_lbl.setText("⏱ 00:00")
         self.elapsed_lbl.setVisible(True)
         self.progress_bar.setProperty("class", "load-progress-bar")
@@ -1009,6 +1032,8 @@ class PhotoStudioView(QWidget, PhotoControlsMixin, PhotoCanvasGalleryMixin):
         self.gen_btn.setVisible(True)
         self.magic_go_btn.setEnabled(True)
         self.upscale_btn.setEnabled(True)
+        if hasattr(self, "outpaint_btn"):
+            self.outpaint_btn.setEnabled(True)
         self.elapsed_lbl.setText(f"⏱ {t_str}")
         self.status_lbl.setText(msg)
 
@@ -1051,7 +1076,7 @@ class PhotoStudioView(QWidget, PhotoControlsMixin, PhotoCanvasGalleryMixin):
         self._last_before_path = canvas_abs
         p_txt = (
             self.magic_edit_input.text().strip()
-            or self.prompt_edit.toPlainText().strip()
+            or self.prompt_text.toPlainText().strip()
             or self._cached_img_meta.get("prompt", "").strip()
             or "high quality detailed photograph, natural lighting"
         )
@@ -1074,4 +1099,72 @@ class PhotoStudioView(QWidget, PhotoControlsMixin, PhotoCanvasGalleryMixin):
         })
         self._begin_busy_ui(f"Varyasyon ({strength_val:.2f})")
         self.status_lbl.setText(f"🎲 Varyasyon üretiliyor (güç={strength_val:.2f}, {ew}×{eh})...")
+        threading.Thread(target=self.engine_mgr.generate_image, args=(cfg,), daemon=True).start()
+
+    def _run_outpaint(self, mode: str):
+        if self._is_generating:
+            return
+        if not self._current_image_path or not os.path.isfile(self._current_image_path):
+            self.status_lbl.setText(i18n.pick("⚠ Genişletmek için önce tuvalde bir görsel olmalı.", "⚠ Need an image on canvas first."))
+            return
+        cfg = self.model_drawer.collect_config()
+        if not cfg.get("model_path"):
+            self.model_pill_btn.setChecked(True)
+            self.status_lbl.setText(i18n.pick("⚠ Önce sağ panelden bir görsel modeli seçin.", "⚠ Select a model first."))
+            return
+        if not self._check_missing_before_run(cfg):
+            return
+
+        orig_w = self._orig_pil.width if self._orig_pil else self.w_spin.value()
+        orig_h = self._orig_pil.height if self._orig_pil else self.h_spin.value()
+        pl = pr = pt = pb = 0
+        if mode == "wide":
+            pl = pr = max(64, int(orig_w * 0.35))
+        elif mode == "tall":
+            pt = pb = max(64, int(orig_h * 0.35))
+        elif mode == "right":
+            pr = max(64, int(orig_w * 0.40))
+        elif mode == "left":
+            pl = max(64, int(orig_w * 0.40))
+        else:
+            pl = pr = max(64, int(orig_w * 0.25))
+            pt = pb = max(64, int(orig_h * 0.25))
+
+        tmp_dir = Path(os.path.expanduser("~/.config/linux_ai_studio/tmp_masks"))
+        try:
+            init_p, mask_p, ow, oh = prepare_outpaint_canvas(
+                self._current_image_path,
+                pad_left=pl, pad_right=pr, pad_top=pt, pad_bottom=pb,
+                out_dir=tmp_dir,
+            )
+        except Exception as e:
+            self.status_lbl.setText(f"⚠ Outpaint hazırlık hatası: {e}")
+            return
+
+        self._last_before_path = os.path.abspath(self._current_image_path)
+        p_txt = (
+            self.magic_edit_input.text().strip()
+            or self.prompt_text.toPlainText().strip()
+            or self._cached_img_meta.get("prompt", "").strip()
+            or "seamless natural extension of the scene, matching lighting, colors, perspective and photographic detail"
+        )
+        cfg.update({
+            "prompt": p_txt,
+            "negative_prompt": self.neg_edit.text().strip(),
+            "styles": [],
+            "ref_image": init_p,
+            "ref_images": [init_p],
+            "ref_mode": "init_img",
+            "edit_mode": "outpaint",
+            "strength": 0.82,
+            "mask_path": mask_p,
+            "mask_feather": 16,
+            "width": ow,
+            "height": oh,
+            "batch_count": 1,
+            "output_format": self._out_format,
+            "filename_mode": self._filename_mode,
+        })
+        self._begin_busy_ui("Outpaint")
+        self.status_lbl.setText(i18n.pick(f"⤢ Tuval genişletiliyor (Outpaint • {ow}×{oh})...", f"⤢ Outpainting canvas ({ow}×{oh})..."))
         threading.Thread(target=self.engine_mgr.generate_image, args=(cfg,), daemon=True).start()

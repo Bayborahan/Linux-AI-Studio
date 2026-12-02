@@ -12,6 +12,8 @@ from core.hardware_detector import HardwareDetector
 from core.music.audio_utils import (
     get_music_output_dir,
     eliminate_mid_track_silent_gaps,
+    inspect_audio_quality,
+    prepare_reference_audio,
 )
 from core.music.prompt_adapter import compile_prompt_for_engine
 
@@ -22,6 +24,8 @@ class AceStepRunnerMixin:
         batch_count = max(1, min(4, int(params.get("batch_count", 1))))
         base_seed = int(params.get("seed", -1))
         seed_val = base_seed if base_seed >= 0 else random.randint(1, 2_000_000_000)
+        raw_lm_seed = int(params.get("lm_seed", -1))
+        lm_seed_val = raw_lm_seed if raw_lm_seed >= 0 else seed_val
 
         duration = int(comp.get("duration") or 0)
         steps = int(params.get("steps") or 8)
@@ -54,7 +58,7 @@ class AceStepRunnerMixin:
             "vocal_language": comp.get("vocal_language", ""),
             "use_cot_caption": bool(comp.get("use_cot_caption", False)),
             "seed": seed_val,
-            "lm_seed": seed_val,
+            "lm_seed": lm_seed_val,
             "inference_steps": steps,
             "guidance_scale": guidance_scale,
             "shift": shift_val,
@@ -186,7 +190,12 @@ class AceStepRunnerMixin:
             if lora_path and os.path.isfile(lora_path):
                 synth_cmd.extend(["--adapters", str(Path(lora_path).parent)])
             if has_ref:
-                synth_cmd.extend(["--src-audio" if ref_mode in ("cover", "extend", "repaint") else "--ref-audio", ref_audio])
+                eff_ref = ref_audio
+                if ref_mode in ("cover", "style"):
+                    eff_ref = prepare_reference_audio(ref_audio, work_dir, trim_silence=True, normalize_lufs=True)
+                    if eff_ref != ref_audio:
+                        self.log_received.emit("[✓] Referans ses -14 LUFS normalize edildi ve sessiz başlangıç kırpıldı.")
+                synth_cmd.extend(["--src-audio" if ref_mode in ("cover", "extend", "repaint") else "--ref-audio", eff_ref])
             synth_help = self._get_help_text(synth_bin)
             dit_vram_gb = 0.0
             if dit_gpu.startswith("gpu_"):
@@ -233,6 +242,16 @@ class AceStepRunnerMixin:
             for idx, src_f in enumerate(produced_files):
                 if eliminate_mid_track_silent_gaps(str(src_f), max_silence_sec=2.8, silence_db=-54.0, crossfade_sec=0.30):
                     self.log_received.emit("[✓] DSP: Parça ortasındaki >2.8 sn ölü dijital sessizlik otomatik temizlendi.")
+                qa = inspect_audio_quality(str(src_f))
+                if not qa["ok"]:
+                    self.log_received.emit(
+                        f"[!] Ses Kalite Uyarısı ({src_f.name}): durum={qa['issue']} "
+                        f"(RMS={qa['rms']:.4f}, Peak={qa['peak']:.3f}, Clip=%{qa['clip_ratio']*100:.1f})"
+                    )
+                else:
+                    self.log_received.emit(
+                        f"[✓] Ses QA ({src_f.name}): RMS={qa['rms']:.3f} • Peak={qa['peak']:.3f} • Süre={qa['duration_sec']}s"
+                    )
                 dst_path = out_dir / f"{slug}_{ts}_v{idx + 1}{src_f.suffix.lower()}"
                 shutil.move(str(src_f), str(dst_path))
                 self._emit_track_record(dst_path, params, "ace_step", active_backend, seed_val + idx, steps, elapsed, idx, len(produced_files), duration or 30)

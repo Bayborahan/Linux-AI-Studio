@@ -285,7 +285,27 @@ class MusicStudioView(QWidget, MusicComposerMixin, MusicPlaybackMixin):
         self.lyrics_text = QTextEdit()
         self.lyrics_text.setFixedHeight(105)
         self.lyrics_text.setPlaceholderText("Şarkı sözlerini veya bölüm yapısını ([Intro], [Chorus]...) buraya yazabilirsiniz...")
+        self.lyrics_text.textChanged.connect(self._update_music_consistency_hint)
+        self.prompt_text.textChanged.connect(self._update_music_consistency_hint)
         c.addWidget(self.lyrics_text)
+
+        self.lyrics_fit_bar = QFrame()
+        self.lyrics_fit_bar.setProperty("class", "bundle-file-row")
+        self.lyrics_fit_bar.setVisible(False)
+        lf_l = QHBoxLayout(self.lyrics_fit_bar)
+        lf_l.setContentsMargins(7, 4, 6, 4)
+        lf_l.setSpacing(6)
+        self.lyrics_fit_lbl = QLabel("")
+        self.lyrics_fit_lbl.setProperty("role", "model-meta")
+        self.lyrics_fit_lbl.setWordWrap(True)
+        self.apply_rec_dur_btn = QPushButton("Süreyi Uygula")
+        self.apply_rec_dur_btn.setProperty("class", "mini-btn")
+        self.apply_rec_dur_btn.setVisible(False)
+        self.apply_rec_dur_btn.clicked.connect(self._apply_recommended_duration)
+        lf_l.addWidget(self.lyrics_fit_lbl, 1)
+        lf_l.addWidget(self.apply_rec_dur_btn)
+        c.addWidget(self.lyrics_fit_bar)
+        self._last_recommended_dur = 0
 
         # 4. Referans Ses / Cover & Referans Modu
         ref_row = QHBoxLayout()
@@ -352,6 +372,7 @@ class MusicStudioView(QWidget, MusicComposerMixin, MusicPlaybackMixin):
         self.dur_lbl.setProperty("role", "model-meta")
         self.dur_combo = QComboBox()
         self.dur_combo.currentIndexChanged.connect(self._save_current_music_cfg)
+        self.dur_combo.currentIndexChanged.connect(self._update_music_consistency_hint)
 
         self.seed_lbl = QLabel("Seed:")
         self.seed_lbl.setProperty("role", "model-meta")
@@ -380,6 +401,7 @@ class MusicStudioView(QWidget, MusicComposerMixin, MusicPlaybackMixin):
         self.bpm_spin.setSpecialValueText("Otomatik")
         self.bpm_spin.setSuffix(" BPM")
         self.bpm_spin.valueChanged.connect(self._save_current_music_cfg)
+        self.bpm_spin.valueChanged.connect(self._update_music_consistency_hint)
 
         self.key_lbl = QLabel("Müzikal Ton:")
         self.key_lbl.setProperty("role", "model-meta")

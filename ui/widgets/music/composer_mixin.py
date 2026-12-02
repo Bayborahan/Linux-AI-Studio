@@ -9,7 +9,12 @@ from PyQt6.QtCore import (
 from core.model_scanner import ModelScanner
 from core.music_engine import MusicAIPromptWorker
 from core.i18n import i18n
-from core.music.prompt_adapter import ENGINE_CAPABILITIES, describe_engine_params
+from core.music.prompt_adapter import (
+    ENGINE_CAPABILITIES,
+    describe_engine_params,
+    analyze_lyrics_duration_fit,
+    detect_prompt_conflicts,
+)
 from core.music.library import ENGINE_SPEC_META
 from ui.widgets.music.analyzer_dialog import MusicAudioAnalyzerDialog
 
@@ -54,6 +59,7 @@ class MusicComposerMixin:
         else:
             ph = i18n.tr("music.lyrics_placeholder", "Şarkı sözlerini veya bölüm yapısını ([Intro], [Verse], [Chorus]...) buraya yazabilirsiniz...")
         self.lyrics_text.setPlaceholderText(ph)
+        self._update_music_consistency_hint()
         self._save_current_music_cfg()
 
     def _pick_ref_audio(self):
@@ -324,6 +330,72 @@ class MusicComposerMixin:
             self.model_panel.timesig_combo.setEnabled(ts_en)
             if hasattr(self.model_panel, "timesig_lbl"):
                 self.model_panel.timesig_lbl.setEnabled(ts_en)
+
+        # Çift Seed (Beste LM Seed): ACE-Step 1.5, YuE 2 ve MiniMax 3 destekler
+        if hasattr(self.model_panel, "lm_seed_spin"):
+            lms_en = eng in ("ace_step", "yue2", "minimax_music")
+            self.model_panel.lm_seed_spin.setEnabled(lms_en)
+            if hasattr(self.model_panel, "lm_seed_lbl"):
+                self.model_panel.lm_seed_lbl.setEnabled(lms_en)
+
+        self._update_music_consistency_hint()
+
+    def _update_music_consistency_hint(self):
+        """Söz-süre yoğunluğu ve prompt/BPM/vokal çelişkilerini sol panelde canlı gösterir."""
+        if not hasattr(self, "lyrics_fit_bar") or not hasattr(self, "model_panel"):
+            return
+        prompt = self.prompt_text.toPlainText().strip() if hasattr(self, "prompt_text") else ""
+        lyrics = self.lyrics_text.toPlainText().strip() if hasattr(self, "lyrics_text") else ""
+        dur = int(self.dur_combo.currentData() or 0) if hasattr(self, "dur_combo") else 0
+        bpm = int(self.bpm_spin.value()) if (hasattr(self, "bpm_spin") and self.bpm_spin.isEnabled()) else 0
+        vmode = self.vocal_combo.currentData() or "auto" if hasattr(self, "vocal_combo") else "auto"
+        eng = self.model_panel.collect_config().get("engine_type", "ace_step")
+
+        fit = analyze_lyrics_duration_fit(prompt, lyrics, target_dur=dur, bpm=bpm, vocal_mode=vmode, engine_key=eng)
+        conflicts = detect_prompt_conflicts(prompt, lyrics, bpm=bpm, vocal_mode=vmode, target_dur=dur, engine_key=eng)
+        self._last_recommended_dur = int(fit.get("recommended_sec") or 0)
+
+        # Yalnızca söz veya çelişki varken göster
+        non_dur_conflicts = [c for c in conflicts if not c["code"].startswith("duration_")]
+        msgs = []
+        if non_dur_conflicts:
+            msgs.append("⚠ " + i18n.pick(non_dur_conflicts[0]["tr"], non_dur_conflicts[0]["en"]))
+        if fit["status"] != "empty":
+            s_txt = i18n.pick(fit["summary_tr"], fit["summary_en"])
+            if s_txt:
+                msgs.append(s_txt)
+
+        if not msgs:
+            self.lyrics_fit_bar.setVisible(False)
+            return
+
+        self.lyrics_fit_lbl.setText("  •  ".join(msgs))
+        has_warn = any(c["severity"] == "warn" for c in conflicts) or fit["status"] == "tight"
+        self.lyrics_fit_lbl.setStyleSheet("color: #f59e0b; font-weight: 600;" if has_warn else "")
+        show_apply = (self._last_recommended_dur > 0) and (fit["status"] in ("tight", "loose") or (dur == 0 and fit["word_count"] >= 20))
+        self.apply_rec_dur_btn.setVisible(show_apply)
+        if show_apply:
+            self.apply_rec_dur_btn.setText(i18n.pick(f"{self._last_recommended_dur} sn Uygula", f"Set {self._last_recommended_dur}s"))
+        self.lyrics_fit_bar.setVisible(True)
+
+    def _apply_recommended_duration(self):
+        rec = int(getattr(self, "_last_recommended_dur", 0) or 0)
+        if rec <= 0 or not hasattr(self, "dur_combo"):
+            return
+        best_idx = -1
+        best_diff = 10 ** 9
+        for i in range(self.dur_combo.count()):
+            val = int(self.dur_combo.itemData(i) or 0)
+            if val <= 0:
+                continue
+            d = abs(val - rec)
+            if d < best_diff:
+                best_diff = d
+                best_idx = i
+        if best_idx >= 0:
+            self.dur_combo.setCurrentIndex(best_idx)
+            chosen = int(self.dur_combo.itemData(best_idx) or 0)
+            self.status_lbl.setText(i18n.pick(f"✓ Hedef süre söz yoğunluğuna göre {chosen} sn olarak ayarlandı.", f"✓ Target duration set to {chosen}s."))
 
     def _apply_creative_controls(self, cfg: dict):
         if not cfg or not hasattr(self, "dur_combo"):

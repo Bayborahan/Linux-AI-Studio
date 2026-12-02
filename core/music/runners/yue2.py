@@ -12,6 +12,8 @@ from core.hardware_detector import HardwareDetector
 from core.music.audio_utils import (
     get_music_output_dir,
     eliminate_mid_track_silent_gaps,
+    inspect_audio_quality,
+    prepare_reference_audio,
 )
 from core.music.prompt_adapter import compile_prompt_for_engine
 
@@ -29,6 +31,8 @@ class Yue2RunnerMixin:
         batch_count = max(1, min(4, int(params.get("batch_count", 1))))
         base_seed = int(params.get("seed", -1))
         seed_val = base_seed if base_seed >= 0 else random.randint(1, 2_000_000_000)
+        raw_lm_seed = int(params.get("lm_seed", -1))
+        lm_seed_val = raw_lm_seed if raw_lm_seed >= 0 else seed_val
         duration = comp["duration"]
         steps = int(params.get("steps") or 24)
         dit_dev = self._resolve_device_arg(active_backend, params.get("dit_gpu", "auto"))
@@ -47,12 +51,15 @@ class Yue2RunnerMixin:
 
             # Referans Ses -> Cover (yue-transcribe -> --score) veya Stil/Devam (yue-tokenize -> --tokens)
             if ref_audio and os.path.isfile(ref_audio):
+                eff_ref = prepare_reference_audio(ref_audio, work_dir, trim_silence=True, normalize_lufs=True)
+                if eff_ref != ref_audio:
+                    self.log_received.emit("[✓] YuE 2 referans ses -14 LUFS normalize edildi.")
                 if ref_mode == "cover":
                     tr_bin = synth_bin.parent / "yue-transcribe"
                     ss_cands = sorted(src_folder.glob("*SheetSage*.gguf"), key=lambda x: x.stat().st_size)
                     if tr_bin.is_file() and ss_cands:
                         out_abc = work_dir / "ref_score.abc"
-                        tr_cmd = [str(tr_bin), "--model", str(ss_cands[0]), "--audio", ref_audio, "--out", str(out_abc)]
+                        tr_cmd = [str(tr_bin), "--model", str(ss_cands[0]), "--audio", eff_ref, "--out", str(out_abc)]
                         if dit_dev:
                             tr_cmd.extend(["--device", dit_dev])
                         self.log_received.emit(f"[+] YuE 2 Cover: Referans sesten nota çıkarılıyor ({ss_cands[0].name})...")
@@ -64,7 +71,7 @@ class Yue2RunnerMixin:
                     tk_cands = sorted(src_folder.glob("*tokenizer*.gguf"), key=lambda x: x.stat().st_size)
                     if tk_bin.is_file() and tk_cands:
                         out_csv = work_dir / "ref_codes.csv"
-                        tk_cmd = [str(tk_bin), "--model", str(tk_cands[0]), "--audio", ref_audio, "--out", str(out_csv)]
+                        tk_cmd = [str(tk_bin), "--model", str(tk_cands[0]), "--audio", eff_ref, "--out", str(out_csv)]
                         if dit_dev:
                             tk_cmd.extend(["--device", dit_dev])
                         self.log_received.emit(f"[+] YuE 2 Stil/Devam: Referans ses tokenize ediliyor ({tk_cands[0].name})...")
@@ -83,7 +90,7 @@ class Yue2RunnerMixin:
                 "lyrics": comp["lyrics"],
                 "cot": "melody" if ref_score_path else "full",
                 "output_format": yue_fmt,
-                "lm_seed": seed_val,
+                "lm_seed": lm_seed_val,
                 "seed": seed_val,
                 "steps": steps,
                 "lm_batch_size": batch_count,
@@ -111,7 +118,7 @@ class Yue2RunnerMixin:
                 "--request", str(req_json),
                 "--out", str(out_audio),
                 "--steps", str(steps),
-                "--lm-seed", str(seed_val),
+                "--lm-seed", str(lm_seed_val),
                 "--seed", str(seed_val),
             ])
             if duration > 0:
@@ -155,6 +162,11 @@ class Yue2RunnerMixin:
             ts = int(time.time())
             slug = re.sub(r"[^a-zA-Z0-9]+", "_", (params.get("prompt") or "yue2")[:26]).strip("_") or "yue2"
             for idx, src_f in enumerate(produced):
+                qa = inspect_audio_quality(str(src_f))
+                if not qa["ok"]:
+                    self.log_received.emit(f"[!] YuE 2 Ses QA Uyarısı ({src_f.name}): {qa['issue']} (RMS={qa['rms']:.4f})")
+                else:
+                    self.log_received.emit(f"[✓] YuE 2 Ses QA ({src_f.name}): RMS={qa['rms']:.3f} • Peak={qa['peak']:.3f}")
                 dst = out_dir / f"{slug}_{ts}_v{idx + 1}{src_f.suffix.lower()}"
                 shutil.move(str(src_f), str(dst))
                 self._emit_track_record(dst, params, "yue2", active_backend, seed_val + idx, steps, elapsed, idx, len(produced), duration or 60)

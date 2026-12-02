@@ -1,3 +1,4 @@
+import hmac
 import json
 import time
 import threading
@@ -6,6 +7,46 @@ from urllib.parse import urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import requests
 from PyQt6.QtCore import QObject, pyqtSignal
+from core.logger import get_logger
+
+logger = get_logger("api_gateway")
+
+_LOCAL_CORS_HOSTS = {"localhost", "127.0.0.1", "::1"}
+DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MB (multimodal görsel base64 dahil)
+
+
+def is_allowed_cors_origin(origin: str, expose_lan: bool) -> str:
+    """
+    CORS politikası:
+    - LAN açıkken tüm origin'lere '*' verilir.
+    - Yalnızca yerel modda (expose_lan=False) dış web sitelerinin tarayıcı üzerinden
+      127.0.0.1 yerel LLM'ye erişmesini engellemek için sadece localhost/127.0.0.1/::1/null kabul edilir.
+    """
+    if expose_lan:
+        return "*"
+    orig = (origin or "").strip()
+    if not orig:
+        return ""
+    if orig.lower() == "null":
+        return "null"
+    try:
+        parsed = urlparse(orig)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme in ("http", "https") and host in _LOCAL_CORS_HOSTS:
+            return orig
+    except Exception:
+        return ""
+    return ""
+
+
+def verify_bearer_token(auth_header: str, expected_api_key: str) -> bool:
+    """Zamanlama saldırısına dayanıklı (hmac.compare_digest) Bearer token doğrulaması."""
+    key = (expected_api_key or "").strip()
+    if not key:
+        return True
+    provided = (auth_header or "").strip()
+    expected = f"Bearer {key}"
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
 class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
@@ -22,12 +63,13 @@ class APIGatewayServer(QObject):
     log_received = pyqtSignal(str)
     status_changed = pyqtSignal(bool, str, int)
 
-    def __init__(self, llm_engine, port: int = 8080, expose_lan: bool = False, api_key: str = "", parent=None):
+    def __init__(self, llm_engine, port: int = 8080, expose_lan: bool = False, api_key: str = "", max_body_bytes: int = DEFAULT_MAX_BODY_BYTES, parent=None):
         super().__init__(parent)
         self.llm_engine = llm_engine
         self.port = int(port)
         self.expose_lan = bool(expose_lan)
         self.api_key = (api_key or "").strip()
+        self.max_body_bytes = max(1024, int(max_body_bytes))
         self._httpd = None
         self._thread = None
         self._lock = threading.Lock()
@@ -51,14 +93,16 @@ class APIGatewayServer(QObject):
                     return self.client_address[0] if self.client_address else "?"
 
                 def _cors(self):
-                    self.send_header("Access-Control-Allow-Origin", "*")
-                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                    self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, *")
+                    allowed = is_allowed_cors_origin(self.headers.get("Origin", ""), gateway.expose_lan)
+                    if allowed:
+                        self.send_header("Access-Control-Allow-Origin", allowed)
+                        if allowed != "*":
+                            self.send_header("Vary", "Origin")
+                        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
 
                 def _check_auth(self) -> bool:
-                    if not gateway.api_key:
-                        return True
-                    if self.headers.get("Authorization", "") == f"Bearer {gateway.api_key}":
+                    if verify_bearer_token(self.headers.get("Authorization", ""), gateway.api_key):
                         return True
                     self._send_json(401, {"error": {"message": "Unauthorized: invalid API key"}})
                     gateway.log_received.emit(f"[401] {self._client_ip()} {self.command} {self.path} -> Yetkisiz API anahtarı")
@@ -134,7 +178,18 @@ class APIGatewayServer(QObject):
                 def do_POST(self):
                     if not self._check_auth():
                         return
-                    content_len = int(self.headers.get("Content-Length", "0") or 0)
+                    raw_cl = self.headers.get("Content-Length", "0")
+                    try:
+                        content_len = int(raw_cl or 0)
+                        if content_len < 0:
+                            raise ValueError("negative Content-Length")
+                    except ValueError:
+                        self._send_json(400, {"error": {"message": "Invalid Content-Length header"}})
+                        return
+                    if content_len > gateway.max_body_bytes:
+                        self._send_json(413, {"error": {"message": f"Payload too large (max {gateway.max_body_bytes} bytes)"}})
+                        gateway.log_received.emit(f"[413] {self._client_ip()} POST {self.path} -> Gövde boyutu sınırı aşıldı ({content_len} B)")
+                        return
                     body = self.rfile.read(content_len) if content_len > 0 else b""
                     path = urlparse(self.path).path.rstrip("/").lower()
 
@@ -180,36 +235,40 @@ class APIGatewayServer(QObject):
                         self._cors()
                         self.end_headers()
                         try:
-                            up_sess = requests.Session(); up_sess.trust_env = False
-                            with up_sess.post(upstream_url, json=oai_pl, stream=True, timeout=600) as r:
-                                for raw in r.iter_lines(chunk_size=1):
-                                    if not raw:
-                                        continue
-                                    ln = raw.decode("utf-8", errors="ignore").strip()
-                                    if ln.startswith("data:"):
-                                        ds = ln[5:].strip()
-                                        if ds == "[DONE]":
-                                            break
-                                        try:
-                                            delta = (json.loads(ds).get("choices") or [{}])[0].get("delta", {}).get("content", "")
-                                            if delta:
-                                                obj = {"model": raw_model, "created_at": iso_now, "response": delta, "done": False} if path == "/api/generate" else {"model": raw_model, "created_at": iso_now, "message": {"role": "assistant", "content": delta}, "done": False}
-                                                self._write_chunk((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
-                                        except Exception:
-                                            pass
+                            with requests.Session() as up_sess:
+                                up_sess.trust_env = False
+                                with up_sess.post(upstream_url, json=oai_pl, stream=True, timeout=600) as r:
+                                    for raw in r.iter_lines(chunk_size=1):
+                                        if not raw:
+                                            continue
+                                        ln = raw.decode("utf-8", errors="ignore").strip()
+                                        if ln.startswith("data:"):
+                                            ds = ln[5:].strip()
+                                            if ds == "[DONE]":
+                                                break
+                                            try:
+                                                delta = (json.loads(ds).get("choices") or [{}])[0].get("delta", {}).get("content", "")
+                                                if delta:
+                                                    obj = {"model": raw_model, "created_at": iso_now, "response": delta, "done": False} if path == "/api/generate" else {"model": raw_model, "created_at": iso_now, "message": {"role": "assistant", "content": delta}, "done": False}
+                                                    self._write_chunk((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+                                            except Exception as e:
+                                                logger.debug("Ollama stream chunk ayrıştırma hatası: %s", e)
                             done_obj = {"model": raw_model, "created_at": iso_now, "response": "", "done": True} if path == "/api/generate" else {"model": raw_model, "created_at": iso_now, "message": {"role": "assistant", "content": ""}, "done": True}
                             self._write_chunk((json.dumps(done_obj, ensure_ascii=False) + "\n").encode("utf-8"))
                             self.wfile.write(b"0\r\n\r\n")
                             self.wfile.flush()
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            logger.warning("Ollama stream akışı hatası: %s", e)
                     else:
                         try:
-                            r = requests.post(upstream_url, json=oai_pl, timeout=600)
-                            content = (r.json().get("choices") or [{}])[0].get("message", {}).get("content", "")
+                            with requests.Session() as up_sess:
+                                up_sess.trust_env = False
+                                r = up_sess.post(upstream_url, json=oai_pl, timeout=600)
+                                content = (r.json().get("choices") or [{}])[0].get("message", {}).get("content", "")
                             out = {"model": raw_model, "created_at": iso_now, "response": content, "done": True} if path == "/api/generate" else {"model": raw_model, "created_at": iso_now, "message": {"role": "assistant", "content": content}, "done": True}
                             self._send_json(200, out)
                         except Exception as e:
+                            logger.warning("Ollama non-stream hatası: %s", e)
                             self._send_json(500, {"error": str(e)})
 
                 def _proxy_upstream(self, method: str, body: bytes):
@@ -233,70 +292,72 @@ class APIGatewayServer(QObject):
                         gateway.llm_engine.state_changed.emit("active")
 
                     try:
-                        up_sess = requests.Session(); up_sess.trust_env = False
-                        with up_sess.request(method=method, url=backend_url, headers=fwd_headers, data=body, stream=True, timeout=600) as upstream:
-                            ctype = upstream.headers.get("Content-Type", "application/json")
-                            is_stream = "text/event-stream" in ctype.lower()
+                        with requests.Session() as up_sess:
+                            up_sess.trust_env = False
+                            with up_sess.request(method=method, url=backend_url, headers=fwd_headers, data=body, stream=True, timeout=600) as upstream:
+                                ctype = upstream.headers.get("Content-Type", "application/json")
+                                is_stream = "text/event-stream" in ctype.lower()
 
-                            if is_stream:
-                                self.send_response(upstream.status_code)
-                                self.send_header("Content-Type", ctype)
-                                self.send_header("Cache-Control", "no-cache")
-                                self.send_header("Transfer-Encoding", "chunked")
-                                self.send_header("Connection", "close")
-                                self._cors()
-                                self.end_headers()
-                                no_slots = is_remote and (not getattr(gateway.llm_engine.slots_poller, "_active", False))
-                                tok_est = 0
-                                t_tok0 = None
-                                last_m = 0.0
-                                for chunk in upstream.iter_content(chunk_size=None):
-                                    if chunk:
-                                        if b"tool_calls" in chunk or b"<tool_call>" in chunk:
-                                            gateway.llm_engine.set_tool_active(True, "tool")
-                                        if no_slots:
-                                            n_ev = chunk.count(b"data:")
-                                            if n_ev > 0:
-                                                now_m = time.monotonic()
-                                                if t_tok0 is None:
-                                                    t_tok0 = now_m
-                                                tok_est += n_ev
-                                                if (now_m - last_m) >= 0.25:
-                                                    last_m = now_m
-                                                    tps_r = tok_est / max(now_m - t_tok0, 0.05)
-                                                    gateway.llm_engine.update_metrics(
-                                                        speed_tps=round(tps_r, 1),
-                                                        prompt_pct=100,
-                                                        tokens=tok_est,
-                                                        ctx_used=tok_est,
-                                                        ctx_total=gateway.llm_engine.ctx_size
-                                                    )
-                                        self._write_chunk(chunk)
-                                self.wfile.write(b"0\r\n\r\n")
-                                self.wfile.flush()
-                            else:
-                                content = upstream.content
-                                self.send_response(upstream.status_code)
-                                self.send_header("Content-Type", ctype)
-                                self.send_header("Content-Length", str(len(content)))
-                                self.send_header("Connection", "close")
-                                self._cors()
-                                self.end_headers()
-                                self.wfile.write(content)
-                                self.wfile.flush()
-                                if upstream.status_code >= 400:
-                                    gateway.log_received.emit(f"[HATA {upstream.status_code}] {content.decode('utf-8', errors='ignore')[:220]}")
+                                if is_stream:
+                                    self.send_response(upstream.status_code)
+                                    self.send_header("Content-Type", ctype)
+                                    self.send_header("Cache-Control", "no-cache")
+                                    self.send_header("Transfer-Encoding", "chunked")
+                                    self.send_header("Connection", "close")
+                                    self._cors()
+                                    self.end_headers()
+                                    no_slots = is_remote and (not getattr(gateway.llm_engine.slots_poller, "_active", False))
+                                    tok_est = 0
+                                    t_tok0 = None
+                                    last_m = 0.0
+                                    for chunk in upstream.iter_content(chunk_size=None):
+                                        if chunk:
+                                            if b"tool_calls" in chunk or b"<tool_call>" in chunk:
+                                                gateway.llm_engine.set_tool_active(True, "tool")
+                                            if no_slots:
+                                                n_ev = chunk.count(b"data:")
+                                                if n_ev > 0:
+                                                    now_m = time.monotonic()
+                                                    if t_tok0 is None:
+                                                        t_tok0 = now_m
+                                                    tok_est += n_ev
+                                                    if (now_m - last_m) >= 0.25:
+                                                        last_m = now_m
+                                                        tps_r = tok_est / max(now_m - t_tok0, 0.05)
+                                                        gateway.llm_engine.update_metrics(
+                                                            speed_tps=round(tps_r, 1),
+                                                            prompt_pct=100,
+                                                            tokens=tok_est,
+                                                            ctx_used=tok_est,
+                                                            ctx_total=gateway.llm_engine.ctx_size
+                                                        )
+                                            self._write_chunk(chunk)
+                                    self.wfile.write(b"0\r\n\r\n")
+                                    self.wfile.flush()
+                                else:
+                                    content = upstream.content
+                                    self.send_response(upstream.status_code)
+                                    self.send_header("Content-Type", ctype)
+                                    self.send_header("Content-Length", str(len(content)))
+                                    self.send_header("Connection", "close")
+                                    self._cors()
+                                    self.end_headers()
+                                    self.wfile.write(content)
+                                    self.wfile.flush()
+                                    if upstream.status_code >= 400:
+                                        gateway.log_received.emit(f"[HATA {upstream.status_code}] {content.decode('utf-8', errors='ignore')[:220]}")
 
-                            dt = time.monotonic() - t0
-                            gateway.log_received.emit(f"[{upstream.status_code}] {client_label} {method} {path} ({dt:.2f}s)")
+                                dt = time.monotonic() - t0
+                                gateway.log_received.emit(f"[{upstream.status_code}] {client_label} {method} {path} ({dt:.2f}s)")
                     except (BrokenPipeError, ConnectionResetError):
                         gateway.log_received.emit(f"[i] {client_label} bağlantıyı kapattı.")
                     except Exception as e:
+                        logger.warning("API proxy hatası (%s %s): %s", method, path, e)
                         gateway.log_received.emit(f"[HATA] {client_label} {method} {path} -> {e}")
                         try:
                             self._send_json(502, {"error": {"message": str(e)}})
-                        except Exception:
-                            pass
+                        except Exception as send_err:
+                            logger.debug("502 yanıtı gönderilemedi: %s", send_err)
                     finally:
                         if is_remote and gateway.llm_engine.is_running():
                             gateway.llm_engine.update_metrics(client_status="İstek Bekleniyor...")
@@ -304,13 +365,17 @@ class APIGatewayServer(QObject):
 
             try:
                 self._httpd = _ReusableThreadingHTTPServer((host, self.port), GatewayHandler)
+                bound_port = self._httpd.server_port
+                if self.port == 0:
+                    self.port = bound_port
                 self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
                 self._thread.start()
                 lan_ip = self.llm_engine.get_local_ip()
-                shown = f"{lan_ip}:{self.port}" if self.expose_lan else f"127.0.0.1:{self.port}"
+                shown = f"{lan_ip}:{bound_port}" if self.expose_lan else f"127.0.0.1:{bound_port}"
                 self.log_received.emit(f"[✓] Hibrit API Sunucusu (OpenAI + Ollama) aktif -> http://{shown}/v1")
-                self.status_changed.emit(True, host, self.port)
+                self.status_changed.emit(True, host, bound_port)
             except Exception as e:
+                logger.error("API Sunucusu %s:%s başlatılamadı: %s", host, self.port, e)
                 self._httpd = None
                 self.log_received.emit(f"[HATA] API Sunucusu {host}:{self.port} başlatılamadı: {e}")
                 self.status_changed.emit(False, host, self.port)

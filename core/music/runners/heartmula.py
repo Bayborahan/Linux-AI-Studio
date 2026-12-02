@@ -12,6 +12,7 @@ from core.hardware_detector import HardwareDetector
 from core.music.audio_utils import (
     get_music_output_dir,
     eliminate_mid_track_silent_gaps,
+    inspect_audio_quality,
 )
 from core.music.prompt_adapter import compile_prompt_for_engine
 
@@ -141,6 +142,11 @@ class HeartMuLaRunnerMixin:
                     self.generation_finished.emit(False, f"{family} hatası (kod {rc}): {detail}")
                     return
 
+            qa = inspect_audio_quality(out_wav)
+            if not qa["ok"]:
+                self.log_received.emit(f"[!] {family.upper()} Ses QA Uyarısı: {qa['issue']} (RMS={qa['rms']:.4f}, Peak={qa['peak']:.3f})")
+            else:
+                self.log_received.emit(f"[✓] {family.upper()} Ses QA: RMS={qa['rms']:.3f} • Peak={qa['peak']:.3f} • Süre={qa['duration_sec']}s")
             elapsed = round(time.monotonic() - t_start, 1)
             produced += 1
             self._emit_track_record(Path(out_wav), params, "heartmula", backend_arg, s_now, steps, elapsed, idx, batch_count, eff_duration)

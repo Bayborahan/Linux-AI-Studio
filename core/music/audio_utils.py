@@ -6,6 +6,9 @@ import shutil
 import subprocess
 from pathlib import Path
 from core.config_manager import ConfigManager
+from core.logger import get_logger
+
+logger = get_logger("music.audio_utils")
 
 DEFAULT_MUSIC_OUTPUT_DIR = Path(os.path.expanduser("~/Music/LinuxAIStudio"))
 WAVEFORM_BARS = 240
@@ -360,3 +363,145 @@ def process_audio_mastering(
         return False, f"FFmpeg hatası: {(res.stderr or '')[-240:]}"
     except Exception as e:
         return False, str(e)
+
+
+def inspect_audio_quality(audio_path: str) -> dict:
+    """
+    Ortak Ses Kalite Kapısı (Audio QA Gate):
+    Üretilen WAV/MP3/FLAC/OGG dosyasının RMS, tepe genlik, clipping oranı ve süresini ölçer;
+    sessiz/NaN veya aşırı patlamış (clipped) çıktıları tespit eder.
+    """
+    result = {
+        "ok": True,
+        "issue": "",
+        "rms": 0.0,
+        "peak": 0.0,
+        "clip_ratio": 0.0,
+        "duration_sec": 0.0,
+    }
+    if not audio_path or not os.path.isfile(audio_path):
+        result["ok"] = False
+        result["issue"] = "missing"
+        return result
+
+    try:
+        import numpy as np
+        p = Path(audio_path)
+        vals = None
+        sr = 44100
+        n_ch = 2
+
+        if p.suffix.lower() == ".wav":
+            with wave.open(str(p), "rb") as wf:
+                n_ch = max(1, wf.getnchannels())
+                sw = wf.getsampwidth()
+                sr = wf.getframerate() or 44100
+                n_frames = wf.getnframes()
+                raw = wf.readframes(n_frames)
+            result["duration_sec"] = round(n_frames / float(sr), 2)
+            if not raw:
+                result["ok"] = False
+                result["issue"] = "silent"
+                return result
+            if sw == 2:
+                vals = np.frombuffer(raw[: len(raw) - (len(raw) % 2)], dtype=np.int16).astype(np.float32) / 32768.0
+            elif sw == 3:
+                rem = len(raw) % 3
+                b = np.frombuffer(raw[: len(raw) - rem], dtype=np.uint8).reshape(-1, 3)
+                vals = (
+                    b[:, 0].astype(np.int32)
+                    | (b[:, 1].astype(np.int32) << 8)
+                    | (b[:, 2].astype(np.int8).astype(np.int32) << 16)
+                ).astype(np.float32) / 8388608.0
+            elif sw == 4:
+                vals = np.frombuffer(raw[: len(raw) - (len(raw) % 4)], dtype=np.int32).astype(np.float32) / 2147483648.0
+
+        if vals is None and shutil.which("ffmpeg"):
+            r = subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", str(p), "-f", "s16le", "-ac", "1", "-ar", "16000", "-"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20,
+            )
+            if r.returncode == 0 and r.stdout:
+                vals = np.frombuffer(r.stdout[: len(r.stdout) - (len(r.stdout) % 2)], dtype=np.int16).astype(np.float32) / 32768.0
+                result["duration_sec"] = round(len(vals) / 16000.0, 2)
+
+        if vals is None or vals.size == 0:
+            return result
+
+        if not np.all(np.isfinite(vals)):
+            result["ok"] = False
+            result["issue"] = "nan"
+            return result
+
+        abs_v = np.abs(vals)
+        rms = float(np.sqrt(np.mean(vals * vals)))
+        peak = float(np.max(abs_v))
+        clip_ratio = float(np.mean(abs_v >= 0.995))
+
+        result["rms"] = round(rms, 5)
+        result["peak"] = round(peak, 4)
+        result["clip_ratio"] = round(clip_ratio, 5)
+
+        if rms < 0.0003:
+            result["ok"] = False
+            result["issue"] = "silent"
+        elif rms > 0.85 or clip_ratio > 0.08:
+            result["ok"] = False
+            result["issue"] = "clipped"
+        elif 0.0 < result["duration_sec"] < 1.0:
+            result["ok"] = False
+            result["issue"] = "short"
+        return result
+    except Exception as e:
+        logger.debug("Ses kalite analizi atlandı (%s): %s", audio_path, e)
+        return result
+
+
+def prepare_reference_audio(
+    src_path: str,
+    work_dir: Path,
+    start_sec: float = 0.0,
+    end_sec: float = 0.0,
+    trim_silence: bool = True,
+    normalize_lufs: bool = True,
+) -> str:
+    """
+    Cover / Stil referans sesini motora vermeden önce baş/son sessizlikten arındırır
+    ve -14 LUFS düzeyine normalize eder. FFmpeg yoksa veya hata olursa orijinali döndürür.
+    """
+    if not src_path or not os.path.isfile(src_path):
+        return src_path
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return src_path
+
+    try:
+        work_dir = Path(work_dir)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        out_wav = work_dir / "ref_prepared.wav"
+
+        cmd = [ffmpeg, "-y", "-v", "error"]
+        s_val = max(0.0, float(start_sec or 0.0))
+        e_val = max(0.0, float(end_sec or 0.0))
+        if s_val > 0.05:
+            cmd.extend(["-ss", f"{s_val:.3f}"])
+        if e_val > s_val + 1.0:
+            cmd.extend(["-to", f"{e_val:.3f}"])
+        cmd.extend(["-i", src_path])
+
+        af = []
+        if trim_silence and not (e_val > s_val + 1.0):
+            af.append("silenceremove=start_periods=1:start_duration=0.15:start_threshold=-50dB")
+        if normalize_lufs:
+            af.append("loudnorm=I=-14:TP=-1.0:LRA=11")
+        if af:
+            cmd.extend(["-af", ",".join(af)])
+
+        cmd.extend(["-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(out_wav)])
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=45)
+        if proc.returncode == 0 and out_wav.is_file() and out_wav.stat().st_size > 4096:
+            return str(out_wav)
+    except Exception as e:
+        logger.debug("Referans ses ön-işleme atlandı: %s", e)
+    return src_path
+

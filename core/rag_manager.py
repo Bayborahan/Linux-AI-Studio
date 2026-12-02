@@ -2,6 +2,9 @@ import os
 import re
 import sqlite3
 import subprocess
+from core.logger import get_logger
+
+logger = get_logger("rag_manager")
 
 RAG_DB_PATH = os.path.expanduser("~/.config/linux_ai_studio/rag_sandbox.db")
 SUPPORTED_EXTS = {
@@ -56,12 +59,14 @@ class RAGManager:
         if ext == ".pdf":
             try:
                 return subprocess.check_output(["pdftotext", file_path, "-"], stderr=subprocess.DEVNULL, text=True, timeout=20)
-            except Exception:
+            except Exception as e:
+                logger.warning("PDF metin çıkarma başarısız (%s): %s", file_path, e)
                 return ""
         try:
             with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
                 return f.read()
-        except Exception:
+        except Exception as e:
+            logger.warning("Belge okuma hatası (%s): %s", file_path, e)
             return ""
 
     def _split_into_chunks(self, text, chunk_size=1100, overlap=180):
@@ -147,10 +152,13 @@ class RAGManager:
                     res = cur.fetchall()
                     if res:
                         return res
-                except Exception:
-                    pass
-            like_clauses = " OR ".join(["LOWER(content) LIKE ?" for _ in words[:6]])
-            params = [f"%{w}%" for w in words[:6]] + [top_k]
+                except Exception as e:
+                    logger.debug("FTS5 araması yedek LIKE sorgusuna düştü: %s", e)
+            like_clauses = " OR ".join(["LOWER(content) LIKE ? ESCAPE '\\'" for _ in words[:6]])
+            params = [
+                f"%{w.replace(chr(92), chr(92) * 2).replace('%', chr(92) + '%').replace('_', chr(92) + '_')}%"
+                for w in words[:6]
+            ] + [top_k]
             cur.execute(f"SELECT filename, chunk_index, content FROM rag_chunks WHERE {like_clauses} LIMIT ?", params)
             return cur.fetchall()
 

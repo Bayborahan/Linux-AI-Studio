@@ -826,3 +826,165 @@ def compile_prompt_for_engine(engine_key: str, params: dict) -> dict:
         "use_cot_caption": use_cot_caption,
         "infinite_mode": infinite_mode,
     }
+
+
+def analyze_lyrics_duration_fit(
+    prompt: str,
+    lyrics: str,
+    target_dur: int = 0,
+    bpm: int = 0,
+    vocal_mode: str = "auto",
+    engine_key: str = "ace_step",
+) -> dict:
+    """
+    Şarkı sözü yoğunluğu (kelime/satır/bölüm) ile hedef süre arasındaki uyumu hesaplar.
+    Müzik modellerinde mırıldanma, söz yutma veya erken kesilme riskini önceden bildirir.
+    """
+    cap = ENGINE_CAPABILITIES.get(engine_key, ENGINE_CAPABILITIES["ace_step"])
+    min_d, max_d = int(cap["min_sec"]), int(cap["max_sec"])
+
+    raw_lyr = (lyrics or "").strip()
+    if not raw_lyr or raw_lyr.lower() == "[instrumental]":
+        return {
+            "word_count": 0,
+            "line_count": 0,
+            "section_count": 0,
+            "recommended_sec": 0,
+            "status": "empty",
+            "summary_tr": "",
+            "summary_en": "",
+        }
+
+    tags = re.findall(r"\[([^\]]+)\]", raw_lyr)
+    spoken = [
+        ln.strip() for ln in raw_lyr.splitlines()
+        if ln.strip() and not re.match(r"^\[[^\]]+\]$", ln.strip())
+    ]
+    word_count = sum(len(re.findall(r"\S+", ln)) for ln in spoken)
+    line_count = len(spoken)
+    section_count = len(tags)
+
+    if line_count == 0:
+        # Yalnızca bölüm etiketleri ([Intro], [Build-up], [Drop]...)
+        est_sec = max(min_d, min(max_d, int(round((max(2, section_count) * 28) / 10.0) * 10)))
+        status = "ok"
+        if target_dur and target_dur > 0:
+            if target_dur < est_sec * 0.65:
+                status = "tight"
+            elif target_dur > est_sec * 1.75:
+                status = "loose"
+        return {
+            "word_count": 0,
+            "line_count": 0,
+            "section_count": section_count,
+            "recommended_sec": est_sec,
+            "status": status,
+            "summary_tr": f"{section_count} bölüm etiketi • önerilen ~{est_sec} sn",
+            "summary_en": f"{section_count} section tags • suggested ~{est_sec}s",
+        }
+
+    eff_bpm = int(bpm or 0)
+    if eff_bpm <= 0:
+        m_bpm = re.search(r"\b(\d{2,3})\s*bpm\b", (prompt or "").lower())
+        if m_bpm:
+            eff_bpm = int(m_bpm.group(1))
+    if eff_bpm <= 0:
+        eff_bpm = _infer_tempo_bpm_hint((prompt or "").lower()) or 108
+
+    # Tempoya göre okuma hızı: 108 BPM ≈ 58 kelime/dk
+    wpm = max(44.0, min(88.0, 58.0 * ((eff_bpm / 108.0) ** 0.45)))
+    inst_breaks = sum(1 for t in tags if any(k in t.lower() for k in ("intro", "outro", "inst", "solo", "drop", "break")))
+    raw_est = 22.0 + (inst_breaks * 8.0) + max((word_count / wpm) * 60.0, line_count * 4.2)
+    rec_sec = max(min_d, min(max_d, int(round(raw_est / 10.0) * 10)))
+
+    status = "ok"
+    note_tr = f"~{word_count} kelime ({line_count} satır) ≈ {rec_sec} sn"
+    note_en = f"~{word_count} words ({line_count} lines) ≈ {rec_sec}s"
+    if target_dur and int(target_dur) > 0:
+        td = int(target_dur)
+        if td < rec_sec * 0.72:
+            status = "tight"
+            note_tr = f"⚠ Sözler {td} sn için sıkışık (~{word_count} kelime ≈ {rec_sec} sn önerilir)"
+            note_en = f"⚠ Lyrics tight for {td}s (~{word_count} words ≈ {rec_sec}s suggested)"
+        elif td > rec_sec * 1.55:
+            status = "loose"
+            note_tr = f"ℹ Sözler {td} sn için kısa (~{word_count} kelime ≈ {rec_sec} sn; kalan kısım enstrümantal olabilir)"
+            note_en = f"ℹ Lyrics short for {td}s (~{word_count} words ≈ {rec_sec}s; remainder may stay instrumental)"
+        else:
+            note_tr = f"✓ Söz–süre dengeli (~{word_count} kelime • {td} sn)"
+            note_en = f"✓ Lyrics–duration balanced (~{word_count} words • {td}s)"
+
+    return {
+        "word_count": word_count,
+        "line_count": line_count,
+        "section_count": section_count,
+        "recommended_sec": rec_sec,
+        "status": status,
+        "summary_tr": note_tr,
+        "summary_en": note_en,
+    }
+
+
+def detect_prompt_conflicts(
+    prompt: str,
+    lyrics: str = "",
+    bpm: int = 0,
+    vocal_mode: str = "auto",
+    target_dur: int = 0,
+    engine_key: str = "ace_step",
+) -> list:
+    """Prompt, sözler, BPM ve vokal modu arasındaki model-bozucu çelişkileri tespit eder."""
+    conflicts = []
+    p_low = (prompt or "").lower()
+    vm = (vocal_mode or "auto").strip().lower()
+    has_spoken = _has_spoken_lyric_lines(lyrics)
+
+    # 1. BPM çelişkisi
+    m_bpm = re.search(r"\b(\d{2,3})\s*bpm\b", p_low)
+    if m_bpm and bpm and int(bpm) > 0:
+        p_bpm = int(m_bpm.group(1))
+        if 40 <= p_bpm <= 220 and abs(p_bpm - int(bpm)) >= 8:
+            conflicts.append({
+                "code": "bpm_mismatch",
+                "severity": "warn",
+                "tr": f"BPM çelişkisi: Promptta {p_bpm} BPM yazıyor, panelde {int(bpm)} BPM seçili.",
+                "en": f"BPM conflict: prompt specifies {p_bpm} BPM while panel is set to {int(bpm)} BPM.",
+            })
+
+    # 2. Enstrümantal mod + konuşulan şarkı sözü çelişkisi
+    if has_spoken and (vm in ("instrumental", "pure_inst") or (vm == "auto" and re.search(r"\b(instrumental|enstrümantal|sözsüz)\b", p_low))):
+        conflicts.append({
+            "code": "instrumental_with_lyrics",
+            "severity": "warn",
+            "tr": "Enstrümantal seçimle birlikte şarkı sözü girilmiş — sözler yok sayılabilir veya karışabilir.",
+            "en": "Instrumental mode conflicts with written lyrics — lyrics may be ignored or garbled.",
+        })
+
+    # 3. Vokal cinsiyet çelişkisi
+    if vm in ("female", "female_vocal") and re.search(r"\b(male vocals?|male singer|baritone|erkek vokal)\b", p_low):
+        conflicts.append({
+            "code": "vocal_gender_mismatch",
+            "severity": "warn",
+            "tr": "Vokal modu Kadın seçili ama promptta Erkek vokal geçiyor.",
+            "en": "Vocal mode is Female while prompt requests male vocals.",
+        })
+    elif vm in ("male", "male_vocal") and re.search(r"\b(female vocals?|female singer|soprano|kadın vokal)\b", p_low):
+        conflicts.append({
+            "code": "vocal_gender_mismatch",
+            "severity": "warn",
+            "tr": "Vokal modu Erkek seçili ama promptta Kadın vokal geçiyor.",
+            "en": "Vocal mode is Male while prompt requests female vocals.",
+        })
+
+    # 4. Söz–Süre uyumsuzluğu
+    fit = analyze_lyrics_duration_fit(prompt, lyrics, target_dur=target_dur, bpm=bpm, vocal_mode=vocal_mode, engine_key=engine_key)
+    if fit["status"] in ("tight", "loose"):
+        conflicts.append({
+            "code": f"duration_{fit['status']}",
+            "severity": "warn" if fit["status"] == "tight" else "info",
+            "tr": fit["summary_tr"],
+            "en": fit["summary_en"],
+        })
+
+    return conflicts
+

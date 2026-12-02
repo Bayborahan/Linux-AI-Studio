@@ -3,6 +3,8 @@ import re
 import json
 import time
 import base64
+import shutil
+import tempfile
 import subprocess
 from pathlib import Path
 import requests
@@ -12,7 +14,7 @@ from PyQt6.QtWidgets import (
     QApplication, QListWidget, QListWidgetItem, QSizePolicy,
     QFileDialog, QCheckBox, QMessageBox, QProgressBar, QSpinBox
 )
-from PyQt6.QtGui import QPixmap
+from PyQt6.QtGui import QPixmap, QKeySequence, QShortcut
 from PyQt6.QtCore import Qt, QSize, pyqtSlot, pyqtSignal, QThread
 from core.llama_engine import LlamaEngineManager
 from core.config_manager import ConfigManager
@@ -57,8 +59,9 @@ AGENT_TERMINAL_TOOLS = [
 
 WORKSPACE_CAP_HINT = (
     "Etkileşimli çalışma alanı yeteneklerin: "
-    "(1) Diyagram, ikon veya çizim istendiğinde geçerli ```svg ... ``` kodu üret (otomatik canlı önizleme açılır). "
-    "(2) Hesaplama veya grafik için ```python ... ``` yazabilirsin (tek tıkla çalışır). "
+    "(1) Akış/mimari diyagramı için ```mermaid ... ``` (flowchart/sequenceDiagram) veya vektör/ikon için ```svg ... ``` üret (ikisi de canlı önizlenir). "
+    "(2) Hesaplama/grafik için ```python ... ``` (tek tıkla çalışır), web arayüzü için ```html ... ``` (tarayıcıda canlı açılır), "
+    "tablo verisi için ```csv ... ``` (sıralanabilir etkileşimli tablo), kod farkı için ```diff ... ``` ve formüller için $$...$$ LaTeX kullanabilirsin. "
     "(3) Kullanıcı Paint kanvasına bir şey çizmeni isterse 680x320 koordinatlarında ```paint\\n[...JSON...]\\n``` bloğu üret "
     "(desteklenen op'lar: bg, rect{x,y,w,h,color,fill,rx}, circle{x,y,r,color,fill}, ellipse{x,y,rx,ry,color,fill}, "
     "line{x1,y1,x2,y2,color,stroke_width}, arrow{x1,y1,x2,y2,color}, path{points:[[x,y],...],color,closed,fill}, text{x,y,text,color,size}). "
@@ -624,6 +627,13 @@ class ChatView(QWidget):
         self.compact_btn.setToolTip("Önceki mesajları tek paragrafta özetleyip bağlamı hafiflet")
         self.compact_btn.clicked.connect(self._compact_context)
 
+        self.search_chat_btn = QPushButton()
+        self.search_chat_btn.setFixedSize(30, 26)
+        self.search_chat_btn.setProperty("class", "mini-btn")
+        self.search_chat_btn.setIcon(load_svg_icon("ui_search.svg", "#cbd5e1", 13))
+        self.search_chat_btn.setToolTip("Aktif sohbet içinde ara (Ctrl+F)")
+        self.search_chat_btn.clicked.connect(self._open_chat_search)
+
         self.active_model_badge = QLabel()
         self.active_model_badge.setProperty("class", "badge")
 
@@ -634,9 +644,34 @@ class ChatView(QWidget):
         for w in (self.history_btn, self.new_chat_btn, self.tpl_label, self.template_combo, self.agent_term_btn, self.loop_badge):
             top_bar.addWidget(w)
         top_bar.addStretch()
-        for w in (self.ctx_bar, self.compact_btn, self.active_model_badge, self.go_models_btn):
+        for w in (self.ctx_bar, self.compact_btn, self.search_chat_btn, self.active_model_badge, self.go_models_btn):
             top_bar.addWidget(w)
         chat_col.addLayout(top_bar)
+
+        # Ctrl+F Sohbet İçi Arama Şeridi
+        self.chat_search_bar = QFrame()
+        self.chat_search_bar.setProperty("class", "settings-group")
+        self.chat_search_bar.setVisible(False)
+        cs_l = QHBoxLayout(self.chat_search_bar)
+        cs_l.setContentsMargins(8, 4, 8, 4)
+        cs_l.setSpacing(6)
+        self.chat_search_input = QLineEdit()
+        self.chat_search_input.setPlaceholderText("Bu sohbette ara (Enter: Sonraki • Esc: Kapat)...")
+        self.chat_search_input.textChanged.connect(self._run_chat_search)
+        self.chat_search_input.returnPressed.connect(lambda: self._step_chat_search(1))
+        self.chat_search_count_lbl = QLabel("0/0")
+        self.chat_search_count_lbl.setProperty("role", "model-meta")
+        b_sprev = QPushButton("▲"); b_sprev.setProperty("class", "mini-btn"); b_sprev.setFixedWidth(28); b_sprev.clicked.connect(lambda: self._step_chat_search(-1))
+        b_snext = QPushButton("▼"); b_snext.setProperty("class", "mini-btn"); b_snext.setFixedWidth(28); b_snext.clicked.connect(lambda: self._step_chat_search(1))
+        b_scls = QPushButton("✖"); b_scls.setProperty("class", "mini-btn"); b_scls.setFixedWidth(28); b_scls.clicked.connect(self._close_chat_search)
+        cs_l.addWidget(self.chat_search_input, 1)
+        cs_l.addWidget(self.chat_search_count_lbl)
+        cs_l.addWidget(b_sprev); cs_l.addWidget(b_snext); cs_l.addWidget(b_scls)
+        chat_col.addWidget(self.chat_search_bar)
+        self._search_matches = []
+        self._search_idx = -1
+        QShortcut(QKeySequence("Ctrl+F"), self).activated.connect(self._open_chat_search)
+        QShortcut(QKeySequence("Escape"), self.chat_search_bar).activated.connect(self._close_chat_search)
 
         # Mesaj ve Etkileşimli Kart Akış Alanı
         self.scroll_area = QScrollArea()
@@ -685,6 +720,13 @@ class ChatView(QWidget):
         self.attach_btn.setToolTip("Görsel, Kod veya Belge ekle (Sürükle-bırak destekli)")
         self.attach_btn.clicked.connect(self._pick_any_file)
 
+        self.screen_btn = QPushButton()
+        self.screen_btn.setIcon(load_svg_icon("photo.svg", "#38bdf8", 18))
+        self.screen_btn.setIconSize(QSize(18, 18))
+        self.screen_btn.setFixedSize(40, 68)
+        self.screen_btn.setToolTip("Masaüstü Ekran Görüntüsü Yakala → Vision LLM'e Ekle")
+        self.screen_btn.clicked.connect(self._capture_screen_to_chat)
+
         self.input_field = ChatInputEdit()
         self.input_field.setObjectName("ChatInput")
         self.input_field.setFixedHeight(68)
@@ -703,7 +745,7 @@ class ChatView(QWidget):
         self.stop_btn.setVisible(False)
         self.stop_btn.clicked.connect(self.cancel_stream)
 
-        for w in (self.quick_term_btn, self.paint_btn, self.attach_btn):
+        for w in (self.quick_term_btn, self.paint_btn, self.attach_btn, self.screen_btn):
             input_row.addWidget(w)
         input_row.addWidget(self.input_field, 1)
         input_row.addWidget(self.send_btn)
@@ -781,6 +823,114 @@ class ChatView(QWidget):
             self._attach_image(fp)
         else:
             self._attach_text_file(fp)
+
+    def _capture_screen_to_chat(self):
+        """Masaüstü ekran görüntüsünü yakalayıp Vision LLM için sohbete ekler (Qt + Wayland/X11 yedekleri)."""
+        try:
+            cap_dir = Path(os.path.expanduser("~/.config/linux_ai_studio/tmp_captures"))
+            cap_dir.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            cap_dir = Path(tempfile.gettempdir())
+        dst = cap_dir / f"screen_{int(time.time() * 1000)}.png"
+
+        captured = False
+        try:
+            scr = QApplication.primaryScreen()
+            if scr is not None:
+                pix = scr.grabWindow(0)
+                if not pix.isNull() and pix.width() > 32 and pix.height() > 32:
+                    captured = pix.save(str(dst), "PNG")
+        except Exception:
+            captured = False
+
+        if not captured:
+            for tool_cmd in (
+                (["grim", str(dst)] if shutil.which("grim") else None),
+                (["gnome-screenshot", "-f", str(dst)] if shutil.which("gnome-screenshot") else None),
+                (["spectacle", "-b", "-n", "-o", str(dst)] if shutil.which("spectacle") else None),
+                (["scrot", str(dst)] if shutil.which("scrot") else None),
+            ):
+                if not tool_cmd:
+                    continue
+                try:
+                    rc = subprocess.run(tool_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8).returncode
+                    if rc == 0 and dst.is_file() and dst.stat().st_size > 256:
+                        captured = True
+                        break
+                except Exception:
+                    continue
+
+        if captured and dst.is_file():
+            self._attach_image(str(dst))
+            self.input_field.setFocus()
+        else:
+            QMessageBox.information(
+                self,
+                "Ekran Görüntüsü Alınamadı",
+                "Wayland oturumunda ekran yakalama için 'grim', 'gnome-screenshot' veya 'spectacle' araçlarından birinin kurulu olması gerekir."
+            )
+
+    def _open_chat_search(self):
+        self.chat_search_bar.setVisible(True)
+        self.chat_search_input.setFocus()
+        self.chat_search_input.selectAll()
+        self._run_chat_search(self.chat_search_input.text())
+
+    def _close_chat_search(self):
+        self.chat_search_bar.setVisible(False)
+        self.chat_search_input.clear()
+        self._search_matches = []
+        self._search_idx = -1
+        for i in range(self.messages_layout.count()):
+            it = self.messages_layout.itemAt(i)
+            w = it.widget() if it else None
+            if w is not None:
+                w.setStyleSheet("")
+        self.input_field.setFocus()
+
+    def _run_chat_search(self, query: str):
+        q = (query or "").strip().lower()
+        self._search_matches = []
+        self._search_idx = -1
+        for i in range(self.messages_layout.count()):
+            it = self.messages_layout.itemAt(i)
+            w = it.widget() if it else None
+            if w is None and it and it.layout() and it.layout().count() > 0:
+                w = it.layout().itemAt(0).widget()
+            if w is None:
+                continue
+            w.setStyleSheet("")
+            if not q:
+                continue
+            txt = (
+                getattr(w, "_answer_text", "")
+                or getattr(w, "_text", "")
+                or getattr(w, "command", "")
+            )
+            if q in str(txt).lower():
+                self._search_matches.append(w)
+        if self._search_matches:
+            self._search_idx = 0
+            self._highlight_search_target()
+        else:
+            self.chat_search_count_lbl.setText("0/0")
+
+    def _step_chat_search(self, delta: int):
+        if not self._search_matches:
+            return
+        self._search_idx = (self._search_idx + delta) % len(self._search_matches)
+        self._highlight_search_target()
+
+    def _highlight_search_target(self):
+        if not (0 <= self._search_idx < len(self._search_matches)):
+            return
+        for idx, w in enumerate(self._search_matches):
+            if idx == self._search_idx:
+                w.setStyleSheet("border: 2px solid #38bdf8; border-radius: 10px;")
+                self.scroll_area.ensureWidgetVisible(w, 20, 60)
+            else:
+                w.setStyleSheet("border: 1px solid rgba(56,189,248,0.35); border-radius: 10px;")
+        self.chat_search_count_lbl.setText(f"{self._search_idx + 1}/{len(self._search_matches)}")
 
     def _attach_image(self, fp: str):
         if not os.path.isfile(fp):

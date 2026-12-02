@@ -322,8 +322,27 @@ class PhotoCanvasGalleryMixin:
         m = self._cached_img_meta
         if not m:
             return
-        if "prompt" in m and hasattr(self, "prompt_edit"):
-            self.prompt_edit.setPlainText(m["prompt"])
+        if "prompt" in m and hasattr(self, "prompt_text"):
+            self.prompt_text.setPlainText(m["prompt"])
         if "negative_prompt" in m and hasattr(self, "neg_edit"):
             self.neg_edit.setText(m["negative_prompt"])
-        self.status_lbl.setText(i18n.pick("✓ PNG içindeki istem ve negatif istem geri yüklendi!", "✓ PNG recipe restored!"))
+        if hasattr(self, "model_drawer"):
+            md = self.model_drawer
+            try:
+                if m.get("steps"):
+                    md.steps_spin.setValue(int(float(m["steps"])))
+                if m.get("cfg"):
+                    md.cfg_spin.setValue(float(m["cfg"]))
+                if m.get("guidance"):
+                    md.guid_spin.setValue(float(m["guidance"]))
+                if m.get("seed"):
+                    md.seed_spin.setValue(int(m["seed"]))
+                if m.get("sampler") and (i := md.sampler_combo.findData(m["sampler"])) >= 0:
+                    md.sampler_combo.setCurrentIndex(i)
+                if m.get("scheduler") and (i := md.sched_combo.findData(m["scheduler"])) >= 0:
+                    md.sched_combo.setCurrentIndex(i)
+                if m.get("strength"):
+                    md.strength_spin.setValue(float(m["strength"]))
+            except Exception:
+                pass
+        self.status_lbl.setText(i18n.pick("✓ PNG içindeki tüm tarif (istem, seed, adım, CFG, sampler) geri yüklendi!", "✓ Full PNG recipe restored!"))

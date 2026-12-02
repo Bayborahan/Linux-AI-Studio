@@ -1,8 +1,12 @@
 import os
 import shlex
+import signal
 import tempfile
 import subprocess
 from PyQt6.QtCore import QObject, pyqtSignal
+from core.logger import get_logger
+
+logger = get_logger("terminal_runner")
 
 
 class TerminalRunner(QObject):
@@ -50,7 +54,8 @@ class TerminalRunner(QObject):
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
-                env=os.environ.copy()
+                env=os.environ.copy(),
+                start_new_session=True,
             )
 
             if is_sudo and sudo_pass is not None and self._process.stdin:
@@ -58,8 +63,8 @@ class TerminalRunner(QObject):
                     self._process.stdin.write(sudo_pass + "\n")
                     self._process.stdin.flush()
                     self._process.stdin.close()
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.debug("sudo stdin yazma hatası: %s", e)
 
             if self._process.stdout:
                 for line in self._process.stdout:
@@ -94,8 +99,12 @@ class TerminalRunner(QObject):
 
     def stop(self):
         self._cancelled = True
-        if self._process and self._process.poll() is None:
+        proc = self._process
+        if proc and proc.poll() is None:
             try:
-                self._process.terminate()
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
             except Exception:
-                pass
+                try:
+                    proc.terminate()
+                except Exception as e:
+                    logger.debug("Terminal süreci sonlandırılamadı: %s", e)
