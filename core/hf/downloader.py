@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import socket
 import threading
 import concurrent.futures
 from pathlib import Path
@@ -8,44 +9,122 @@ import requests
 from requests.adapters import HTTPAdapter
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 from core.hf.catalog import HF_BASE, HF_DOWNLOADS_DB, get_hf_headers, resolve_download_target_dir
+from core.logger import get_logger
+
+logger = get_logger("hf.downloader")
+
+
+def _force_abort_response(resp) -> None:
+    """Bloklu soket okumasını anında (milisaniyeler içinde) keser; Duraklat/İptal beklemesini ortadan kaldırır."""
+    if resp is None:
+        return
+    try:
+        raw = getattr(resp, "raw", None)
+        fp = getattr(raw, "_fp", None)
+        raw_fp = getattr(fp, "fp", None)
+        sock = getattr(raw_fp, "raw", None)
+        sock = getattr(sock, "_sock", sock)
+        if sock is not None and hasattr(sock, "shutdown"):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+    except Exception:
+        pass
+    try:
+        resp.close()
+    except Exception:
+        pass
 
 
 class _MultiSegmentDownloadWorker(QThread):
     """
-    6x Kayan Pencere (Sliding-Window) + %100 Sıralı Disk Yazımlı İndirici:
-    - 6 kalıcı HTTP Range bağlantısı 8 MB'lık ardışık dilimleri paralel indirir (tam hat hızı).
-    - Tek yazıcı dilimleri diske kesinlikle baştan sona sıralı yazar:
-      f.truncate(file_size) yok, NTFS/fuseblk zero-fill donması yok, HDD kafa sıçraması yok, 2x disk alanı yok.
-    - Kesinti / duraklatmada .part dosya boyutu kesin devam noktasıdır.
+    6x Kayan Pencere (Sliding-Window) + %100 Sıralı Disk Yazımlı Hızlı & Kararlı İndirici:
+    - Her iş parçacığı kendi izole HTTP oturumunu kullanır (havuz kilidi çekişmesi yok).
+    - Yavaşlayan/tıkanan (CDN throttle) TCP bağlantısını otomatik tespit edip taze bağlantıyla yeniler.
+    - Head-of-line tıkanmasında bekleyen ilk dilim için taze bağlantıda ikiz (hedged) istek açar.
+    - Duraklat / İptal anında tüm aktif soketleri kapatır (<150 ms tepki) ve Devam Et'te önbellekli
+      yönlendirme URL'siyle anında kaldığı yerden başlar.
     """
     progress = pyqtSignal(str, dict)
     finished_task = pyqtSignal(str, bool, str)
 
     NUM_SEGMENTS = 6
-    CHUNK_BYTES = 8 * 1024 * 1024      # Her Range dilimi 8 MB
-    READ_BLOCK = 1024 * 1024           # 1 MB ham C-level soket okuması (düşük GIL yükü)
-    MIN_MULTI_BYTES = 16 * 1024 * 1024 # 16 MB altı tek bağlantı
+    CHUNK_BYTES = 4 * 1024 * 1024      # 4 MB dilim -> hızlı dönüş, düşük head-of-line riski
+    READ_BLOCK = 256 * 1024            # 256 KB okuma -> anlık duraklatma & pürüzsüz hız ölçümü
+    MIN_MULTI_BYTES = 12 * 1024 * 1024 # 12 MB altı tek bağlantı
+    CONNECT_TIMEOUT = 10
+    READ_TIMEOUT = 12
+    STALL_SEC = 5.5                    # 5.5 sn veri gelmeyen bağlantıyı yenile
+    THROTTLE_CHECK_SEC = 4.0           # 4 sn sonunda diğerlerinden çok yavaş kalan bağlantıyı tazele
+    HEDGE_AFTER_SEC = 6.5              # next_write dilimi 6.5 sn gecikirse ikiz istek aç
+    RECYCLE_AFTER_CHUNKS = 14          # Uzun süreli CDN throttle'a karşı periyodik taze TCP bağlantısı
+    PROBE_CACHE_TTL = 300.0            # 5 dk içinde Devam Et'te ek HEAD/0-0 gecikmesini atla
 
     def __init__(self, task: dict, parent=None):
         super().__init__(parent)
         self.task = dict(task)
         self._pause_flag = False
         self._cancel_flag = False
+        self._stop_event = threading.Event()
         self._cond = None
+        self._net_lock = threading.Lock()
+        self._active_resps = set()
+        self._active_sessions = set()
+
+    def _register_resp(self, resp):
+        with self._net_lock:
+            self._active_resps.add(resp)
+
+    def _unregister_resp(self, resp):
+        with self._net_lock:
+            self._active_resps.discard(resp)
+
+    def _register_session(self, sess):
+        with self._net_lock:
+            self._active_sessions.add(sess)
+
+    def _unregister_session(self, sess):
+        with self._net_lock:
+            self._active_sessions.discard(sess)
+
+    def _abort_active_network(self):
+        with self._net_lock:
+            resps = list(self._active_resps)
+            sessions = list(self._active_sessions)
+        for r in resps:
+            _force_abort_response(r)
+        for s in sessions:
+            try:
+                s.close()
+            except Exception:
+                pass
 
     def request_pause(self):
         self._pause_flag = True
+        self._stop_event.set()
         if self._cond is not None:
             with self._cond:
                 self._cond.notify_all()
+        threading.Thread(target=self._abort_active_network, daemon=True).start()
 
     def request_cancel(self):
         self._cancel_flag = True
+        self._stop_event.set()
         if self._cond is not None:
             with self._cond:
                 self._cond.notify_all()
+        threading.Thread(target=self._abort_active_network, daemon=True).start()
 
-    def _emit_prog(self, downloaded: int, total: int, speed_bps: float, conn_label: str, status: str = "downloading", part_note: str = ""):
+    def _emit_prog(
+        self, downloaded: int, total: int, speed_bps: float,
+        conn_label: str, status: str = "downloading", part_note: str = "",
+        extra: dict = None,
+    ):
         pct = int(min(100, round((downloaded / total) * 100.0))) if total > 0 else 0
         eta_str = "—"
         if speed_bps > 1024 and total > downloaded:
@@ -56,7 +135,9 @@ class _MultiSegmentDownloadWorker(QThread):
                 eta_str = f"{rem // 60}dk {rem % 60:02d}sn"
             else:
                 eta_str = f"{rem}sn"
-        self.progress.emit(self.task["task_id"], {
+        elif status == "downloading":
+            eta_str = "Bağlanıyor..."
+        payload = {
             "downloaded_bytes": downloaded,
             "total_bytes": total,
             "pct": pct,
@@ -64,15 +145,21 @@ class _MultiSegmentDownloadWorker(QThread):
             "eta": eta_str,
             "connections": conn_label,
             "status": status,
-            "part_note": part_note
-        })
+            "part_note": part_note,
+        }
+        if extra:
+            payload.update(extra)
+        self.progress.emit(self.task["task_id"], payload)
 
     def run(self):
         repo_id = self.task["repo_id"]
         parts = self.task.get("parts") or []
         target_dir = Path(self.task["target_dir"])
         target_dir.mkdir(parents=True, exist_ok=True)
-        headers = get_hf_headers()
+        try:
+            headers = get_hf_headers()
+        except Exception:
+            headers = {"User-Agent": "LinuxAIStudio/1.0"}
 
         total_all = sum(int(p.get("size") or 0) for p in parts)
         done_prev_parts = 0
@@ -100,10 +187,10 @@ class _MultiSegmentDownloadWorker(QThread):
                     self._emit_prog(done_prev_parts, max(total_all, done_prev_parts), 0.0, f"{self.NUM_SEGMENTS}x", "downloading", part_note)
                     continue
 
-                dl_url = f"{HF_BASE}/{repo_id}/resolve/main/{rpath}"
+                dl_url = part.get("url") or f"{HF_BASE}/{repo_id}/resolve/main/{rpath}"
                 ok, real_sz, reason = self._download_single_file(
                     dl_url, final_path, part_path, meta_path, headers,
-                    done_prev_parts, total_all, part_note
+                    done_prev_parts, total_all, part_note, rpath
                 )
                 if not ok:
                     if reason == "cancelled":
@@ -115,7 +202,14 @@ class _MultiSegmentDownloadWorker(QThread):
             self._emit_prog(max(total_all, done_prev_parts), max(total_all, done_prev_parts), 0.0, "✓", "completed", "")
             self.finished_task.emit(self.task["task_id"], True, "completed")
         except Exception as e:
-            self.finished_task.emit(self.task["task_id"], False, f"Hata: {e}")
+            if self._cancel_flag:
+                self._cleanup_partials(target_dir, parts)
+                self.finished_task.emit(self.task["task_id"], False, "cancelled")
+            elif self._pause_flag:
+                self.finished_task.emit(self.task["task_id"], False, "paused")
+            else:
+                logger.warning("İndirme hatası (%s): %s", self.task.get("task_id"), e)
+                self.finished_task.emit(self.task["task_id"], False, f"Hata: {e}")
 
     @staticmethod
     def _cleanup_partials(target_dir: Path, parts: list):
@@ -157,60 +251,121 @@ class _MultiSegmentDownloadWorker(QThread):
                 pass
         return 0
 
-    def _make_session(self, pool_size: int) -> requests.Session:
+    def _make_session(self, pool_size: int = 2) -> requests.Session:
         sess = requests.Session()
         adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
         sess.mount("https://", adapter)
         sess.mount("http://", adapter)
+        self._register_session(sess)
         return sess
+
+    def _close_session(self, sess):
+        if sess is None:
+            return
+        self._unregister_session(sess)
+        try:
+            sess.close()
+        except Exception:
+            pass
+
+    def _probe_url(self, orig_url: str, headers: dict) -> tuple:
+        """(ok, real_url, file_size, supports_range, err_msg)"""
+        sess = self._make_session(2)
+        probe_headers = dict(headers)
+        probe_headers["Range"] = "bytes=0-0"
+        real_url = orig_url
+        file_size = 0
+        supports_range = False
+        r = None
+        try:
+            r = sess.get(orig_url, headers=probe_headers, stream=True, allow_redirects=True, timeout=(self.CONNECT_TIMEOUT, 15))
+            self._register_resp(r)
+            if r.status_code in (401, 403):
+                return False, orig_url, 0, False, "Erişim reddedildi (HTTP 401/403). Kapılı (Gated) model için üstten HF Token ekleyin."
+            r.raise_for_status()
+            real_url = r.url
+            if r.status_code == 206:
+                supports_range = True
+                cr = r.headers.get("Content-Range", "")
+                if "/" in cr:
+                    try:
+                        file_size = int(cr.split("/", 1)[1])
+                    except Exception:
+                        pass
+            if file_size <= 0:
+                file_size = int(r.headers.get("Content-Length", "0") or 0)
+            return True, real_url, file_size, supports_range, ""
+        finally:
+            if r is not None:
+                self._unregister_resp(r)
+                try:
+                    r.close()
+                except Exception:
+                    pass
+            self._close_session(sess)
 
     def _download_single_file(
         self, url: str, final_path: Path, part_path: Path, meta_path: Path,
-        headers: dict, base_done: int, total_all: int, part_note: str
+        headers: dict, base_done: int, total_all: int, part_note: str, cache_key: str = ""
     ) -> tuple:
-        sess = self._make_session(self.NUM_SEGMENTS + 2)
-        probe_headers = dict(headers)
-        probe_headers["Range"] = "bytes=0-0"
+        existing = self._migrate_legacy_sparse_part(part_path, meta_path)
+
+        # Önbellekte taze çözümlenmiş URL varsa Devam Et'te ekstra 1-3 sn probe gecikmesini atla!
+        probe_cache = self.task.get("_probe_cache") or {}
+        cached = probe_cache.get(cache_key) if isinstance(probe_cache, dict) else None
         real_url = url
         file_size = 0
         supports_range = False
-        try:
-            with sess.get(url, headers=probe_headers, stream=True, allow_redirects=True, timeout=25) as r:
-                if r.status_code in (401, 403):
-                    return False, 0, "Erişim reddedildi (HTTP 401/403). Kapılı (Gated) model için üstten HF Token ekleyin."
-                r.raise_for_status()
-                real_url = r.url
-                if r.status_code == 206:
-                    supports_range = True
-                    cr = r.headers.get("Content-Range", "")
-                    if "/" in cr:
-                        try:
-                            file_size = int(cr.split("/", 1)[1])
-                        except Exception:
-                            pass
-                if file_size <= 0:
-                    file_size = int(r.headers.get("Content-Length", "0") or 0)
-        except Exception:
-            sess.close()
-            raise
+        used_cache = False
+
+        if (
+            isinstance(cached, dict)
+            and cached.get("real_url")
+            and int(cached.get("file_size") or 0) > 0
+            and (time.time() - float(cached.get("ts") or 0.0)) < self.PROBE_CACHE_TTL
+        ):
+            real_url = cached["real_url"]
+            file_size = int(cached["file_size"])
+            supports_range = bool(cached.get("supports_range", False))
+            used_cache = True
+        else:
+            ok_p, real_url, file_size, supports_range, err_p = self._probe_url(url, headers)
+            if self._cancel_flag:
+                return False, 0, "cancelled"
+            if self._pause_flag:
+                return False, 0, "paused"
+            if not ok_p:
+                return False, 0, err_p
+            if cache_key and file_size > 0:
+                probe_cache = dict(probe_cache)
+                probe_cache[cache_key] = {
+                    "real_url": real_url,
+                    "file_size": file_size,
+                    "supports_range": supports_range,
+                    "ts": time.time(),
+                }
+                self.task["_probe_cache"] = probe_cache
 
         grand_total = max(total_all, base_done + file_size)
-        existing = self._migrate_legacy_sparse_part(part_path, meta_path)
+        self._emit_prog(
+            base_done + existing, grand_total, 0.0,
+            f"{self.NUM_SEGMENTS}x" if (supports_range and file_size >= self.MIN_MULTI_BYTES) else "1x",
+            "downloading", part_note,
+            extra={"_probe_cache": self.task.get("_probe_cache") or {}},
+        )
 
-        try:
-            if supports_range and file_size >= self.MIN_MULTI_BYTES:
-                return self._download_sliding_window(
-                    sess, real_url, final_path, part_path, headers,
-                    file_size, existing, base_done, grand_total, part_note
-                )
-            return self._download_1x(
-                sess, real_url, final_path, part_path, headers,
-                file_size, existing, base_done, grand_total, part_note
+        if supports_range and file_size >= self.MIN_MULTI_BYTES:
+            return self._download_sliding_window(
+                url, real_url, final_path, part_path, headers,
+                file_size, existing, base_done, grand_total, part_note,
+                allow_reprobe=used_cache or True,
             )
-        finally:
-            sess.close()
+        return self._download_1x(
+            real_url, final_path, part_path, headers,
+            file_size, existing, base_done, grand_total, part_note
+        )
 
-    def _download_1x(self, sess, url, final_path, part_path, headers, file_size, existing, base_done, grand_total, part_note):
+    def _download_1x(self, url, final_path, part_path, headers, file_size, existing, base_done, grand_total, part_note):
         if file_size > 0 and existing == file_size and part_path.is_file():
             os.replace(part_path, final_path)
             return True, file_size, "ok"
@@ -227,15 +382,18 @@ class _MultiSegmentDownloadWorker(QThread):
         t_last = time.monotonic()
         b_last = done
         ema_spd = 0.0
-
-        with sess.get(url, headers=req_h, stream=True, timeout=(15, 60)) as r:
+        sess = self._make_session(2)
+        r = None
+        try:
+            r = sess.get(url, headers=req_h, stream=True, timeout=(self.CONNECT_TIMEOUT, self.READ_TIMEOUT * 2))
+            self._register_resp(r)
             r.raise_for_status()
             if r.status_code == 200 and mode == "ab":
                 mode = "wb"
                 done = 0
                 b_last = 0
             r.raw.decode_content = False
-            with open(part_path, mode, buffering=4 * 1024 * 1024) as f:
+            with open(part_path, mode, buffering=2 * 1024 * 1024) as f:
                 while True:
                     if self._cancel_flag:
                         return False, 0, "cancelled"
@@ -247,17 +405,31 @@ class _MultiSegmentDownloadWorker(QThread):
                     f.write(chunk)
                     done += len(chunk)
                     now = time.monotonic()
-                    if (now - t_last) >= 0.50:
+                    if (now - t_last) >= 0.30:
                         inst = (done - b_last) / max(0.05, now - t_last)
-                        ema_spd = inst if ema_spd <= 0 else (0.65 * ema_spd + 0.35 * inst)
+                        ema_spd = inst if ema_spd <= 0 else (0.60 * ema_spd + 0.40 * inst)
                         self._emit_prog(base_done + done, max(grand_total, base_done + done), ema_spd, "1x", "downloading", part_note)
                         t_last = now
                         b_last = done
+            if self._cancel_flag:
+                return False, 0, "cancelled"
+            if self._pause_flag:
+                return False, 0, "paused"
+            os.replace(part_path, final_path)
+            return True, done, "ok"
+        finally:
+            if r is not None:
+                self._unregister_resp(r)
+                try:
+                    r.close()
+                except Exception:
+                    pass
+            self._close_session(sess)
 
-        os.replace(part_path, final_path)
-        return True, done, "ok"
-
-    def _download_sliding_window(self, sess, url, final_path, part_path, headers, file_size, existing, base_done, grand_total, part_note):
+    def _download_sliding_window(
+        self, orig_url, initial_url, final_path, part_path, headers,
+        file_size, existing, base_done, grand_total, part_note, allow_reprobe: bool = True
+    ):
         if existing == file_size and part_path.is_file():
             os.replace(part_path, final_path)
             return True, file_size, "ok"
@@ -273,148 +445,308 @@ class _MultiSegmentDownloadWorker(QThread):
 
         total_chunks = len(chunks)
         n_workers = min(self.NUM_SEGMENTS, max(1, total_chunks))
-        max_buffered = n_workers + 2  # Maks. ~64 MB RAM tamponu
+        # Daha geniş kayan pencere (3x): tek yavaş parça hızlı iş parçacıklarını kilitlemez!
+        max_buffered = max(12, n_workers * 3)
 
         cond = threading.Condition()
         self._cond = cond
         speed_lock = threading.Lock()
+        url_lock = threading.Lock()
+        url_box = {"url": initial_url, "last_refresh": time.monotonic()}
 
         state = {
             "next_assign": 0,
             "next_write": 0,
             "ready": {},
+            "in_flight_since": {},   # c_idx -> monotonic start time
+            "hedged": set(),         # c_idx already hedged once
             "errors": [],
             "live_bytes": existing,
             "written_bytes": existing,
+            "ema_spd": 0.0,
         }
 
-        def _fetch_worker():
-            while True:
-                with cond:
-                    while (
-                        (state["next_assign"] - state["next_write"]) >= max_buffered
-                        and not self._cancel_flag and not self._pause_flag and not state["errors"]
-                    ):
-                        cond.wait(timeout=0.25)
-                    if self._cancel_flag or self._pause_flag or state["errors"] or state["next_assign"] >= total_chunks:
-                        return
-                    c_idx = state["next_assign"]
-                    state["next_assign"] += 1
-
-                s_off, e_off = chunks[c_idx]
-                expected_len = (e_off - s_off) + 1
-                data = None
-                last_ex = None
-
-                for attempt in range(4):
-                    if self._cancel_flag or self._pause_flag or state["errors"]:
-                        return
-                    added_this_try = 0
-                    try:
-                        req_h = dict(headers)
-                        req_h["Range"] = f"bytes={s_off}-{e_off}"
-                        with sess.get(url, headers=req_h, stream=True, timeout=(15, 45)) as r:
-                            if r.status_code not in (200, 206):
-                                raise RuntimeError(f"HTTP {r.status_code}")
-                            buf = bytearray()
-                            r.raw.decode_content = False
-                            while len(buf) < expected_len:
-                                if self._cancel_flag or self._pause_flag or state["errors"]:
-                                    return
-                                part_b = r.raw.read(min(self.READ_BLOCK, expected_len - len(buf)))
-                                if not part_b:
-                                    break
-                                buf.extend(part_b)
-                                added_this_try += len(part_b)
-                                with speed_lock:
-                                    state["live_bytes"] += len(part_b)
-                            if len(buf) == expected_len:
-                                data = bytes(buf)
-                                break
-                            raise RuntimeError(f"Eksik dilim ({len(buf)}/{expected_len})")
-                    except Exception as ex:
-                        last_ex = ex
-                        if added_this_try > 0:
-                            with speed_lock:
-                                state["live_bytes"] = max(state["written_bytes"], state["live_bytes"] - added_this_try)
-                        time.sleep(min(2.0, 0.5 * (attempt + 1)))
-
-                if data is None:
-                    with cond:
-                        if not self._cancel_flag and not self._pause_flag:
-                            state["errors"].append(f"Dilim #{c_idx + 1}: {last_ex}")
-                        cond.notify_all()
+        def _refresh_signed_url():
+            if not allow_reprobe or self._cancel_flag or self._pause_flag:
+                return
+            with url_lock:
+                if (time.monotonic() - url_box["last_refresh"]) < 5.0:
                     return
+                url_box["last_refresh"] = time.monotonic()
+            try:
+                ok_r, new_u, _, _, _ = self._probe_url(orig_url, headers)
+                if ok_r and new_u:
+                    with url_lock:
+                        url_box["url"] = new_u
+                    logger.debug("İndirme CDN yönlendirme URL'si tazelendi.")
+            except Exception as e:
+                logger.debug("URL tazeleme atlandı: %s", e)
 
+        def _fetch_one_chunk(c_idx: int, worker_sess, force_fresh: bool = False) -> tuple:
+            """Tek bir 4 MB dilimi çeker. (data_or_None, should_recycle_session, last_err)"""
+            s_off, e_off = chunks[c_idx]
+            expected_len = (e_off - s_off) + 1
+            last_ex = None
+            recycle = force_fresh
+
+            for attempt in range(5):
+                if self._cancel_flag or self._pause_flag or state["errors"]:
+                    return None, True, "aborted"
                 with cond:
-                    state["ready"][c_idx] = data
+                    if c_idx in state["ready"] or c_idx < state["next_write"]:
+                        return None, False, "already_done"
+
+                added_this_try = 0
+                r = None
+                use_sess = worker_sess
+                own_sess = False
+                if recycle or attempt > 0 or use_sess is None:
+                    use_sess = self._make_session(1)
+                    own_sess = True
+
+                try:
+                    with url_lock:
+                        cur_url = url_box["url"]
+                    req_h = dict(headers)
+                    req_h["Range"] = f"bytes={s_off}-{e_off}"
+                    if attempt > 0 or force_fresh:
+                        req_h["Connection"] = "close"
+
+                    r = use_sess.get(
+                        cur_url,
+                        headers=req_h,
+                        stream=True,
+                        timeout=(self.CONNECT_TIMEOUT, self.READ_TIMEOUT),
+                    )
+                    self._register_resp(r)
+                    if r.status_code in (403, 410) and allow_reprobe:
+                        _refresh_signed_url()
+                        raise RuntimeError(f"HTTP {r.status_code} (URL yenilendi)")
+                    if r.status_code not in (200, 206):
+                        raise RuntimeError(f"HTTP {r.status_code}")
+
+                    buf = bytearray()
+                    r.raw.decode_content = False
+                    t_chunk_start = time.monotonic()
+                    t_last_data = t_chunk_start
+
+                    while len(buf) < expected_len:
+                        if self._cancel_flag or self._pause_flag or state["errors"]:
+                            return None, True, "aborted"
+                        with cond:
+                            if c_idx in state["ready"] or c_idx < state["next_write"]:
+                                return None, False, "already_done"
+
+                        part_b = r.raw.read(min(self.READ_BLOCK, expected_len - len(buf)))
+                        now = time.monotonic()
+                        if not part_b:
+                            break
+                        buf.extend(part_b)
+                        added_this_try += len(part_b)
+                        t_last_data = now
+                        with speed_lock:
+                            state["live_bytes"] += len(part_b)
+                            global_spd = state["ema_spd"]
+
+                        # Yavaşlayan / CDN-throttled TCP bağlantısı tespiti (yavaş ev internetini bozmaz!)
+                        elapsed_c = now - t_chunk_start
+                        if elapsed_c >= self.THROTTLE_CHECK_SEC and len(buf) < expected_len:
+                            my_spd = len(buf) / max(0.1, elapsed_c)
+                            # Hat hızlıyken (>1.2 MB/s) tek bağlantı sürünüyorsa veya bağlantı tamamen ölmüşse (<8 KB/s) tazele!
+                            if (
+                                global_spd > 1.2 * 1024 * 1024
+                                and my_spd < max(180 * 1024, global_spd / (n_workers * 4.5))
+                            ) or my_spd < 8 * 1024:
+                                logger.debug(
+                                    "Yavaş TCP bağlantısı yenileniyor (dilim #%d: %.0f KB/s, toplam %.1f MB/s)",
+                                    c_idx, my_spd / 1024.0, global_spd / (1024 * 1024),
+                                )
+                                _force_abort_response(r)
+                                raise RuntimeError("Throttled connection recycled")
+                        if (now - t_last_data) >= self.STALL_SEC:
+                            _force_abort_response(r)
+                            raise RuntimeError("Socket stalled")
+
+                    if len(buf) == expected_len:
+                        return bytes(buf), (own_sess or recycle), None
+                    raise RuntimeError(f"Eksik dilim ({len(buf)}/{expected_len})")
+                except Exception as ex:
+                    last_ex = ex
+                    recycle = True
+                    if added_this_try > 0:
+                        with speed_lock:
+                            state["live_bytes"] = max(state["written_bytes"], state["live_bytes"] - added_this_try)
+                    if self._cancel_flag or self._pause_flag:
+                        return None, True, "aborted"
+                    # Kısa, kesilebilir bekleme (Duraklat anında 0ms'de uyanır!)
+                    self._stop_event.wait(timeout=min(1.2, 0.25 * (attempt + 1)))
+                finally:
+                    if r is not None:
+                        self._unregister_resp(r)
+                        try:
+                            r.close()
+                        except Exception:
+                            pass
+                    if own_sess:
+                        self._close_session(use_sess)
+
+            return None, True, str(last_ex)
+
+        def _fetch_worker():
+            worker_sess = self._make_session(1)
+            chunks_on_sess = 0
+            try:
+                while True:
+                    with cond:
+                        while (
+                            (state["next_assign"] - state["next_write"]) >= max_buffered
+                            and not self._cancel_flag and not self._pause_flag and not state["errors"]
+                        ):
+                            cond.wait(timeout=0.20)
+                        if self._cancel_flag or self._pause_flag or state["errors"] or state["next_assign"] >= total_chunks:
+                            return
+                        c_idx = state["next_assign"]
+                        state["next_assign"] += 1
+                        state["in_flight_since"][c_idx] = time.monotonic()
+
+                    # Uzun süreli bağlantılarda CDN hız düşürmesini önlemek için periyodik taze oturum
+                    if chunks_on_sess >= self.RECYCLE_AFTER_CHUNKS:
+                        self._close_session(worker_sess)
+                        worker_sess = self._make_session(1)
+                        chunks_on_sess = 0
+
+                    data, should_recycle, err = _fetch_one_chunk(c_idx, worker_sess, force_fresh=False)
+                    chunks_on_sess += 1
+                    if should_recycle:
+                        self._close_session(worker_sess)
+                        worker_sess = self._make_session(1)
+                        chunks_on_sess = 0
+
+                    if err == "already_done":
+                        continue
+                    if self._cancel_flag or self._pause_flag:
+                        return
+                    if data is None:
+                        with cond:
+                            if not self._cancel_flag and not self._pause_flag:
+                                state["errors"].append(f"Dilim #{c_idx + 1}: {err}")
+                            cond.notify_all()
+                        return
+
+                    with cond:
+                        state["in_flight_since"].pop(c_idx, None)
+                        if c_idx >= state["next_write"] and c_idx not in state["ready"]:
+                            state["ready"][c_idx] = data
+                        cond.notify_all()
+            finally:
+                self._close_session(worker_sess)
+
+        def _hedge_chunk(c_idx: int):
+            """Head-of-line tıkanmasını kırmak için geciken ilk dilimi taze bağlantıda paralel çeker."""
+            data, _, err = _fetch_one_chunk(c_idx, None, force_fresh=True)
+            if data is not None and not self._cancel_flag and not self._pause_flag:
+                with cond:
+                    state["in_flight_since"].pop(c_idx, None)
+                    if c_idx >= state["next_write"] and c_idx not in state["ready"]:
+                        state["ready"][c_idx] = data
                     cond.notify_all()
 
         mode = "r+b" if (existing > 0 and part_path.is_file()) else "wb"
         t_last = time.monotonic()
         b_last = existing
-        ema_spd = 0.0
         conn_lbl = f"{n_workers}x"
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
-            futs = [pool.submit(_fetch_worker) for _ in range(n_workers)]
-            try:
-                with open(part_path, mode, buffering=4 * 1024 * 1024) as f:
-                    if existing > 0 and mode == "r+b":
-                        f.seek(existing)
-                        f.truncate(existing)
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=n_workers + 2)
+        futs = [pool.submit(_fetch_worker) for _ in range(n_workers)]
+        try:
+            with open(part_path, mode, buffering=4 * 1024 * 1024) as f:
+                if existing > 0 and mode == "r+b":
+                    f.seek(existing)
+                    f.truncate(existing)
 
-                    while True:
-                        to_write = []
-                        with cond:
-                            while (
-                                state["next_write"] not in state["ready"]
-                                and state["next_write"] < total_chunks
-                                and not self._cancel_flag and not self._pause_flag and not state["errors"]
+                while True:
+                    to_write = []
+                    hedge_target = None
+                    with cond:
+                        while (
+                            state["next_write"] not in state["ready"]
+                            and state["next_write"] < total_chunks
+                            and not self._cancel_flag and not self._pause_flag and not state["errors"]
+                        ):
+                            # Geciken ilk dilim tespiti -> ikiz (hedged) istek aç
+                            nw = state["next_write"]
+                            t_started = state["in_flight_since"].get(nw)
+                            if (
+                                t_started is not None
+                                and nw not in state["hedged"]
+                                and len(state["ready"]) >= 2
+                                and (time.monotonic() - t_started) >= self.HEDGE_AFTER_SEC
                             ):
-                                cond.wait(timeout=0.45)
-                                now = time.monotonic()
-                                if (now - t_last) >= 0.50:
-                                    with speed_lock:
-                                        cur_b = min(file_size, state["live_bytes"])
-                                    inst = max(0.0, (cur_b - b_last) / max(0.05, now - t_last))
-                                    ema_spd = inst if ema_spd <= 0 else (0.65 * ema_spd + 0.35 * inst)
-                                    self._emit_prog(base_done + cur_b, grand_total, ema_spd, conn_lbl, "downloading", part_note)
-                                    t_last = now
-                                    b_last = cur_b
+                                state["hedged"].add(nw)
+                                hedge_target = nw
+                                break
 
-                            while state["next_write"] in state["ready"]:
-                                to_write.append(state["ready"].pop(state["next_write"]))
-                                state["next_write"] += 1
-                            if to_write:
-                                cond.notify_all()
+                            cond.wait(timeout=0.25)
+                            now = time.monotonic()
+                            if (now - t_last) >= 0.30:
+                                with speed_lock:
+                                    cur_b = min(file_size, state["live_bytes"])
+                                inst = max(0.0, (cur_b - b_last) / max(0.05, now - t_last))
+                                prev_ema = state["ema_spd"]
+                                ema = inst if prev_ema <= 0 else (0.55 * prev_ema + 0.45 * inst)
+                                with speed_lock:
+                                    state["ema_spd"] = ema
+                                self._emit_prog(base_done + cur_b, grand_total, ema, conn_lbl, "downloading", part_note)
+                                t_last = now
+                                b_last = cur_b
 
-                            done_writing = (state["next_write"] >= total_chunks)
-                            aborted = self._cancel_flag or self._pause_flag or bool(state["errors"])
+                        while state["next_write"] in state["ready"]:
+                            to_write.append(state["ready"].pop(state["next_write"]))
+                            state["in_flight_since"].pop(state["next_write"], None)
+                            state["hedged"].discard(state["next_write"])
+                            state["next_write"] += 1
+                        if to_write:
+                            cond.notify_all()
 
-                        # Diske sıralı yazım kilidin DIŞINDA yapılır -> ağ iş parçacıkları hiç beklemez!
-                        for blk in to_write:
-                            f.write(blk)
-                            state["written_bytes"] += len(blk)
+                        done_writing = (state["next_write"] >= total_chunks)
+                        aborted = self._cancel_flag or self._pause_flag or bool(state["errors"])
 
-                        now = time.monotonic()
-                        if (now - t_last) >= 0.50:
-                            with speed_lock:
-                                cur_b = min(file_size, max(state["written_bytes"], state["live_bytes"]))
-                            inst = max(0.0, (cur_b - b_last) / max(0.05, now - t_last))
-                            ema_spd = inst if ema_spd <= 0 else (0.65 * ema_spd + 0.35 * inst)
-                            self._emit_prog(base_done + cur_b, grand_total, ema_spd, conn_lbl, "downloading", part_note)
-                            t_last = now
-                            b_last = cur_b
+                    if hedge_target is not None and not aborted:
+                        logger.debug("Head-of-line kurtarma: dilim #%d için ikiz istek açıldı", hedge_target)
+                        futs.append(pool.submit(_hedge_chunk, hedge_target))
 
-                        if done_writing or aborted:
-                            break
-                    f.flush()
-            finally:
-                with cond:
-                    cond.notify_all()
-                concurrent.futures.wait(futs)
-                self._cond = None
+                    # Diske sıralı yazım kilidin DIŞINDA yapılır -> ağ iş parçacıkları hiç beklemez!
+                    for blk in to_write:
+                        f.write(blk)
+                        state["written_bytes"] += len(blk)
+
+                    now = time.monotonic()
+                    if (now - t_last) >= 0.30:
+                        with speed_lock:
+                            cur_b = min(file_size, max(state["written_bytes"], state["live_bytes"]))
+                        inst = max(0.0, (cur_b - b_last) / max(0.05, now - t_last))
+                        prev_ema = state["ema_spd"]
+                        ema = inst if prev_ema <= 0 else (0.55 * prev_ema + 0.45 * inst)
+                        with speed_lock:
+                            state["ema_spd"] = ema
+                        self._emit_prog(base_done + cur_b, grand_total, ema, conn_lbl, "downloading", part_note)
+                        t_last = now
+                        b_last = cur_b
+
+                    if done_writing or aborted:
+                        break
+                f.flush()
+        finally:
+            if self._cancel_flag or self._pause_flag or state["errors"]:
+                self._stop_event.set()
+                self._abort_active_network()
+            with cond:
+                cond.notify_all()
+            # Duraklat/İptal anında soketler zaten kesildi; en fazla 0.5 sn bekle, arayüzü hiç kitleme!
+            wait_sec = 0.5 if (self._cancel_flag or self._pause_flag) else 5.0
+            concurrent.futures.wait(futs, timeout=wait_sec)
+            pool.shutdown(wait=False, cancel_futures=True)
+            self._cond = None
 
         if self._cancel_flag:
             return False, 0, "cancelled"
@@ -453,7 +785,7 @@ class HFDownloadManager(QObject):
                 if isinstance(saved, dict):
                     for tid, t in saved.items():
                         if isinstance(t, dict):
-                            if t.get("status") in ("downloading", "queued"):
+                            if t.get("status") in ("downloading", "queued", "pausing"):
                                 t["status"] = "paused"
                                 t["speed_mbps"] = 0.0
                                 t["eta"] = "Duraklatıldı"
@@ -464,8 +796,13 @@ class HFDownloadManager(QObject):
     def _save_db(self):
         try:
             HF_DOWNLOADS_DB.parent.mkdir(parents=True, exist_ok=True)
+            # İç geçici önbellekleri diske yazma
+            clean = {
+                tid: {k: v for k, v in t.items() if not k.startswith("_")}
+                for tid, t in self.tasks.items()
+            }
             tmp = HF_DOWNLOADS_DB.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(self.tasks, indent=2, ensure_ascii=False), encoding="utf-8")
+            tmp.write_text(json.dumps(clean, indent=2, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp, HF_DOWNLOADS_DB)
         except Exception:
             pass
@@ -528,6 +865,7 @@ class HFDownloadManager(QObject):
             return
         task["status"] = "downloading"
         task["error"] = ""
+        task["eta"] = "Bağlanıyor..."
         self.task_updated.emit(tid, dict(task))
 
         w = _MultiSegmentDownloadWorker(task, parent=self)
@@ -542,7 +880,12 @@ class HFDownloadManager(QObject):
         if not t:
             return
         if tid in self._workers:
+            t["status"] = "paused"
+            t["speed_mbps"] = 0.0
+            t["eta"] = "Duraklatıldı"
+            self.task_updated.emit(tid, dict(t))
             self._workers[tid].request_pause()
+            self.active_count_changed.emit(self.active_count())
         elif t.get("status") == "queued":
             t["status"] = "paused"
             t["eta"] = "Duraklatıldı"
@@ -555,9 +898,20 @@ class HFDownloadManager(QObject):
         if not t:
             return
         if t.get("status") in ("paused", "error"):
+            # Eski iş parçacığı hâlâ kapanıyorsa çakışmadan ayrıl, yenisi anında başlasın!
+            old_w = self._workers.pop(tid, None)
+            if old_w is not None:
+                try:
+                    old_w.progress.disconnect(self._on_worker_progress)
+                    old_w.finished_task.disconnect(self._on_worker_finished)
+                except Exception:
+                    pass
+                old_w.request_pause()
+                old_w.wait(800)
+                old_w.deleteLater()
             t["status"] = "queued"
             t["error"] = ""
-            t["eta"] = "Kuyrukta..."
+            t["eta"] = "Bağlanıyor..."
             self._save_db()
             self.task_updated.emit(tid, dict(t))
             self._pump_queue()
@@ -567,6 +921,10 @@ class HFDownloadManager(QObject):
         if not t:
             return
         if tid in self._workers:
+            t["status"] = "cancelled"
+            t["speed_mbps"] = 0.0
+            t["eta"] = "İptal ediliyor..."
+            self.task_updated.emit(tid, dict(t))
             self._workers[tid].request_cancel()
         else:
             _MultiSegmentDownloadWorker._cleanup_partials(Path(t["target_dir"]), t.get("parts") or [])
@@ -595,17 +953,24 @@ class HFDownloadManager(QObject):
         for w in list(self._workers.values()):
             w.request_pause()
         for w in list(self._workers.values()):
-            w.wait(1500)
+            w.wait(1000)
         self._save_db()
 
     def _on_worker_progress(self, tid: str, info: dict):
         t = self.tasks.get(tid)
         if not t:
             return
+        # Kullanıcı az önce Duraklat/İptal bastıysa eski sinyal akışının durumu geri çevirmesini engelle
+        if t.get("status") in ("paused", "cancelled") and info.get("status") == "downloading":
+            return
         t.update(info)
         self.task_updated.emit(tid, dict(t))
 
     def _on_worker_finished(self, tid: str, ok: bool, reason: str):
+        sender = self.sender()
+        cur_w = self._workers.get(tid)
+        if cur_w is not None and sender is not None and cur_w is not sender:
+            return
         w = self._workers.pop(tid, None)
         if w:
             w.deleteLater()

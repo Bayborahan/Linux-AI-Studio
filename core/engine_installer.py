@@ -463,6 +463,9 @@ def _find_release_assets_by_backend(repo: str, per_page: int = 12) -> dict:
 def _cmake_flags_for_backend(backend: str, eng_id: str = "") -> list:
     b = backend.lower()
     flags = ["-DCMAKE_BUILD_TYPE=Release"]
+    if eng_id == "heartmula":
+        # model_specs/*.json dosyalarını doğrudan ikiliye göm (harici model_specs eksikliği hatasını önler)
+        flags.append("-DAUDIOCPP_DEPLOYMENT_BUILD=ON")
     if b == "vulkan":
         flags.append("-DGGML_VULKAN=ON")
         if eng_id == "heartmula":
@@ -480,6 +483,73 @@ def _cmake_flags_for_backend(backend: str, eng_id: str = "") -> list:
     else:
         flags.append("-DGGML_NATIVE=ON")
     return flags
+
+
+def _copy_audio_cpp_model_specs(search_root: Path, target_dir: Path) -> int:
+    """audio.cpp (HeartMuLa / MuLaCover) model_specs/*.json sözleşme dosyalarını hedef dizine kopyalar."""
+    if not search_root or not search_root.is_dir():
+        return 0
+    dst_specs = target_dir / "model_specs"
+    copied = 0
+    for root, dirs, files in os.walk(search_root):
+        if ".git" in Path(root).parts:
+            continue
+        if Path(root).name == "model_specs":
+            dst_specs.mkdir(parents=True, exist_ok=True)
+            for fn in files:
+                if fn.lower().endswith(".json"):
+                    shutil.copy2(Path(root) / fn, dst_specs / fn)
+                    copied += 1
+    return copied
+
+
+def find_audio_cpp_model_specs(bin_path: Path, family: str = "heartmula"):
+    """Kurulu audio.cpp ikilisi için geçerli model_specs dizinini (veya .json yolunu) arar."""
+    bp = Path(bin_path)
+    spec_name = f"{(family or 'heartmula').lower()}.json"
+    candidates = [
+        bp.parent / "model_specs",
+        bp.parent.parent / "model_specs",
+        get_engines_root() / "Music_TTS" / "heartmula" / "model_specs",
+        PROJECT_ROOT / "engines" / "Music_TTS" / "heartmula" / "model_specs",
+    ]
+    for cdir in candidates:
+        if cdir.is_dir() and (cdir / spec_name).is_file():
+            return cdir
+    return None
+
+
+def ensure_heartmula_model_specs(bin_path: Path, family: str = "heartmula", log_cb=None):
+    """
+    model_specs/{family}.json yerelde yoksa 0xShug0/audio.cpp deposundan indirip
+    engines/Music_TTS/heartmula/model_specs/ altına kaydeder.
+    """
+    existing = find_audio_cpp_model_specs(bin_path, family=family)
+    if existing is not None:
+        return existing
+
+    dst_dir = Path(bin_path).parent.parent / "model_specs"
+    if not os.access(Path(bin_path).parent.parent, os.W_OK):
+        dst_dir = get_engines_root() / "Music_TTS" / "heartmula" / "model_specs"
+
+    wanted = list(dict.fromkeys([f"{(family or 'heartmula').lower()}.json", "heartmula.json", "mulacover.json"]))
+    fetched = 0
+    try:
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for fn in wanted:
+            raw_url = f"https://raw.githubusercontent.com/0xShug0/audio.cpp/main/model_specs/{fn}"
+            r = requests.get(raw_url, headers=_gh_headers(), timeout=12)
+            if r.status_code == 200 and r.text.strip().startswith("{"):
+                (dst_dir / fn).write_text(r.text, encoding="utf-8")
+                fetched += 1
+        if fetched > 0 and (dst_dir / f"{(family or 'heartmula').lower()}.json").is_file():
+            if callable(log_cb):
+                log_cb(f"[✓] Eksik audio.cpp model_specs dosyaları indirildi ({fetched} dosya -> {dst_dir})")
+            return dst_dir
+    except Exception as e:
+        if callable(log_cb):
+            log_cb(f"[!] model_specs otomatik indirilemedi: {e}")
+    return None
 
 
 def _write_mula_wrapper(backend_dir: Path):
@@ -737,6 +807,7 @@ def install_native_cmake_multi(eng_id: str, repo_slug: str, repo_url: str, base_
                     _extract_archive(arch, ext_dir)
                     count = _flatten_binaries(ext_dir, b_dir, keep_prefixes)
                     if eng_id == "heartmula":
+                        _copy_audio_cpp_model_specs(ext_dir, b_dir)
                         _write_mula_wrapper(b_dir)
                     abi_ok, abi_msg = _check_dir_abi_compatible(b_dir, keep_prefixes)
                     if abi_ok:
@@ -798,6 +869,7 @@ def install_native_cmake_multi(eng_id: str, repo_slug: str, repo_url: str, base_
                                     count += 1
 
                     if eng_id == "heartmula":
+                        _copy_audio_cpp_model_specs(src, b_dir)
                         _write_mula_wrapper(b_dir)
 
                     if count > 0:

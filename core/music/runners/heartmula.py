@@ -9,6 +9,7 @@ import tempfile
 import subprocess
 from pathlib import Path
 from core.hardware_detector import HardwareDetector
+from core.engine_installer import ensure_heartmula_model_specs
 from core.music.audio_utils import (
     get_music_output_dir,
     eliminate_mid_track_silent_gaps,
@@ -43,6 +44,7 @@ class HeartMuLaRunnerMixin:
         out_dir = get_music_output_dir()
         env = self._build_env_for_gpu(active_backend, params.get("dit_gpu", "auto"), bin_path.parent)
         backend_arg = active_backend if active_backend in ("vulkan", "cuda", "cpu") else "vulkan"
+        spec_dir = ensure_heartmula_model_specs(bin_path, family=family, log_cb=self.log_received.emit)
 
         self.stage_changed.emit(1, "Hazırlık")
         self.generation_progress.emit(6, f"{family.upper()} hazırlanıyor ({backend_arg.upper()})...")
@@ -79,10 +81,15 @@ class HeartMuLaRunnerMixin:
                 "--top-p", str(comp["top_p"]),
                 "--repetition-penalty", str(comp.get("repetition_penalty", 1.05)),
                 "--guidance-scale", str(comp["cfg_lm"]),
+                "--num-inference-steps", str(max(1, steps)),
                 "--out-format", "pcm24",
                 "--seed", str(s_now),
                 "--out", out_wav,
             ]
+            if str(params.get("vram_profile") or "auto") == "low":
+                cmd.extend(["--session-option", "mem_saver=true"])
+            if spec_dir is not None:
+                cmd.extend(["--model-spec-override", str(spec_dir)])
             if backend_arg != "cpu":
                 cmd.extend(["--device", "0"])
             rep_s = float(params.get("repaint_start") or 0.0)
@@ -131,6 +138,13 @@ class HeartMuLaRunnerMixin:
                             return
                 if rc != 0 or not os.path.isfile(out_wav):
                     joined_hm2 = "\n".join(lines).lower()
+                    if "model spec not found" in joined_hm2 or "model contract spec not found" in joined_hm2:
+                        self.generation_finished.emit(
+                            False,
+                            f"{family} hatası: audio.cpp için 'model_specs/{family}.json' sözleşme dosyası bulunamadı. "
+                            "Ayarlar -> Motor Yönetimi'nden HeartMuLa motorunu güncelleyin veya internet bağlantısıyla tekrar deneyin."
+                        )
+                        return
                     if "no finite logits" in joined_hm2:
                         self.generation_finished.emit(
                             False,
