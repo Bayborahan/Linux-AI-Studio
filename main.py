@@ -13,13 +13,25 @@ try:
 except Exception:
     faulthandler.enable()
 
-from PyQt6.QtWidgets import QApplication, QMainWindow, QWidget, QHBoxLayout, QStackedWidget
+from PyQt6.QtWidgets import QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QStackedWidget
 from PyQt6.QtGui import QIcon
 from PyQt6.QtCore import Qt, QTimer, pyqtSlot
 
 from ui.styles import get_stylesheet
-from ui.sidebar import Sidebar
+from ui.sidebar import (
+    Sidebar,
+    PAGE_CHAT,
+    PAGE_LIBRARY,
+    PAGE_MUSIC,
+    PAGE_PHOTO,
+    PAGE_VIDEO,
+    PAGE_MODELS,
+    PAGE_HF,
+    PAGE_SERVER,
+    PAGE_SETTINGS,
+)
 from ui.views.chat_view import ChatView
+from ui.views.library_view import LibraryView
 from ui.views.music_view import MusicStudioView
 from ui.views.photo_view import PhotoStudioView
 from ui.views.video_view import VideoStudioView
@@ -27,6 +39,8 @@ from ui.views.models_view import ModelsView
 from ui.views.server_view import ServerView
 from ui.views.settings_view import SettingsView
 from ui.views.hf_view import HuggingFaceView
+from ui.widgets.mini_player_bar import PersistentMiniPlayerBar
+from core.library import LibraryManager
 from core.logger import setup_logging, get_logger, install_global_excepthook
 from core.config_manager import ConfigManager
 from core.model_config_store import ModelConfigStore
@@ -76,6 +90,7 @@ class LinuxAIStudio(QMainWindow):
         self.resize(1380, 900)
         self.config = ConfigManager()
         self.model_store = ModelConfigStore()
+        self.library_mgr = LibraryManager(config=self.config)
 
         self.icons_dir = Path(__file__).resolve().parent / "assets" / "icons"
         self.logo_path = str(self.icons_dir / "app_logo.svg")
@@ -110,13 +125,28 @@ class LinuxAIStudio(QMainWindow):
             if self._last_drawer_llm_path and os.path.isfile(self._last_drawer_llm_path):
                 self.sidebar.llm_card.set_target_model(os.path.basename(self._last_drawer_llm_path))
         self.models_view.selected_llm_changed.connect(self._on_models_llm_selected)
-        self.chat_view.open_models_requested.connect(lambda: self.sidebar._handle_click(4))
+        self.chat_view.open_models_requested.connect(lambda: self.sidebar._handle_click(PAGE_MODELS))
         self.chat_view.studio_bridge_requested.connect(self._bridge_chat_to_studio)
+        self.chat_view.studio_media_generated.connect(self._on_chat_studio_media_generated)
+        self.chat_view.studio_open_result_requested.connect(self._on_chat_open_studio_result)
+        self.chat_view.studio_send_to_video_i2v.connect(self._send_photo_to_video_i2v)
+        self.chat_view.studio_job_started.connect(self._on_chat_studio_job_started)
+        self.chat_view.studio_progress_updated.connect(self._on_chat_studio_progress)
+        self.chat_view.studio_log_received.connect(self._on_chat_studio_log)
+        self.chat_view.play_library_music_requested.connect(self.mini_player_bar.play_tracks)
+        self.chat_view.seek_library_music_requested.connect(self.mini_player_bar.seek_to_seconds)
+        self.library_view.play_music_requested.connect(self.mini_player_bar.play_tracks)
+        self.library_view.open_media_in_chat.connect(self._open_library_media_in_chat)
+        self.library_view.ask_chat_with_item.connect(self._ask_chat_with_library_item)
+        self.library_view.send_image_to_photo.connect(self._send_video_frame_to_photo)
+        self.library_view.send_image_to_video.connect(self._send_photo_to_video_i2v)
+        i18n.language_changed.connect(self.library_view.retranslate_ui)
         self.models_view.load_llm_requested.connect(self._load_specific_llm)
         self.models_view.unload_llm_requested.connect(self.llm_engine.stop_server)
         self.models_view.open_studio_requested.connect(self._open_model_in_studio)
         self.settings_view.paths_changed.connect(self._refresh_all_model_lists)
         self.hf_view.download_completed.connect(self._on_hf_download_finished)
+        self.hf_view.open_model_requested.connect(self._on_hf_open_downloaded_model)
         self.settings_view.hardware_changed.connect(self.models_view.refresh_hardware_context)
         self.models_view.hardware_changed.connect(lambda: self.settings_view.reload_hardware_allocation("llm"))
         self.settings_view.hardware_changed.connect(self.music_view.sync_hardware_from_config)
@@ -183,11 +213,21 @@ class LinuxAIStudio(QMainWindow):
         self.sidebar = Sidebar(llm_engine=self.llm_engine)
         main_layout.addWidget(self.sidebar)
 
+        right_container = QWidget()
+        right_layout = QVBoxLayout(right_container)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(0)
+
         self.stacked_widget = QStackedWidget()
-        main_layout.addWidget(self.stacked_widget)
+        right_layout.addWidget(self.stacked_widget, 1)
+
+        self.mini_player_bar = PersistentMiniPlayerBar(self)
+        right_layout.addWidget(self.mini_player_bar)
+        main_layout.addWidget(right_container, 1)
 
         self.hf_view = HuggingFaceView()
-        self.chat_view = ChatView(llm_engine=self.llm_engine, gateway=self.api_gateway)
+        self.chat_view = ChatView(llm_engine=self.llm_engine, gateway=self.api_gateway, library_manager=self.library_mgr)
+        self.library_view = LibraryView(library_manager=self.library_mgr)
         self.music_view = MusicStudioView(llm_engine=self.llm_engine, gateway=self.api_gateway, download_manager=self.hf_view.dl_mgr)
         self.photo_view = PhotoStudioView(llm_engine=self.llm_engine, gateway=self.api_gateway, download_manager=self.hf_view.dl_mgr)
         self.video_view = VideoStudioView(llm_engine=self.llm_engine, gateway=self.api_gateway, download_manager=self.hf_view.dl_mgr)
@@ -196,7 +236,7 @@ class LinuxAIStudio(QMainWindow):
         self.settings_view = SettingsView(on_appearance_changed=self.apply_theme_and_font)
 
         for v in (
-            self.chat_view, self.music_view, self.photo_view, self.video_view,
+            self.chat_view, self.library_view, self.music_view, self.photo_view, self.video_view,
             self.models_view, self.hf_view, self.server_view, self.settings_view
         ):
             self.stacked_widget.addWidget(v)
@@ -216,8 +256,16 @@ class LinuxAIStudio(QMainWindow):
         self.tray_manager.set_state("active" if st in ("active", "loading") else st)
 
     def _jump_to_hf_downloads(self):
-        self.sidebar._handle_click(5)
+        self.sidebar._handle_click(PAGE_HF)
         self.hf_view.main_tabs.setCurrentIndex(self.hf_view.downloads_tab_idx)
+
+    def _open_library_media_in_chat(self, payload: dict):
+        self.sidebar._handle_click(PAGE_CHAT)
+        self.chat_view.open_library_media_card(payload)
+
+    def _ask_chat_with_library_item(self, prompt_text: str, item: dict):
+        self.sidebar._handle_click(PAGE_CHAT)
+        self.chat_view.ask_about_library_item(prompt_text, item)
 
     def _check_app_updates_on_startup(self):
         if not self.config.get("auto_check_updates", True):
@@ -271,13 +319,39 @@ class LinuxAIStudio(QMainWindow):
         self.settings_view._check_versions()
         self._refresh_all_model_lists()
 
+    def _on_hf_open_downloaded_model(self, category: str, model_path: str):
+        if category == "llm":
+            self.sidebar._handle_click(PAGE_CHAT)
+            if model_path and os.path.isfile(model_path):
+                self._load_specific_llm(model_path)
+            else:
+                self.sidebar._handle_click(PAGE_MODELS)
+            return
+        self._open_model_in_studio(category, model_path)
+
     def _on_hf_download_finished(self, task: dict):
         self._refresh_all_model_lists()
         self.models_view.reload_open_drawer_if_any()
+        if isinstance(task, dict) and task.get("linked"):
+            return
+        mname = (task or {}).get("display_name") or (task or {}).get("repo_id") or "Model"
+        vnote = str((task or {}).get("verified_note") or "").strip()
+        if hasattr(self, "tray_manager") and self.tray_manager.tray_icon:
+            body = i18n.tr(
+                "hf.tray_dl_done",
+                "{name} indirildi ve doğrulandı{vnote}. Kullanıma hazır!",
+                name=mname,
+                vnote=(f" ({vnote})" if vnote else ""),
+            )
+            self.tray_manager.tray_icon.showMessage(
+                "Linux AI Studio",
+                body,
+                self.tray_manager.tray_icon.MessageIcon.Information,
+                4000,
+            )
         missing = [eid for eid in get_missing_engines_for_task(task) if eid not in self._active_auto_engine_ids]
         if missing:
             names = ", ".join(ENGINES_CATALOG.get(eid, {}).get("name", eid) for eid in missing)
-            mname = (task or {}).get("display_name") or (task or {}).get("repo_id") or "Model"
             reason = i18n.pick(
                 f"'{mname}' indirildi. Bu modeli çalıştırmak için gerekli motor ({names}) sistemde kurulu değil — otomatik olarak kuruluyor...",
                 f"'{mname}' downloaded. The required inference engine ({names}) is not installed yet — installing automatically..."
@@ -285,26 +359,28 @@ class LinuxAIStudio(QMainWindow):
             QTimer.singleShot(200, lambda m=missing, r=reason: self._open_engine_setup_dialog(auto_engines=m, reason_text=r))
 
     def _jump_to_hardware_settings(self):
-        self.sidebar._handle_click(7)
+        self.sidebar._handle_click(PAGE_SETTINGS)
         self.settings_view.open_hardware_tab()
 
     def _on_page_changed(self, idx: int):
-        if idx == 0:  # Sohbet
+        if idx == PAGE_CHAT:  # Sohbet
             self.chat_view._refresh_llm_models()
-        elif idx == 1:  # Müzik Studio
+        elif idx == PAGE_LIBRARY:  # Kütüphane
+            self.library_view.refresh_view()
+        elif idx == PAGE_MUSIC:  # Müzik Studio
             self.music_view.sync_hardware_from_config()
-        elif idx == 2:  # Görsel Studio
+        elif idx == PAGE_PHOTO:  # Görsel Studio
             self.photo_view.sync_hardware_from_config()
-        elif idx == 3:  # Video Studio
+        elif idx == PAGE_VIDEO:  # Video Studio
             self.video_view.sync_hardware_from_config()
-        elif idx == 4:  # Modeller
+        elif idx == PAGE_MODELS:  # Modeller
             self.models_view.ensure_loaded()
             self.models_view.refresh_hardware_context()
-        elif idx == 5:  # Hugging Face
+        elif idx == PAGE_HF:  # Hugging Face
             self.hf_view.ensure_loaded()
-        elif idx == 7:  # Ayarlar
+        elif idx == PAGE_SETTINGS:  # Ayarlar
             self.settings_view.reload_hardware_allocation()
-        elif idx == 6:  # Sunucu
+        elif idx == PAGE_SERVER:  # Sunucu
             st = "loaded" if self.llm_engine.is_running() else ("loading" if self.llm_engine.is_loading() else "idle")
             self.server_view._refresh_active_model_badge(st)
 
@@ -364,7 +440,7 @@ class LinuxAIStudio(QMainWindow):
             chosen = found[0]["path"] if found else ""
 
         if not chosen or not os.path.isfile(chosen):
-            self.sidebar._handle_click(4)
+            self.sidebar._handle_click(PAGE_MODELS)
             return
 
         model_meta = drawer_info if drawer_info.get("path") == chosen else None
@@ -377,17 +453,17 @@ class LinuxAIStudio(QMainWindow):
         self.video_view._refresh_models()
 
     def _send_photo_to_video_i2v(self, img_path: str):
-        self.sidebar._handle_click(3)
+        self.sidebar._handle_click(PAGE_VIDEO)
         if hasattr(self.video_view, "set_i2v_from_photo"):
             self.video_view.set_i2v_from_photo(img_path)
 
     def _send_video_frame_to_photo(self, frame_png: str):
-        self.sidebar._handle_click(2)
+        self.sidebar._handle_click(PAGE_PHOTO)
         if hasattr(self.photo_view, "_import_external_image"):
             self.photo_view._import_external_image(frame_png)
 
     def _bridge_chat_to_studio(self, category: str, prompt_text: str):
-        idx_map = {"music": 1, "photo": 2, "video": 3}
+        idx_map = {"music": PAGE_MUSIC, "photo": PAGE_PHOTO, "video": PAGE_VIDEO}
         target_idx = idx_map.get(category)
         if target_idx is None:
             return
@@ -399,8 +475,126 @@ class LinuxAIStudio(QMainWindow):
         elif category == "video" and hasattr(self.video_view, "prompt_text"):
             self.video_view.prompt_text.setPlainText(prompt_text)
 
+    def _on_chat_studio_job_started(self, category: str, plan: dict):
+        """Sohbetten onaylanıp başlayan üretimin model ve istem bilgisini ilgili Studio sekmesine yansıtır."""
+        view = {"photo": self.photo_view, "music": self.music_view, "video": self.video_view}.get(category)
+        if view is None or not isinstance(plan, dict):
+            return
+        params = plan.get("params") or {}
+        try:
+            mp = params.get("model_path", "")
+            if mp and hasattr(view, "select_model_by_path"):
+                view.select_model_by_path(mp)
+            if params.get("prompt") and hasattr(view, "prompt_text"):
+                view.prompt_text.setPlainText(params["prompt"])
+            if params.get("negative_prompt") and hasattr(view, "neg_edit"):
+                view.neg_edit.setText(params["negative_prompt"])
+            if category == "photo":
+                if params.get("width") and hasattr(view, "w_spin"):
+                    view.w_spin.setValue(int(params["width"]))
+                if params.get("height") and hasattr(view, "h_spin"):
+                    view.h_spin.setValue(int(params["height"]))
+            elif category == "music" and params.get("lyrics") and hasattr(view, "lyrics_text"):
+                view.lyrics_text.setPlainText(params["lyrics"])
+            if hasattr(view, "console_box"):
+                view.console_box.append(f"[Chat] {plan.get('summary', '')}")
+        except Exception:
+            pass
+
+    def _on_chat_studio_log(self, category: str, line: str):
+        view = {"photo": self.photo_view, "music": self.music_view, "video": self.video_view}.get(category)
+        if view is None or not line:
+            return
+        try:
+            if hasattr(view, "_on_log"):
+                view._on_log(line)
+            elif hasattr(view, "console_box"):
+                view.console_box.append(line)
+        except Exception:
+            pass
+
+    def _on_chat_studio_progress(self, category: str, pct: int, msg: str, preview_path: str):
+        """Sohbetten tetiklenen üretimin canlı ilerlemesini ilgili Studio sekmesine de yansıtır."""
+        view = {"photo": self.photo_view, "music": self.music_view, "video": self.video_view}.get(category)
+        if view is None:
+            return
+        try:
+            if pct >= 0 and hasattr(view, "progress_bar"):
+                view.progress_bar.setValue(max(0, min(100, pct)))
+                view.progress_bar.setFormat(f"[Chat] %{max(0, min(100, pct))} • {msg}")
+            if msg and hasattr(view, "status_lbl"):
+                view.status_lbl.setText(f"[Chat] {msg}")
+            if preview_path and category == "photo" and hasattr(view, "_on_live_preview"):
+                view._on_live_preview(preview_path)
+        except Exception:
+            pass
+
+    def _on_chat_studio_media_generated(self, category: str, rec: dict):
+        """Sohbet orkestratörünün ürettiği görsel/müzik/videoyu ilgili Studio kütüphanesine anında ekler."""
+        if not isinstance(rec, dict):
+            return
+        try:
+            if category == "photo" and hasattr(self.photo_view, "library"):
+                self.photo_view.library.add_item(rec)
+                if hasattr(self.photo_view, "_open_item_on_canvas"):
+                    self.photo_view._open_item_on_canvas(rec)
+            elif category == "music" and hasattr(self.music_view, "library"):
+                self.music_view.library.add_track(rec)
+                if hasattr(self.music_view, "_render_track_list"):
+                    self.music_view._render_track_list()
+            elif category == "video" and hasattr(self.video_view, "library"):
+                self.video_view.library.add_item(rec)
+                if hasattr(self.video_view, "_open_item_on_canvas"):
+                    self.video_view._open_item_on_canvas(rec, autoplay=False)
+        except Exception:
+            pass
+
+    def _on_chat_open_studio_result(self, category: str, payload: dict):
+        """Sohbet kartındaki 'Stüdyoda Aç' veya 'Stüdyoda Düzenle' aksiyonunu ilgili sekmeye bağlar."""
+        idx_map = {"music": PAGE_MUSIC, "photo": PAGE_PHOTO, "video": PAGE_VIDEO}
+        target_idx = idx_map.get(category)
+        if target_idx is None:
+            return
+        self.sidebar._handle_click(target_idx)
+        if not isinstance(payload, dict):
+            return
+        # 1) Plan düzenleme modu (henüz üretilmemişse modeli ve promptu stüdyoya aktar)
+        if isinstance(payload.get("plan"), dict):
+            params = payload["plan"].get("params") or {}
+            mp = params.get("model_path", "")
+            if category == "photo":
+                if mp and hasattr(self.photo_view, "select_model_by_path"):
+                    self.photo_view.select_model_by_path(mp)
+                if params.get("prompt") and hasattr(self.photo_view, "prompt_text"):
+                    self.photo_view.prompt_text.setPlainText(params["prompt"])
+                if params.get("negative_prompt") and hasattr(self.photo_view, "neg_edit"):
+                    self.photo_view.neg_edit.setText(params["negative_prompt"])
+            elif category == "music":
+                if mp and hasattr(self.music_view, "select_model_by_path"):
+                    self.music_view.select_model_by_path(mp)
+                if params.get("prompt") and hasattr(self.music_view, "prompt_text"):
+                    self.music_view.prompt_text.setPlainText(params["prompt"])
+                if params.get("lyrics") and hasattr(self.music_view, "lyrics_text"):
+                    self.music_view.lyrics_text.setPlainText(params["lyrics"])
+            elif category == "video":
+                if mp and hasattr(self.video_view, "select_model_by_path"):
+                    self.video_view.select_model_by_path(mp)
+                if params.get("prompt") and hasattr(self.video_view, "prompt_text"):
+                    self.video_view.prompt_text.setPlainText(params["prompt"])
+                if params.get("negative_prompt") and hasattr(self.video_view, "neg_edit"):
+                    self.video_view.neg_edit.setText(params["negative_prompt"])
+            return
+
+        # 2) Tamamlanmış medya kaydını ilgili stüdyoda aç
+        if category == "photo" and hasattr(self.photo_view, "_open_item_on_canvas"):
+            self.photo_view._open_item_on_canvas(payload)
+        elif category == "music" and payload.get("id") and hasattr(self.music_view, "_play_track_by_id"):
+            self.music_view._play_track_by_id(payload["id"])
+        elif category == "video" and hasattr(self.video_view, "_open_item_on_canvas"):
+            self.video_view._open_item_on_canvas(payload, autoplay=False)
+
     def _open_model_in_studio(self, category: str, model_path: str):
-        idx_map = {"music": 1, "photo": 2, "video": 3}
+        idx_map = {"music": PAGE_MUSIC, "photo": PAGE_PHOTO, "video": PAGE_VIDEO}
         target_idx = idx_map.get(category)
         if target_idx is None:
             return
@@ -425,6 +619,8 @@ class LinuxAIStudio(QMainWindow):
                 2000
             )
         else:
+            if hasattr(self, "mini_player_bar"):
+                self.mini_player_bar.stop_and_hide()
             self.api_gateway.stop()
             self.llm_engine.stop_server()
             self.tray_manager.tray_icon.hide()
@@ -432,6 +628,8 @@ class LinuxAIStudio(QMainWindow):
 
     def _force_quit(self):
         self.models_view.flush_pending_saves()
+        if hasattr(self, "mini_player_bar"):
+            self.mini_player_bar.stop_and_hide()
         self.hf_view.shutdown()
         self.api_gateway.stop()
         self.llm_engine.stop_server()

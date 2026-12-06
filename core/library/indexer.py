@@ -1,0 +1,823 @@
+"""
+Linux AI Studio — SQLite FTS5 Kütüphane İndeksleyici (NTFS / Btrfs / EXT4 / exFAT / XFS / NAS)
+9 kategori: E-Kitaplar, Müzik, Filmler, Diziler, Ofis, Fontlar, Resimler, Projeler, Torrentler.
+"""
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+
+from PyQt6.QtCore import QThread, pyqtSignal
+
+from core.config_manager import ConfigManager
+from core.library.parsers import (
+    _PROJECT_MARKERS,
+    clean_media_title,
+    extract_ebook_text,
+    extract_font_metadata,
+    extract_image_metadata,
+    extract_office_text,
+    find_external_subtitles,
+    inspect_project_dir,
+    parse_series_episode,
+    parse_torrent_file,
+    probe_media_metadata,
+)
+
+LIBRARY_DB_PATH = Path(os.path.expanduser("~/.config/linux_ai_studio/library.db"))
+
+LIBRARY_CATEGORIES = [
+    {
+        "key": "ebooks",
+        "icon": "📖",
+        "tr": "E-Kitaplar",
+        "en": "E-Books",
+        "exts": (".epub", ".pdf", ".fb2", ".txt", ".md", ".rtf", ".cbz"),
+    },
+    {
+        "key": "music",
+        "icon": "🎵",
+        "tr": "Müzik",
+        "en": "Music",
+        "exts": (".mp3", ".flac", ".ogg", ".opus", ".wav", ".m4a", ".aac", ".wma"),
+    },
+    {
+        "key": "movies",
+        "icon": "🎬",
+        "tr": "Filmler",
+        "en": "Movies",
+        "exts": (".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts"),
+    },
+    {
+        "key": "series",
+        "icon": "📺",
+        "tr": "Diziler",
+        "en": "TV Series",
+        "exts": (".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts"),
+    },
+    {
+        "key": "office",
+        "icon": "📊",
+        "tr": "Ofis",
+        "en": "Office",
+        "exts": (".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".csv", ".tsv", ".pdf"),
+    },
+    {
+        "key": "images",
+        "icon": "🖼",
+        "tr": "Resimler",
+        "en": "Images",
+        "exts": (".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".bmp", ".svg", ".tiff"),
+    },
+    {
+        "key": "fonts",
+        "icon": "🔤",
+        "tr": "Fontlar",
+        "en": "Fonts",
+        "exts": (".ttf", ".otf", ".woff", ".woff2", ".ttc"),
+    },
+    {
+        "key": "projects",
+        "icon": "💻",
+        "tr": "Projeler",
+        "en": "Projects",
+        "exts": (),  # Klasör bazlı proje tespiti
+    },
+    {
+        "key": "torrents",
+        "icon": "🧲",
+        "tr": "Torrent",
+        "en": "Torrents",
+        "exts": (".torrent",),
+    },
+]
+
+CATEGORY_BY_KEY = {c["key"]: c for c in LIBRARY_CATEGORIES}
+
+_SKIP_DIR_NAMES = {
+    ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv",
+    ".cache", ".tox", "target", "build", "dist", ".Trash-1000", "$RECYCLE.BIN",
+    "System Volume Information",
+}
+
+
+def detect_mount_filesystem(path_str: str) -> str:
+    """Linux /proc/mounts üzerinden bir klasörün bağlı olduğu dosya sistemini (ext4, btrfs, ntfs3, exfat...) döndürür."""
+    try:
+        target = os.path.abspath(path_str)
+        best_mp = ""
+        best_fs = ""
+        with open("/proc/mounts", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mp = parts[1].replace("\\040", " ")
+                fstype = parts[2]
+                if target == mp or target.startswith(mp.rstrip("/") + "/"):
+                    if len(mp) > len(best_mp):
+                        best_mp = mp
+                        best_fs = fstype
+        return best_fs.upper() if best_fs else "LOCAL"
+    except Exception:
+        return "LOCAL"
+
+
+class LibraryManager:
+    """
+    SQLite FTS5 destekli yüksek hızlı yerel Kütüphane veritabanı ve artımlı indeksleyici.
+    NTFS / Btrfs / EXT4 / exFAT / XFS / NAS fark etmeksizin tüm bağlı klasörleri indeksler.
+    """
+
+    def __init__(self, db_path: Optional[Path] = None, config: Optional[ConfigManager] = None):
+        self.db_path = Path(db_path) if db_path else LIBRARY_DB_PATH
+        self._lock = threading.Lock()
+        if config is not None:
+            self.config = config
+        else:
+            try:
+                self.config = ConfigManager()
+            except Exception:
+                self.config = None
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=20.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self):
+        with self._lock, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS library_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    category TEXT NOT NULL,
+                    path TEXT NOT NULL UNIQUE,
+                    root_dir TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    ext TEXT DEFAULT '',
+                    size_bytes INTEGER DEFAULT 0,
+                    mtime INTEGER DEFAULT 0,
+                    author TEXT DEFAULT '',
+                    album TEXT DEFAULT '',
+                    series_name TEXT DEFAULT '',
+                    season INTEGER DEFAULT 0,
+                    episode INTEGER DEFAULT 0,
+                    year TEXT DEFAULT '',
+                    duration_sec REAL DEFAULT 0.0,
+                    width INTEGER DEFAULT 0,
+                    height INTEGER DEFAULT 0,
+                    meta_json TEXT DEFAULT '{}',
+                    excerpt TEXT DEFAULT '',
+                    indexed_at INTEGER DEFAULT 0
+                )
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_lib_cat ON library_items(category)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_lib_root ON library_items(root_dir)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_lib_series ON library_items(series_name, season, episode)")
+            conn.execute("""
+                CREATE VIRTUAL TABLE IF NOT EXISTS library_fts USING fts5(
+                    title, name, author, album, series_name, excerpt, path,
+                    content='library_items', content_rowid='id',
+                    tokenize='unicode61 remove_diacritics 2'
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS watch_progress (
+                    path TEXT PRIMARY KEY,
+                    category TEXT NOT NULL,
+                    series_name TEXT DEFAULT '',
+                    season INTEGER DEFAULT 0,
+                    episode INTEGER DEFAULT 0,
+                    position_sec REAL DEFAULT 0.0,
+                    duration_sec REAL DEFAULT 0.0,
+                    updated_at INTEGER DEFAULT 0
+                )
+            """)
+            conn.commit()
+
+    # ---- Klasör Yönetimi ----
+    def get_folders(self) -> dict:
+        raw = {}
+        if self.config is not None:
+            try:
+                raw = self.config.get("library_folders", {}) or {}
+            except Exception:
+                raw = {}
+        out = {}
+        for c in LIBRARY_CATEGORIES:
+            vals = raw.get(c["key"], [])
+            out[c["key"]] = [str(p) for p in vals if str(p).strip()] if isinstance(vals, list) else []
+        return out
+
+    def add_folder(self, category: str, folder_path: str) -> bool:
+        if category not in CATEGORY_BY_KEY or not folder_path:
+            return False
+        norm = os.path.abspath(os.path.expanduser(folder_path))
+        if not os.path.isdir(norm):
+            return False
+        folders = self.get_folders()
+        if norm not in folders[category]:
+            folders[category].append(norm)
+            if self.config is not None:
+                self.config.set("library_folders", folders)
+            return True
+        return False
+
+    def remove_folder(self, category: str, folder_path: str) -> bool:
+        if category not in CATEGORY_BY_KEY:
+            return False
+        norm = os.path.abspath(os.path.expanduser(folder_path))
+        folders = self.get_folders()
+        if norm in folders[category]:
+            folders[category].remove(norm)
+            if self.config is not None:
+                self.config.set("library_folders", folders)
+            with self._lock, self._connect() as conn:
+                conn.execute("DELETE FROM library_items WHERE category = ? AND root_dir = ?", (category, norm))
+                self._rebuild_fts(conn)
+                conn.commit()
+            return True
+        return False
+
+    @staticmethod
+    def _rebuild_fts(conn: sqlite3.Connection):
+        conn.execute("INSERT INTO library_fts(library_fts) VALUES('rebuild')")
+
+    # ---- Artımlı İndeksleme ----
+    def index_category(self, category: str, progress_cb=None, cancel_check=None) -> dict:
+        if category not in CATEGORY_BY_KEY:
+            return {"added": 0, "updated": 0, "removed": 0, "total": 0}
+        cat_spec = CATEGORY_BY_KEY[category]
+        exts = set(cat_spec["exts"])
+        roots = [r for r in self.get_folders().get(category, []) if os.path.isdir(r)]
+
+        with self._lock, self._connect() as conn:
+            existing_map = {
+                row["path"]: (int(row["mtime"] or 0), int(row["size_bytes"] or 0))
+                for row in conn.execute("SELECT path, mtime, size_bytes FROM library_items WHERE category = ?", (category,))
+            }
+
+        seen_paths = set()
+        added = 0
+        updated = 0
+        scanned = 0
+        batch_upserts = []
+
+        def _flush():
+            if not batch_upserts:
+                return
+            with self._lock, self._connect() as conn:
+                conn.executemany("""
+                    INSERT INTO library_items (
+                        category, path, root_dir, name, title, ext, size_bytes, mtime,
+                        author, album, series_name, season, episode, year,
+                        duration_sec, width, height, meta_json, excerpt, indexed_at
+                    ) VALUES (
+                        :category, :path, :root_dir, :name, :title, :ext, :size_bytes, :mtime,
+                        :author, :album, :series_name, :season, :episode, :year,
+                        :duration_sec, :width, :height, :meta_json, :excerpt, :indexed_at
+                    )
+                    ON CONFLICT(path) DO UPDATE SET
+                        category=excluded.category, root_dir=excluded.root_dir,
+                        name=excluded.name, title=excluded.title, ext=excluded.ext,
+                        size_bytes=excluded.size_bytes, mtime=excluded.mtime,
+                        author=excluded.author, album=excluded.album,
+                        series_name=excluded.series_name, season=excluded.season,
+                        episode=excluded.episode, year=excluded.year,
+                        duration_sec=excluded.duration_sec, width=excluded.width,
+                        height=excluded.height, meta_json=excluded.meta_json,
+                        excerpt=excluded.excerpt, indexed_at=excluded.indexed_at
+                """, batch_upserts)
+                conn.commit()
+            batch_upserts.clear()
+
+        for root in roots:
+            if cancel_check and cancel_check():
+                break
+            visited_inodes = set()
+
+            if category == "projects":
+                # Proje klasörlerini tespit et (kökün kendisi veya 2 derinliğe kadar alt klasörler)
+                proj_dirs = self._discover_projects(root, max_depth=3)
+                for pd in proj_dirs:
+                    if cancel_check and cancel_check():
+                        break
+                    ap = os.path.abspath(pd)
+                    seen_paths.add(ap)
+                    scanned += 1
+                    try:
+                        st = os.stat(ap)
+                        mtime = int(st.st_mtime)
+                    except OSError:
+                        continue
+                    prev = existing_map.get(ap)
+                    if prev and prev[0] == mtime:
+                        continue
+                    pinfo = inspect_project_dir(ap)
+                    row = {
+                        "category": "projects",
+                        "path": ap,
+                        "root_dir": root,
+                        "name": pinfo["name"],
+                        "title": pinfo["name"],
+                        "ext": "DIR",
+                        "size_bytes": 0,
+                        "mtime": mtime,
+                        "author": pinfo.get("git_branch", ""),
+                        "album": ", ".join(pinfo.get("languages") or []),
+                        "series_name": "",
+                        "season": 0,
+                        "episode": 0,
+                        "year": "",
+                        "duration_sec": 0.0,
+                        "width": 0,
+                        "height": 0,
+                        "meta_json": json.dumps(pinfo, ensure_ascii=False),
+                        "excerpt": pinfo.get("readme_excerpt", "")[:1000],
+                        "indexed_at": int(time.time()),
+                    }
+                    batch_upserts.append(row)
+                    if prev:
+                        updated += 1
+                    else:
+                        added += 1
+                    if progress_cb and (scanned % 10 == 0 or scanned == 1):
+                        progress_cb(category, scanned, ap)
+                continue
+
+            for cur_root, dirnames, filenames in os.walk(root, followlinks=True):
+                if cancel_check and cancel_check():
+                    break
+                try:
+                    st_d = os.stat(cur_root)
+                    ino = (st_d.st_dev, st_d.st_ino)
+                    if ino in visited_inodes:
+                        dirnames[:] = []
+                        continue
+                    visited_inodes.add(ino)
+                except OSError:
+                    dirnames[:] = []
+                    continue
+
+                dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in _SKIP_DIR_NAMES]
+
+                for fname in filenames:
+                    if cancel_check and cancel_check():
+                        break
+                    if fname.startswith("."):
+                        continue
+                    ext = os.path.splitext(fname)[1].lower()
+                    if ext not in exts:
+                        continue
+                    ap = os.path.abspath(os.path.join(cur_root, fname))
+                    try:
+                        st = os.stat(ap)
+                        fsize = int(st.st_size)
+                        mtime = int(st.st_mtime)
+                    except OSError:
+                        continue
+                    if fsize <= 0:
+                        continue
+
+                    seen_paths.add(ap)
+                    scanned += 1
+                    prev = existing_map.get(ap)
+                    if prev and prev[0] == mtime and prev[1] == fsize:
+                        if progress_cb and (scanned % 50 == 0):
+                            progress_cb(category, scanned, ap)
+                        continue
+
+                    row = self._build_item_row(category, ap, root, fname, ext, fsize, mtime)
+                    batch_upserts.append(row)
+                    if prev:
+                        updated += 1
+                    else:
+                        added += 1
+                    if len(batch_upserts) >= 40:
+                        _flush()
+                    if progress_cb and (scanned % 15 == 0 or scanned == 1):
+                        progress_cb(category, scanned, ap)
+
+        _flush()
+
+        # Silinmiş dosyaları veritabanından temizle (iptal edilmediyse)
+        removed = 0
+        if not (cancel_check and cancel_check()):
+            stale = [p for p in existing_map.keys() if p not in seen_paths]
+            if stale:
+                with self._lock, self._connect() as conn:
+                    for i in range(0, len(stale), 200):
+                        chunk = stale[i:i + 200]
+                        qmarks = ",".join("?" for _ in chunk)
+                        conn.execute(f"DELETE FROM library_items WHERE category = ? AND path IN ({qmarks})", [category] + chunk)
+                    conn.commit()
+                removed = len(stale)
+
+        with self._lock, self._connect() as conn:
+            self._rebuild_fts(conn)
+            total = conn.execute("SELECT COUNT(*) FROM library_items WHERE category = ?", (category,)).fetchone()[0]
+            conn.commit()
+        return {"added": added, "updated": updated, "removed": removed, "total": int(total)}
+
+    @staticmethod
+    def _discover_projects(root: str, max_depth: int = 3) -> list:
+        found = []
+        root_p = Path(root)
+
+        def _is_project(d: Path) -> bool:
+            if (d / ".git").exists():
+                return True
+            return any((d / m).is_file() for m in _PROJECT_MARKERS)
+
+        if _is_project(root_p):
+            return [str(root_p)]
+
+        def _walk(cur: Path, depth: int):
+            if depth > max_depth:
+                return
+            try:
+                for entry in os.scandir(cur):
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    if entry.name.startswith(".") or entry.name in _SKIP_DIR_NAMES:
+                        continue
+                    sub = Path(entry.path)
+                    if _is_project(sub):
+                        found.append(str(sub))
+                    else:
+                        _walk(sub, depth + 1)
+            except OSError:
+                pass
+
+        _walk(root_p, 1)
+        return found
+
+    @staticmethod
+    def _build_item_row(category: str, ap: str, root: str, fname: str, ext: str, fsize: int, mtime: int) -> dict:
+        row = {
+            "category": category,
+            "path": ap,
+            "root_dir": root,
+            "name": fname,
+            "title": Path(fname).stem,
+            "ext": ext.lstrip(".").upper(),
+            "size_bytes": fsize,
+            "mtime": mtime,
+            "author": "",
+            "album": "",
+            "series_name": "",
+            "season": 0,
+            "episode": 0,
+            "year": "",
+            "duration_sec": 0.0,
+            "width": 0,
+            "height": 0,
+            "meta_json": "{}",
+            "excerpt": "",
+            "indexed_at": int(time.time()),
+        }
+
+        if category == "ebooks":
+            eb = extract_ebook_text(ap, max_chars=2400)
+            row["title"] = eb.get("title") or row["title"]
+            row["author"] = eb.get("author") or ""
+            row["excerpt"] = (eb.get("text") or "")[:1200]
+            row["meta_json"] = json.dumps({"chapters": eb.get("chapters", 0), "format": eb.get("format", "")}, ensure_ascii=False)
+
+        elif category == "office":
+            of = extract_office_text(ap, max_chars=2400)
+            row["excerpt"] = (of.get("text") or "")[:1200]
+            row["meta_json"] = json.dumps({"sheets_or_slides": of.get("sheets_or_slides", 0), "format": of.get("format", "")}, ensure_ascii=False)
+
+        elif category == "music":
+            pm = probe_media_metadata(ap, is_video=False)
+            artist = pm.get("artist") or ""
+            title = pm.get("title") or ""
+            if not title:
+                stem = Path(fname).stem
+                if " - " in stem:
+                    a_p, t_p = stem.split(" - ", 1)
+                    artist = artist or a_p.strip()
+                    title = t_p.strip()
+                else:
+                    title = stem
+            row["title"] = title
+            row["author"] = artist
+            row["album"] = pm.get("album") or Path(ap).parent.name
+            row["year"] = pm.get("year") or ""
+            row["duration_sec"] = float(pm.get("duration_sec") or 0.0)
+            row["excerpt"] = " ".join(x for x in (artist, title, row["album"], pm.get("genre", "")) if x)
+            row["meta_json"] = json.dumps({"genre": pm.get("genre", "")}, ensure_ascii=False)
+
+        elif category in ("movies", "series"):
+            clean_t, yr = clean_media_title(fname)
+            ser = parse_series_episode(ap)
+            pm = probe_media_metadata(ap, is_video=True)
+            subs = find_external_subtitles(ap)
+            row["title"] = clean_t
+            row["year"] = yr or pm.get("year", "")
+            row["duration_sec"] = float(pm.get("duration_sec") or 0.0)
+            row["width"] = int(pm.get("width") or 0)
+            row["height"] = int(pm.get("height") or 0)
+            if ser["is_series"]:
+                row["series_name"] = ser["series_name"]
+                row["season"] = ser["season"]
+                row["episode"] = ser["episode"]
+                row["title"] = f"{ser['series_name']} S{ser['season']:02d}E{ser['episode']:02d}"
+            elif category == "series":
+                row["series_name"] = Path(ap).parent.name
+            meta_obj = {
+                "external_subs": subs,
+                "embedded_subs": pm.get("embedded_subs") or [],
+            }
+            sub_langs = sorted({s.get("lang", "") for s in subs if s.get("lang")} | {s.get("lang", "") for s in meta_obj["embedded_subs"] if s.get("lang")})
+            row["excerpt"] = " ".join(x for x in (row["series_name"], clean_t, yr, " ".join(sub_langs)) if x)
+            row["meta_json"] = json.dumps(meta_obj, ensure_ascii=False)
+
+        elif category == "fonts":
+            fm = extract_font_metadata(ap)
+            row["title"] = fm["family"]
+            row["author"] = fm["style"]
+            row["excerpt"] = f"{fm['family']} {fm['style']} {fm['format']}"
+            row["meta_json"] = json.dumps(fm, ensure_ascii=False)
+
+        elif category == "images":
+            im = extract_image_metadata(ap)
+            row["width"] = int(im.get("width") or 0)
+            row["height"] = int(im.get("height") or 0)
+            row["year"] = (im.get("exif_date") or "")[:4]
+            row["author"] = im.get("camera") or ""
+            row["excerpt"] = f"{fname} {row['width']}x{row['height']} {im.get('camera', '')}"
+            row["meta_json"] = json.dumps(im, ensure_ascii=False)
+
+        elif category == "torrents":
+            tm = parse_torrent_file(ap)
+            row["title"] = tm["name"]
+            row["size_bytes"] = int(tm["total_bytes"] or fsize)
+            row["author"] = tm.get("tracker", "")
+            sample_files = ", ".join(x["path"] for x in (tm.get("files") or [])[:12])
+            row["excerpt"] = f"{tm['name']} {sample_files}"[:1000]
+            row["meta_json"] = json.dumps(tm, ensure_ascii=False)
+
+        return row
+
+    def index_all(self, progress_cb=None, cancel_check=None) -> dict:
+        summary = {}
+        for c in LIBRARY_CATEGORIES:
+            if cancel_check and cancel_check():
+                break
+            summary[c["key"]] = self.index_category(c["key"], progress_cb=progress_cb, cancel_check=cancel_check)
+        return summary
+
+    # ---- Arama, Listeleme & İstatistik ----
+    def get_counts(self) -> dict:
+        counts = {c["key"]: 0 for c in LIBRARY_CATEGORIES}
+        with self._lock, self._connect() as conn:
+            for row in conn.execute("SELECT category, COUNT(*) AS cnt FROM library_items GROUP BY category"):
+                counts[row["category"]] = int(row["cnt"])
+        return counts
+
+    def list_items(self, category: str = "", query: str = "", limit: int = 80, offset: int = 0) -> list:
+        q = (query or "").strip()
+        if q:
+            return self.search(q, category=category, limit=limit)
+        with self._lock, self._connect() as conn:
+            if category and category in CATEGORY_BY_KEY:
+                order = "series_name ASC, season ASC, episode ASC, title ASC" if category == "series" else "title COLLATE NOCASE ASC"
+                rows = conn.execute(
+                    f"SELECT * FROM library_items WHERE category = ? ORDER BY {order} LIMIT ? OFFSET ?",
+                    (category, int(limit), int(offset)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM library_items ORDER BY indexed_at DESC, title COLLATE NOCASE ASC LIMIT ? OFFSET ?",
+                    (int(limit), int(offset)),
+                ).fetchall()
+        return [self._row_to_dict(r) for r in rows]
+
+    def search(self, query: str, category: str = "", limit: int = 25) -> list:
+        q = (query or "").strip()
+        if not q:
+            return self.list_items(category=category, limit=limit)
+
+        tokens = [re.sub(r'["\'*():^]', "", tok) for tok in q.split() if tok.strip()]
+        tokens = [t for t in tokens if t]
+        fts_q = " AND ".join(f'"{t}"*' for t in tokens) if tokens else ""
+
+        results = []
+        with self._lock, self._connect() as conn:
+            if fts_q:
+                try:
+                    if category and category in CATEGORY_BY_KEY:
+                        rows = conn.execute("""
+                            SELECT li.* FROM library_fts f
+                            JOIN library_items li ON li.id = f.rowid
+                            WHERE library_fts MATCH ? AND li.category = ?
+                            ORDER BY bm25(library_fts) LIMIT ?
+                        """, (fts_q, category, int(limit))).fetchall()
+                    else:
+                        rows = conn.execute("""
+                            SELECT li.* FROM library_fts f
+                            JOIN library_items li ON li.id = f.rowid
+                            WHERE library_fts MATCH ?
+                            ORDER BY bm25(library_fts) LIMIT ?
+                        """, (fts_q, int(limit))).fetchall()
+                    results = [self._row_to_dict(r) for r in rows]
+                except sqlite3.OperationalError:
+                    results = []
+
+            if not results:
+                like_pat = f"%{q}%"
+                if category and category in CATEGORY_BY_KEY:
+                    rows = conn.execute("""
+                        SELECT * FROM library_items
+                        WHERE category = ? AND (title LIKE ? OR name LIKE ? OR author LIKE ? OR album LIKE ? OR series_name LIKE ? OR excerpt LIKE ?)
+                        ORDER BY title COLLATE NOCASE ASC LIMIT ?
+                    """, (category, like_pat, like_pat, like_pat, like_pat, like_pat, like_pat, int(limit))).fetchall()
+                else:
+                    rows = conn.execute("""
+                        SELECT * FROM library_items
+                        WHERE title LIKE ? OR name LIKE ? OR author LIKE ? OR album LIKE ? OR series_name LIKE ? OR excerpt LIKE ?
+                        ORDER BY title COLLATE NOCASE ASC LIMIT ?
+                    """, (like_pat, like_pat, like_pat, like_pat, like_pat, like_pat, int(limit))).fetchall()
+                results = [self._row_to_dict(r) for r in rows]
+        return results
+
+    def get_item_by_path(self, file_path: str) -> Optional[dict]:
+        ap = os.path.abspath(file_path)
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM library_items WHERE path = ?", (ap,)).fetchone()
+        return self._row_to_dict(row) if row else None
+
+    def read_item_content(self, file_path: str, max_chars: int = 24000) -> dict:
+        """E-Kitap, Ofis, Proje veya Torrent öğesinin tam içeriğini sohbet/LLM için okur."""
+        item = self.get_item_by_path(file_path)
+        p = Path(file_path)
+        if not p.exists():
+            return {"ok": False, "error": f"Dosya bulunamadı: {file_path}"}
+        cat = (item or {}).get("category", "")
+        ext = p.suffix.lower()
+        if cat == "projects" or p.is_dir():
+            pinfo = inspect_project_dir(str(p))
+            return {"ok": True, "category": "projects", "title": pinfo["name"], "meta": pinfo, "content": pinfo.get("readme_excerpt", "")[:max_chars]}
+        if cat == "torrents" or ext == ".torrent":
+            tinfo = parse_torrent_file(str(p))
+            return {"ok": True, "category": "torrents", "title": tinfo["name"], "meta": tinfo, "content": json.dumps(tinfo, ensure_ascii=False)[:max_chars]}
+        if cat == "ebooks" or ext in (".epub", ".fb2", ".txt", ".md"):
+            eb = extract_ebook_text(str(p), max_chars=max_chars)
+            return {"ok": True, "category": "ebooks", "title": eb["title"], "author": eb["author"], "chapters": eb["chapters"], "content": eb["text"]}
+        if cat == "office" or ext in (".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".csv", ".tsv"):
+            of = extract_office_text(str(p), max_chars=max_chars)
+            return {"ok": True, "category": "office", "title": of["title"], "content": of["text"]}
+        if ext == ".pdf":
+            eb = extract_ebook_text(str(p), max_chars=max_chars)
+            return {"ok": True, "category": cat or "ebooks", "title": eb["title"], "content": eb["text"]}
+        return {"ok": True, "category": cat, "title": p.stem, "meta": item or {}, "content": (item or {}).get("excerpt", "")}
+
+    # ---- İzleme / Kaldığım Yer Takibi ----
+    def save_watch_progress(self, path: str, category: str, position_sec: float = 0.0, duration_sec: float = 0.0):
+        item = self.get_item_by_path(path) or {}
+        with self._lock, self._connect() as conn:
+            conn.execute("""
+                INSERT INTO watch_progress (path, category, series_name, season, episode, position_sec, duration_sec, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(path) DO UPDATE SET
+                    position_sec=excluded.position_sec,
+                    duration_sec=excluded.duration_sec,
+                    updated_at=excluded.updated_at
+            """, (
+                os.path.abspath(path), category,
+                item.get("series_name", ""), int(item.get("season", 0)), int(item.get("episode", 0)),
+                float(position_sec), float(duration_sec), int(time.time()),
+            ))
+            conn.commit()
+
+    def get_next_episode(self, series_query: str) -> Optional[dict]:
+        """Bir dizide en son izlenen bölümden sonraki bölümü (veya ilk bölümü) döndürür."""
+        eps = self.search(series_query, category="series", limit=100)
+        if not eps:
+            return None
+        eps.sort(key=lambda x: (x.get("season", 0), x.get("episode", 0), x.get("name", "")))
+        with self._lock, self._connect() as conn:
+            watched = conn.execute(
+                "SELECT path, season, episode FROM watch_progress WHERE category = 'series' ORDER BY updated_at DESC LIMIT 20"
+            ).fetchall()
+        ep_paths = {e["path"]: idx for idx, e in enumerate(eps)}
+        for w in watched:
+            if w["path"] in ep_paths:
+                idx = ep_paths[w["path"]]
+                return eps[idx + 1] if (idx + 1) < len(eps) else eps[idx]
+        return eps[0]
+
+    # ---- Çift Dosya (Duplicate) Tarayıcı ----
+    def find_duplicates(self, category: str = "", limit_groups: int = 30) -> list:
+        """Aynı boyuttaki dosyaları kısmi + tam SHA256 ile karşılaştırarak birebir kopya gruplarını döndürür."""
+        with self._lock, self._connect() as conn:
+            if category and category in CATEGORY_BY_KEY:
+                rows = conn.execute("""
+                    SELECT path, name, category, size_bytes FROM library_items
+                    WHERE category = ? AND size_bytes > 4096
+                    AND size_bytes IN (
+                        SELECT size_bytes FROM library_items WHERE category = ? AND size_bytes > 4096
+                        GROUP BY size_bytes HAVING COUNT(*) > 1
+                    )
+                    ORDER BY size_bytes DESC LIMIT 400
+                """, (category, category)).fetchall()
+            else:
+                rows = conn.execute("""
+                    SELECT path, name, category, size_bytes FROM library_items
+                    WHERE size_bytes > 4096
+                    AND size_bytes IN (
+                        SELECT size_bytes FROM library_items WHERE size_bytes > 4096
+                        GROUP BY size_bytes HAVING COUNT(*) > 1
+                    )
+                    ORDER BY size_bytes DESC LIMIT 400
+                """).fetchall()
+
+        by_size = {}
+        for r in rows:
+            by_size.setdefault(int(r["size_bytes"]), []).append(dict(r))
+
+        dup_groups = []
+        for sz, items in sorted(by_size.items(), key=lambda kv: -kv[0]):
+            by_head = {}
+            for it in items:
+                p = Path(it["path"])
+                if not p.is_file():
+                    continue
+                try:
+                    with open(p, "rb") as f:
+                        head = hashlib.sha256(f.read(65536)).hexdigest()
+                    by_head.setdefault(head, []).append(it)
+                except OSError:
+                    continue
+            for _, h_items in by_head.items():
+                if len(h_items) < 2:
+                    continue
+                by_full = {}
+                for it in h_items:
+                    try:
+                        h = hashlib.sha256()
+                        with open(it["path"], "rb") as f:
+                            while True:
+                                b = f.read(1024 * 1024)
+                                if not b:
+                                    break
+                                h.update(b)
+                        by_full.setdefault(h.hexdigest(), []).append(it)
+                    except OSError:
+                        continue
+                for digest, d_items in by_full.items():
+                    if len(d_items) >= 2:
+                        dup_groups.append({
+                            "sha256": digest[:16],
+                            "size_bytes": sz,
+                            "wasted_bytes": sz * (len(d_items) - 1),
+                            "files": d_items,
+                        })
+                        if len(dup_groups) >= limit_groups:
+                            return dup_groups
+        return dup_groups
+
+    @staticmethod
+    def _row_to_dict(row: sqlite3.Row) -> dict:
+        d = dict(row)
+        try:
+            d["meta"] = json.loads(d.get("meta_json") or "{}")
+        except Exception:
+            d["meta"] = {}
+        return d
+
+
+class LibraryIndexWorker(QThread):
+    """Arka planda kütüphane klasörlerini tarayan iş parçacığı."""
+    progress = pyqtSignal(str, int, str)  # (category, scanned_count, current_path)
+    finished_index = pyqtSignal(dict)     # summary dict
+
+    def __init__(self, manager: LibraryManager, category: str = "", parent=None):
+        super().__init__(parent)
+        self.manager = manager
+        self.category = category
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        def _cb(cat, cnt, path):
+            self.progress.emit(cat, cnt, path)
+
+        if self.category:
+            res = {self.category: self.manager.index_category(self.category, progress_cb=_cb, cancel_check=lambda: self._cancel)}
+        else:
+            res = self.manager.index_all(progress_cb=_cb, cancel_check=lambda: self._cancel)
+        self.finished_index.emit(res)

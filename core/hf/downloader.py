@@ -5,14 +5,34 @@ import socket
 import threading
 import concurrent.futures
 from pathlib import Path
+from urllib.parse import urlparse
 import requests
 from requests.adapters import HTTPAdapter
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 from core.hf.catalog import HF_BASE, HF_DOWNLOADS_DB, get_hf_headers, resolve_download_target_dir
+from core.hf.smart_helper import check_disk_space_for_download, verify_downloaded_file_integrity
+from core.gguf_metadata import format_size_bytes
 from core.logger import get_logger
 from core.i18n import i18n
 
 logger = get_logger("hf.downloader")
+
+
+def _headers_for_url(url: str, base_headers: dict) -> dict:
+    """
+    Authorization başlığını yalnızca huggingface.co alan adına gönderir.
+    Yönlendirilen imzalı S3 / R2 / XetHub CDN URL'lerine Authorization gönderilirse
+    CDN 'Only one auth mechanism allowed' / HTTP 400-403 hatası verir.
+    """
+    h = dict(base_headers or {})
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:
+        host = ""
+    if host and host != "huggingface.co" and not host.endswith(".huggingface.co"):
+        h.pop("Authorization", None)
+        h.pop("authorization", None)
+    return h
 
 
 def _force_abort_response(resp) -> None:
@@ -167,6 +187,7 @@ class _MultiSegmentDownloadWorker(QThread):
         done_prev_parts = 0
 
         try:
+            last_verify_note = ""
             for p_idx, part in enumerate(parts):
                 if self._cancel_flag:
                     self._cleanup_partials(target_dir, parts, protected_paths=self._protected_part_paths)
@@ -184,10 +205,34 @@ class _MultiSegmentDownloadWorker(QThread):
                 part_note = i18n.tr("logs.hf.part_label", idx=p_idx + 1, total=len(parts)) if len(parts) > 1 else ""
 
                 expected_sz = int(part.get("size") or 0)
+                expected_sha = str(part.get("sha256") or "").strip().lower()
                 if final_path.is_file() and (expected_sz == 0 or final_path.stat().st_size == expected_sz):
-                    done_prev_parts += final_path.stat().st_size
-                    self._emit_prog(done_prev_parts, max(total_all, done_prev_parts), 0.0, f"{self.NUM_SEGMENTS}x", "downloading", part_note)
-                    continue
+                    ok_ex, _vc_ex, vnote_ex = verify_downloaded_file_integrity(final_path, expected_sha256="", expected_size=expected_sz)
+                    if ok_ex:
+                        done_prev_parts += final_path.stat().st_size
+                        last_verify_note = vnote_ex
+                        self._emit_prog(done_prev_parts, max(total_all, done_prev_parts), 0.0, f"{self.NUM_SEGMENTS}x", "downloading", part_note)
+                        continue
+                    try:
+                        final_path.unlink()
+                    except OSError:
+                        pass
+
+                # İndirme öncesi hedef disk boş alan kontrolü
+                already_part = part_path.stat().st_size if part_path.is_file() else 0
+                need_b = max(0, expected_sz - already_part)
+                if need_b > 0:
+                    dchk = check_disk_space_for_download(target_dir, need_b)
+                    if not dchk.get("ok", True):
+                        msg_d = i18n.tr(
+                            "logs.hf.disk_space_err",
+                            "Yetersiz disk alanı ({mount}): Gerekli {need}, Boş {free}.",
+                            mount=dchk.get("mount_dir", str(target_dir)),
+                            need=format_size_bytes(need_b),
+                            free=format_size_bytes(dchk.get("free_bytes", 0)),
+                        )
+                        self.finished_task.emit(self.task["task_id"], False, msg_d)
+                        return
 
                 dl_url = part.get("url") or f"{HF_BASE}/{repo_id}/resolve/main/{rpath}"
                 ok, real_sz, reason = self._download_single_file(
@@ -199,9 +244,46 @@ class _MultiSegmentDownloadWorker(QThread):
                         self._cleanup_partials(target_dir, parts, protected_paths=self._protected_part_paths)
                     self.finished_task.emit(self.task["task_id"], False, reason)
                     return
+
+                # İndirme sonrası GGUF/SafeTensors başlık + HF LFS SHA256 bütünlük doğrulaması
+                self._emit_prog(
+                    done_prev_parts + real_sz,
+                    max(total_all, done_prev_parts + real_sz),
+                    0.0,
+                    "🛡",
+                    "verifying",
+                    part_note,
+                )
+                ok_v, v_code, v_detail = verify_downloaded_file_integrity(
+                    final_path,
+                    expected_sha256=expected_sha,
+                    expected_size=expected_sz if expected_sz > 0 else real_sz,
+                )
+                if not ok_v:
+                    try:
+                        final_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    err_v = i18n.tr(
+                        "logs.hf.integrity_err",
+                        "Bozuk dosya tespit edildi ve temizlendi ({detail}). 'Devam Et' ile tekrar indirebilirsiniz.",
+                        detail=v_detail,
+                    )
+                    self.finished_task.emit(self.task["task_id"], False, err_v)
+                    return
+
+                last_verify_note = v_detail
                 done_prev_parts += real_sz
 
-            self._emit_prog(max(total_all, done_prev_parts), max(total_all, done_prev_parts), 0.0, "✓", "completed", "")
+            self._emit_prog(
+                max(total_all, done_prev_parts),
+                max(total_all, done_prev_parts),
+                0.0,
+                "✓",
+                "completed",
+                "",
+                extra={"verified_note": last_verify_note},
+            )
             self.finished_task.emit(self.task["task_id"], True, "completed")
         except Exception as e:
             if self._cancel_flag:
@@ -293,7 +375,7 @@ class _MultiSegmentDownloadWorker(QThread):
     def _probe_url(self, orig_url: str, headers: dict) -> tuple:
         """(ok, real_url, file_size, supports_range, err_msg)"""
         sess = self._make_session(2)
-        probe_headers = dict(headers)
+        probe_headers = _headers_for_url(orig_url, headers)
         probe_headers["Range"] = "bytes=0-0"
         real_url = orig_url
         file_size = 0
@@ -302,7 +384,21 @@ class _MultiSegmentDownloadWorker(QThread):
         try:
             r = sess.get(orig_url, headers=probe_headers, stream=True, allow_redirects=True, timeout=(self.CONNECT_TIMEOUT, 15))
             self._register_resp(r)
-            if r.status_code in (401, 403):
+            if r.status_code == 401:
+                has_auth = "Authorization" in probe_headers
+                if has_auth:
+                    return False, orig_url, 0, False, i18n.tr(
+                        "logs.hf.token_invalid_err",
+                        "HTTP 401: Kayıtlı Hugging Face token'ı geçersiz veya süresi dolmuş. 'HF Hesabı / Token' penceresinden yenileyin.",
+                    )
+                return False, orig_url, 0, False, i18n.tr("logs.hf.gated_err")
+            if r.status_code == 403:
+                has_auth = "Authorization" in probe_headers
+                if has_auth:
+                    return False, orig_url, 0, False, i18n.tr(
+                        "logs.hf.gated_license_err",
+                        "HTTP 403: Token geçerli ancak bu kapılı (gated) modelin lisansını Hugging Face sayfasında onaylamanız veya Fine-grained token'da 'Read access to public gated repos' iznini açmanız gerekiyor.",
+                    )
                 return False, orig_url, 0, False, i18n.tr("logs.hf.gated_err")
             r.raise_for_status()
             real_url = r.url
@@ -394,7 +490,7 @@ class _MultiSegmentDownloadWorker(QThread):
         if file_size > 0 and existing > file_size:
             existing = 0
 
-        req_h = dict(headers)
+        req_h = _headers_for_url(url, headers)
         mode = "wb"
         if existing > 0 and file_size > 0:
             req_h["Range"] = f"bytes={existing}-"
@@ -529,7 +625,7 @@ class _MultiSegmentDownloadWorker(QThread):
                 try:
                     with url_lock:
                         cur_url = url_box["url"]
-                    req_h = dict(headers)
+                    req_h = _headers_for_url(cur_url, headers)
                     req_h["Range"] = f"bytes={s_off}-{e_off}"
                     if attempt > 0 or force_fresh:
                         req_h["Connection"] = "close"
@@ -807,7 +903,7 @@ class HFDownloadManager(QObject):
                 if isinstance(saved, dict):
                     for tid, t in saved.items():
                         if isinstance(t, dict):
-                            if t.get("status") in ("downloading", "queued", "pausing"):
+                            if t.get("status") in ("downloading", "queued", "pausing", "verifying"):
                                 t["status"] = "paused"
                                 t["speed_mbps"] = 0.0
                                 t["eta"] = i18n.tr("logs.hf.eta_paused")
@@ -830,7 +926,7 @@ class HFDownloadManager(QObject):
             pass
 
     def active_count(self) -> int:
-        return sum(1 for t in self.tasks.values() if t.get("status") in ("downloading", "queued"))
+        return sum(1 for t in self.tasks.values() if t.get("status") in ("downloading", "queued", "verifying"))
 
     def total_speed_mbps(self) -> float:
         return round(sum(float(t.get("speed_mbps") or 0.0) for t in self.tasks.values() if t.get("status") == "downloading"), 2)

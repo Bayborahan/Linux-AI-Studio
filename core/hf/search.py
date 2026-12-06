@@ -104,7 +104,42 @@ class HFRepoDetailWorker(QThread):
             # 1) Depo dosya ağacı (recursive)
             tree_url = f"{HF_API}/models/{self.repo_id}/tree/main"
             r_tree = sess.get(tree_url, params={"recursive": "true"}, headers=headers, timeout=20)
-            tree_items = r_tree.json() if r_tree.status_code == 200 and isinstance(r_tree.json(), list) else []
+            access_state = "ok"
+            if r_tree.status_code == 401:
+                access_state = "invalid_token" if "Authorization" in headers else "needs_token"
+                tree_items = []
+            elif r_tree.status_code == 403:
+                access_state = "needs_license" if "Authorization" in headers else "needs_token"
+                tree_items = []
+            else:
+                tree_items = r_tree.json() if r_tree.status_code == 200 and isinstance(r_tree.json(), list) else []
+
+            # 1b) Gated (kapılı) bilgisini /api/models/{repo_id} üzerinden doğrula
+            is_gated = False
+            try:
+                r_meta = sess.get(f"{HF_API}/models/{self.repo_id}", headers=headers, timeout=10)
+                if r_meta.status_code == 200:
+                    mdata = r_meta.json()
+                    if isinstance(mdata, dict):
+                        is_gated = bool(mdata.get("gated"))
+                        if is_gated and access_state == "ok":
+                            # Kapılı modelde token/lisans erişimini hızlıca yokla
+                            if "Authorization" not in headers:
+                                access_state = "needs_token"
+                            else:
+                                # İlk indirilebilir dosya için HEAD ile gerçek 403/200 kontrolü
+                                probe_path = next(
+                                    (str(e.get("path") or "") for e in tree_items if isinstance(e, dict) and e.get("type") == "file" and str(e.get("path") or "").lower().endswith(_MODEL_FILE_EXTS)),
+                                    ""
+                                )
+                                if probe_path:
+                                    rp = sess.head(f"{HF_BASE}/{self.repo_id}/resolve/main/{probe_path}", headers=headers, allow_redirects=False, timeout=8)
+                                    if rp.status_code == 401:
+                                        access_state = "invalid_token"
+                                    elif rp.status_code == 403:
+                                        access_state = "needs_license"
+            except Exception:
+                pass
 
             # 2) README.md model kartı (YAML frontmatter dahil tam metin — 65 KB)
             readme_txt = ""
@@ -125,7 +160,9 @@ class HFRepoDetailWorker(QThread):
                     "files": files_grouped,
                     "mmproj_files": mmproj_files,
                     "readme": readme_txt,
-                    "web_url": f"{HF_BASE}/{self.repo_id}"
+                    "web_url": f"{HF_BASE}/{self.repo_id}",
+                    "gated": is_gated,
+                    "access_state": access_state,
                 },
                 ""
             )
@@ -149,6 +186,9 @@ class HFRepoDetailWorker(QThread):
 
             lfs = entry.get("lfs") if isinstance(entry.get("lfs"), dict) else {}
             size = int(lfs.get("size") or entry.get("size") or 0)
+            sha256 = str(lfs.get("oid") or "").strip().lower()
+            if len(sha256) != 64:
+                sha256 = ""
             if low.endswith((".bin", ".pt", ".pth")) and size < 256 * 1024:
                 continue
 
@@ -159,18 +199,32 @@ class HFRepoDetailWorker(QThread):
                     "size_bytes": size,
                     "size_str": format_size_bytes(size),
                     "quant": infer_quant_from_name(fname) or "MMPROJ",
-                    "parts": [{"rpath": rpath, "size": size}],
+                    "parts": [{"rpath": rpath, "size": size, "sha256": sha256}],
                     "parts_count": 1,
                     "format": "GGUF",
                 })
             else:
-                raw_model_files.append((rpath, fname, size))
+                raw_model_files.append((rpath, fname, size, sha256))
 
-        # Alt sekmeye göre gereksiz formatları filtrele (ör. GGUF sekmesinde .gguf, Cortiq sekmesinde .cmf öncelikli)
+        # Alt sekmeye göre filtrele; ANCAK GGUF sekmesinde aynı depodaki VAE/CLIP/T5/LoRA/Codec .safetensors eklerini ASLA gizleme!
+        _COMPANION_HINTS = (
+            "vae", "ae.", "clip", "t5", "umt5", "text_encoder", "text-encoder",
+            "lora", "lycoris", "dora", "controlnet", "upscale", "esrgan",
+            "codec", "vocoder", "qwen", "llava", "gemma", "vision", "adapter",
+        )
         if self.subtab == "gguf":
-            only_gguf = [x for x in raw_model_files if x[1].lower().endswith(".gguf")]
-            if only_gguf:
-                raw_model_files = only_gguf
+            has_gguf = any(x[1].lower().endswith(".gguf") for x in raw_model_files)
+            if has_gguf:
+                if self.category in ("photo", "music", "video"):
+                    kept = [
+                        x for x in raw_model_files
+                        if x[1].lower().endswith(".gguf")
+                        or any(h in f"{x[0]} {x[1]}".lower() for h in _COMPANION_HINTS)
+                    ]
+                else:
+                    kept = [x for x in raw_model_files if x[1].lower().endswith(".gguf")]
+                if kept:
+                    raw_model_files = kept
         elif self.subtab == "cortiq":
             only_cmf = [x for x in raw_model_files if x[1].lower().endswith(".cmf")]
             if only_cmf:
@@ -184,16 +238,16 @@ class HFRepoDetailWorker(QThread):
         split_pat = re.compile(r"^(.*)-(\d{4,5})-of-(\d{4,5})\.(gguf|safetensors)$", re.IGNORECASE)
         groups = {}
         standalone = []
-        for rpath, fname, size in raw_model_files:
+        for rpath, fname, size, sha256 in raw_model_files:
             m = split_pat.match(fname)
             if m:
                 gkey = (os.path.dirname(rpath), m.group(1).lower(), m.group(4).lower())
-                groups.setdefault(gkey, []).append((int(m.group(2)), rpath, fname, size))
+                groups.setdefault(gkey, []).append((int(m.group(2)), rpath, fname, size, sha256))
             else:
-                standalone.append((rpath, fname, size))
+                standalone.append((rpath, fname, size, sha256))
 
         out = []
-        for rpath, fname, size in standalone:
+        for rpath, fname, size, sha256 in standalone:
             ext = Path(fname).suffix.lower().lstrip(".")
             fmt = {"gguf": "GGUF", "cmf": "CMF", "safetensors": "SafeTensors", "onnx": "ONNX", "onnx_data": "ONNX-Data"}.get(ext, ext.upper())
             q = infer_quant_from_name(fname) or infer_quant_from_name(os.path.dirname(rpath)) or fmt
@@ -205,7 +259,7 @@ class HFRepoDetailWorker(QThread):
                 "quant": q,
                 "size_bytes": size,
                 "size_str": format_size_bytes(size),
-                "parts": [{"rpath": rpath, "size": size}],
+                "parts": [{"rpath": rpath, "size": size, "sha256": sha256}],
                 "parts_count": 1,
             })
 
@@ -224,7 +278,7 @@ class HFRepoDetailWorker(QThread):
                 "quant": q,
                 "size_bytes": tot_sz,
                 "size_str": format_size_bytes(tot_sz),
-                "parts": [{"rpath": x[1], "size": x[3]} for x in plist],
+                "parts": [{"rpath": x[1], "size": x[3], "sha256": x[4]} for x in plist],
                 "parts_count": len(plist),
             })
 

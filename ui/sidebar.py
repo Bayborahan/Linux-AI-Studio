@@ -6,6 +6,16 @@ from PyQt6.QtCore import pyqtSignal, QSize
 from core.i18n import i18n
 from ui.widgets.llm_status_card import LLMStatusCard
 
+PAGE_CHAT = 0
+PAGE_LIBRARY = 1
+PAGE_MUSIC = 2
+PAGE_PHOTO = 3
+PAGE_VIDEO = 4
+PAGE_MODELS = 5
+PAGE_HF = 6
+PAGE_SERVER = 7
+PAGE_SETTINGS = 8
+
 
 class Sidebar(QWidget):
     navigation_changed = pyqtSignal(int)
@@ -23,14 +33,15 @@ class Sidebar(QWidget):
 
     def _get_nav_items(self):
         return [
-            (i18n.tr("nav.chat", "Sohbet"), 0, "chat.svg"),
-            (i18n.tr("nav.music", "Müzik Studio"), 1, "music.svg"),
-            (i18n.tr("nav.photo", "Görsel Studio"), 2, "photo.svg"),
-            (i18n.tr("nav.video", "Video Studio"), 3, "video.svg"),
-            (i18n.tr("nav.models", "Modeller"), 4, "models.svg"),
-            (i18n.tr("nav.hf", "Hugging Face"), 5, "huggingface.svg"),
-            (i18n.tr("nav.server", "Sunucu"), 6, "server.svg"),
-            (i18n.tr("nav.settings", "Ayarlar"), 7, "settings.svg")
+            (i18n.tr("nav.chat", "Sohbet"), PAGE_CHAT, "chat.svg"),
+            (i18n.tr("nav.library", "Kütüphane"), PAGE_LIBRARY, "library.svg"),
+            (i18n.tr("nav.music", "Müzik Studio"), PAGE_MUSIC, "music.svg"),
+            (i18n.tr("nav.photo", "Görsel Studio"), PAGE_PHOTO, "photo.svg"),
+            (i18n.tr("nav.video", "Video Studio"), PAGE_VIDEO, "video.svg"),
+            (i18n.tr("nav.models", "Modeller"), PAGE_MODELS, "models.svg"),
+            (i18n.tr("nav.hf", "Hugging Face"), PAGE_HF, "huggingface.svg"),
+            (i18n.tr("nav.server", "Sunucu"), PAGE_SERVER, "server.svg"),
+            (i18n.tr("nav.settings", "Ayarlar"), PAGE_SETTINGS, "settings.svg"),
         ]
 
     def _init_ui(self):
@@ -91,17 +102,17 @@ class Sidebar(QWidget):
 
     def set_download_count(self, count: int):
         self._active_dl_count = max(0, int(count))
-        if len(self.buttons) > 5:
+        if len(self.buttons) > PAGE_HF:
             base_lbl = i18n.tr("nav.hf", "Hugging Face")
             suffix = f"   ⬇ {self._active_dl_count}" if self._active_dl_count > 0 else ""
-            self.buttons[5].setText(f"  {base_lbl}{suffix}")
+            self.buttons[PAGE_HF].setText(f"  {base_lbl}{suffix}")
 
     def retranslate_ui(self):
         self.title.setText(i18n.tr("app_title", "LINUX AI STUDIO"))
         self.sub_title.setText(i18n.tr("app_subtitle", "Yerel Yapay Zeka Çalışma Alanı"))
         for idx, (name, _, _) in enumerate(self._get_nav_items()):
             if idx < len(self.buttons):
-                suffix = f"   ⬇ {self._active_dl_count}" if (idx == 5 and self._active_dl_count > 0) else ""
+                suffix = f"   ⬇ {self._active_dl_count}" if (idx == PAGE_HF and self._active_dl_count > 0) else ""
                 self.buttons[idx].setText(f"  {name}{suffix}")
 
     def _handle_click(self, index: int):

@@ -20,17 +20,19 @@ FORMAT_MAP = {
     ".ckpt": "CKPT",
 }
 
-# Eksik bileşenler için doğrulanmış Hugging Face varyasyon kataloğu
+# Eksik ve önerilen bileşenler için doğrulanmış Hugging Face varyasyon kataloğu
 COMPANION_VARIATIONS = {
     "flux_vae": {
+        "role_group": "vae",
         "role_label": "VAE (Autoencoder)",
-        "desc_en": "Required Variational Autoencoder (ae.safetensors) to decode latent tensors into final RGB images.",
+        "desc_en": "Required 16-channel Variational Autoencoder (ae.safetensors) for FLUX.1 / Chroma / Z-Image decoding.",
         "variations": [
             {"label": "ae.safetensors (BF16 / Official)", "quant": "BF16", "format": "SafeTensors", "size": "335 MB", "repo_id": "ffxvs/vae-flux", "rpath": "ae.safetensors"},
             {"label": "ae.safetensors (Comfy Mirror)", "quant": "BF16", "format": "SafeTensors", "size": "335 MB", "repo_id": "Comfy-Org/Lumina_Image_2.0_Repackaged", "rpath": "split_files/vae/ae.safetensors"},
         ]
     },
     "clip_l": {
+        "role_group": "encoder",
         "role_label": "CLIP-L Text Encoder",
         "desc_en": "Required CLIP ViT-L/14 text encoder for pooled semantic prompt guidance.",
         "variations": [
@@ -38,6 +40,7 @@ COMPANION_VARIATIONS = {
         ]
     },
     "clip_g": {
+        "role_group": "encoder",
         "role_label": "CLIP-G Text Encoder",
         "desc_en": "OpenCLIP ViT-bigG text encoder required by SD 3.5 for detailed visual semantics.",
         "variations": [
@@ -45,6 +48,7 @@ COMPANION_VARIATIONS = {
         ]
     },
     "t5_xxl": {
+        "role_group": "encoder",
         "role_label": "T5-XXL Text Encoder",
         "desc_en": "Required T5-XXL encoder for complex prompt comprehension (choose quantization based on your VRAM/RAM).",
         "variations": [
@@ -56,30 +60,40 @@ COMPANION_VARIATIONS = {
         ]
     },
     "qwen_image_vae": {
+        "role_group": "vae",
         "role_label": "Qwen-Image VAE",
-        "desc_en": "Required VAE to decode Qwen-Image diffusion latents into final pixels.",
+        "desc_en": "Required 3D VAE to decode Qwen-Image diffusion latents into final pixels.",
         "variations": [
             {"label": "qwen_image_vae.safetensors (BF16)", "quant": "BF16", "format": "SafeTensors", "size": "254 MB", "repo_id": "Comfy-Org/Qwen-Image_ComfyUI", "rpath": "split_files/vae/qwen_image_vae.safetensors"},
         ]
     },
     "qwen_vl_enc": {
-        "role_label": "Qwen2.5-VL-7B Text Encoder",
-        "desc_en": "Required multimodal LLM text encoder for Qwen-Image prompt and typography understanding.",
+        "role_group": "encoder",
+        "role_label": "Qwen2.5-VL-7B Text Encoder (Standard / Uncensored)",
+        "desc_en": "Required multimodal LLM text encoder for Qwen-Image 1.0 / Edit. Choose Standard or Uncensored (Abliterated) quant.",
         "variations": [
-            {"label": "qwen_2.5_vl_7b_fp8_scaled.safetensors (FP8)", "quant": "FP8", "format": "SafeTensors", "size": "9.38 GB", "repo_id": "Comfy-Org/Qwen-Image_ComfyUI", "rpath": "split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors"},
-            {"label": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf (Light)", "quant": "Q4_K_M", "format": "GGUF", "size": "4.68 GB", "repo_id": "unsloth/Qwen2.5-VL-7B-Instruct-GGUF", "rpath": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf"},
-            {"label": "Qwen2.5-VL-7B-Instruct-Q8_0.gguf (High Quality)", "quant": "Q8_0", "format": "GGUF", "size": "8.10 GB", "repo_id": "unsloth/Qwen2.5-VL-7B-Instruct-GGUF", "rpath": "Qwen2.5-VL-7B-Instruct-Q8_0.gguf"},
+            {"label": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf (Standard • Light)", "quant": "Q4_K_M", "format": "GGUF", "size": "4.68 GB", "repo_id": "unsloth/Qwen2.5-VL-7B-Instruct-GGUF", "rpath": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf", "uncensored": False},
+            {"label": "Qwen2.5-VL-7B-Instruct-Q8_0.gguf (Standard • High Quality)", "quant": "Q8_0", "format": "GGUF", "size": "8.10 GB", "repo_id": "unsloth/Qwen2.5-VL-7B-Instruct-GGUF", "rpath": "Qwen2.5-VL-7B-Instruct-Q8_0.gguf", "uncensored": False},
+            {"label": "qwen_2.5_vl_7b_fp8_scaled.safetensors (Standard • FP8)", "quant": "FP8", "format": "SafeTensors", "size": "9.38 GB", "repo_id": "Comfy-Org/Qwen-Image_ComfyUI", "rpath": "split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors", "uncensored": False},
+            {"label": "Qwen2.5-VL-7B-Instruct-abliterated.Q4_K_M.gguf (Uncensored • Light)", "quant": "Q4_K_M", "format": "GGUF", "size": "4.68 GB", "repo_id": "mradermacher/Qwen2.5-VL-7B-Instruct-abliterated-GGUF", "rpath": "Qwen2.5-VL-7B-Instruct-abliterated.Q4_K_M.gguf", "uncensored": True},
+            {"label": "Qwen2.5-VL-7B-Instruct-abliterated.Q6_K.gguf (Uncensored • Balanced)", "quant": "Q6_K", "format": "GGUF", "size": "6.25 GB", "repo_id": "mradermacher/Qwen2.5-VL-7B-Instruct-abliterated-GGUF", "rpath": "Qwen2.5-VL-7B-Instruct-abliterated.Q6_K.gguf", "uncensored": True},
+            {"label": "Qwen2.5-VL-7B-Instruct-abliterated.Q8_0.gguf (Uncensored • Max)", "quant": "Q8_0", "format": "GGUF", "size": "8.10 GB", "repo_id": "mradermacher/Qwen2.5-VL-7B-Instruct-abliterated-GGUF", "rpath": "Qwen2.5-VL-7B-Instruct-abliterated.Q8_0.gguf", "uncensored": True},
         ]
     },
     "qwen3_4b_enc": {
-        "role_label": "Qwen3-4B Text Encoder",
-        "desc_en": "Required Qwen3-4B language encoder used by Z-Image for prompt conditioning.",
+        "role_group": "encoder",
+        "role_label": "Qwen3-4B Text Encoder (Standard / Uncensored)",
+        "desc_en": "Required Qwen3-4B language encoder used by Z-Image. Choose Standard or Uncensored (Abliterated) quant.",
         "variations": [
-            {"label": "Qwen3-4B-Q4_K_M.gguf (Light)", "quant": "Q4_K_M", "format": "GGUF", "size": "2.50 GB", "repo_id": "unsloth/Qwen3-4B-GGUF", "rpath": "Qwen3-4B-Q4_K_M.gguf"},
-            {"label": "Qwen3-4B-Q8_0.gguf (High Quality)", "quant": "Q8_0", "format": "GGUF", "size": "4.28 GB", "repo_id": "unsloth/Qwen3-4B-GGUF", "rpath": "Qwen3-4B-Q8_0.gguf"},
+            {"label": "Qwen3-4B-Q4_K_M.gguf (Standard • Light)", "quant": "Q4_K_M", "format": "GGUF", "size": "2.50 GB", "repo_id": "unsloth/Qwen3-4B-GGUF", "rpath": "Qwen3-4B-Q4_K_M.gguf", "uncensored": False},
+            {"label": "Qwen3-4B-Q8_0.gguf (Standard • High Quality)", "quant": "Q8_0", "format": "GGUF", "size": "4.28 GB", "repo_id": "unsloth/Qwen3-4B-GGUF", "rpath": "Qwen3-4B-Q8_0.gguf", "uncensored": False},
+            {"label": "mlabonne_Qwen3-4B-abliterated-Q4_K_M.gguf (Uncensored • Light)", "quant": "Q4_K_M", "format": "GGUF", "size": "2.50 GB", "repo_id": "bartowski/mlabonne_Qwen3-4B-abliterated-GGUF", "rpath": "mlabonne_Qwen3-4B-abliterated-Q4_K_M.gguf", "uncensored": True},
+            {"label": "mlabonne_Qwen3-4B-abliterated-Q6_K.gguf (Uncensored • Balanced)", "quant": "Q6_K", "format": "GGUF", "size": "3.31 GB", "repo_id": "bartowski/mlabonne_Qwen3-4B-abliterated-GGUF", "rpath": "mlabonne_Qwen3-4B-abliterated-Q6_K.gguf", "uncensored": True},
+            {"label": "mlabonne_Qwen3-4B-abliterated-Q8_0.gguf (Uncensored • Max)", "quant": "Q8_0", "format": "GGUF", "size": "4.28 GB", "repo_id": "bartowski/mlabonne_Qwen3-4B-abliterated-GGUF", "rpath": "mlabonne_Qwen3-4B-abliterated-Q8_0.gguf", "uncensored": True},
         ]
     },
     "wan_vae": {
+        "role_group": "vae",
         "role_label": "Wan 2.1 / 2.2 Video VAE",
         "desc_en": "Required 3D causal video VAE to decode spatio-temporal latents into video frames.",
         "variations": [
@@ -88,6 +102,7 @@ COMPANION_VARIATIONS = {
         ]
     },
     "umt5_xxl": {
+        "role_group": "encoder",
         "role_label": "UMT5-XXL Text Encoder",
         "desc_en": "Required multilingual UMT5-XXL text encoder for Wan 2.1 / Wan 2.2 video generation.",
         "variations": [
@@ -98,6 +113,7 @@ COMPANION_VARIATIONS = {
         ]
     },
     "clip_vision_h": {
+        "role_group": "encoder",
         "role_label": "CLIP Vision H (I2V)",
         "desc_en": "Required visual encoder for Image-to-Video (I2V) conditioning in Wan 2.1/2.2.",
         "variations": [
@@ -105,6 +121,7 @@ COMPANION_VARIATIONS = {
         ]
     },
     "hunyuan_vae": {
+        "role_group": "vae",
         "role_label": "HunyuanVideo VAE",
         "desc_en": "Required 3D video VAE for decoding HunyuanVideo latents into video frames.",
         "variations": [
@@ -112,6 +129,7 @@ COMPANION_VARIATIONS = {
         ]
     },
     "hunyuan_llm_enc": {
+        "role_group": "encoder",
         "role_label": "LLaVA-Llama-3 Text Encoder",
         "desc_en": "Required Llama-3 based text encoder for HunyuanVideo prompt conditioning.",
         "variations": [
@@ -119,6 +137,7 @@ COMPANION_VARIATIONS = {
         ]
     },
     "sdxl_vae": {
+        "role_group": "vae",
         "role_label": "SDXL Fix VAE (Optional)",
         "desc_en": "Recommended FP16-fixed VAE to prevent NaN/black-image artifacts on SDXL checkpoints.",
         "variations": [
@@ -126,38 +145,69 @@ COMPANION_VARIATIONS = {
         ]
     },
     "flux3_klein_vae": {
-        "role_label": "FLUX-3 Klein 32-Ch VAE",
-        "desc_en": "Required 32-channel Autoencoder (flux2-vae.safetensors) for FLUX-3 Klein image decoding.",
+        "role_group": "vae",
+        "role_label": "FLUX-3 Klein / FLUX.2 Shared 32-Ch VAE",
+        "desc_en": "FLUX-3 Klein natively shares the 32-channel FLUX.2 Autoencoder architecture (official filename: flux2-vae.safetensors).",
         "variations": [
-            {"label": "flux2-vae.safetensors (32-Ch BF16 Official)", "quant": "BF16", "format": "SafeTensors", "size": "335 MB", "repo_id": "Comfy-Org/flux2-dev", "rpath": "split_files/vae/flux2-vae.safetensors"},
+            {"label": "flux2-vae.safetensors (FLUX.3 Klein & FLUX.2 Shared 32-Ch • Comfy Mirror)", "quant": "BF16", "format": "SafeTensors", "size": "336 MB", "repo_id": "Comfy-Org/Flux-2-Dev", "rpath": "split_files/vae/flux2-vae.safetensors"},
+            {"label": "flux2-vae.safetensors (FLUX.3 Klein Official BFL • Gated)", "quant": "BF16", "format": "SafeTensors", "size": "336 MB", "repo_id": "black-forest-labs/flux-3-image-klein-comfy", "rpath": "vae/flux2-vae.safetensors"},
         ]
     },
     "qwen_image_21_vae": {
+        "role_group": "vae",
         "role_label": "Qwen-Image 2.1 VAE",
         "desc_en": "Required Qwen-Image 2.1 VAE (qwen_image_2.1_vae_bf16.safetensors) to decode Qwen-Image 2.1 latents.",
         "variations": [
-            {"label": "qwen_image_2.1_vae_bf16.safetensors (BF16)", "quant": "BF16", "format": "SafeTensors", "size": "644 MB", "repo_id": "Comfy-Org/Qwen-Image-2.1", "rpath": "vae/qwen_image_2.1_vae_bf16.safetensors"},
+            {"label": "qwen_image_2.1_vae_bf16.safetensors (BF16 • v2.1)", "quant": "BF16", "format": "SafeTensors", "size": "644 MB", "repo_id": "Comfy-Org/Qwen-Image-2.1", "rpath": "vae/qwen_image_2.1_vae_bf16.safetensors"},
             {"label": "qwen_image_vae.safetensors (Qwen-Image 1.0 Fallback)", "quant": "BF16", "format": "SafeTensors", "size": "254 MB", "repo_id": "Comfy-Org/Qwen-Image_ComfyUI", "rpath": "split_files/vae/qwen_image_vae.safetensors"},
         ]
     },
     "qwen3_vl_8b_enc": {
-        "role_label": "Qwen3-VL-8B Text Encoder",
-        "desc_en": "Required Qwen3-VL-8B multimodal text encoder for Qwen-Image 2.1 prompt & layout comprehension.",
+        "role_group": "encoder",
+        "role_label": "Qwen3-VL-8B Text Encoder (Standard / Uncensored)",
+        "desc_en": "Required Qwen3-VL-8B multimodal text encoder for Qwen-Image 2.1. Choose Standard or Uncensored (Abliterated) quant.",
         "variations": [
-            {"label": "Qwen3-VL-8B-Instruct-Q4_K_M.gguf (Balanced)", "quant": "Q4_K_M", "format": "GGUF", "size": "5.03 GB", "repo_id": "unsloth/Qwen3-VL-8B-Instruct-GGUF", "rpath": "Qwen3-VL-8B-Instruct-Q4_K_M.gguf"},
-            {"label": "Qwen3-VL-8B-Instruct-Q6_K.gguf (High Quality)", "quant": "Q6_K", "format": "GGUF", "size": "6.73 GB", "repo_id": "unsloth/Qwen3-VL-8B-Instruct-GGUF", "rpath": "Qwen3-VL-8B-Instruct-Q6_K.gguf"},
-            {"label": "Qwen3-VL-8B-Instruct-Q8_0.gguf (Max Precision)", "quant": "Q8_0", "format": "GGUF", "size": "8.71 GB", "repo_id": "unsloth/Qwen3-VL-8B-Instruct-GGUF", "rpath": "Qwen3-VL-8B-Instruct-Q8_0.gguf"},
+            {"label": "Qwen3-VL-8B-Instruct-Q4_K_M.gguf (Standard • Balanced)", "quant": "Q4_K_M", "format": "GGUF", "size": "5.03 GB", "repo_id": "unsloth/Qwen3-VL-8B-Instruct-GGUF", "rpath": "Qwen3-VL-8B-Instruct-Q4_K_M.gguf", "uncensored": False},
+            {"label": "Qwen3-VL-8B-Instruct-Q6_K.gguf (Standard • High Quality)", "quant": "Q6_K", "format": "GGUF", "size": "6.73 GB", "repo_id": "unsloth/Qwen3-VL-8B-Instruct-GGUF", "rpath": "Qwen3-VL-8B-Instruct-Q6_K.gguf", "uncensored": False},
+            {"label": "Qwen3-VL-8B-Instruct-Q8_0.gguf (Standard • Max Precision)", "quant": "Q8_0", "format": "GGUF", "size": "8.71 GB", "repo_id": "unsloth/Qwen3-VL-8B-Instruct-GGUF", "rpath": "Qwen3-VL-8B-Instruct-Q8_0.gguf", "uncensored": False},
+            {"label": "Qwen3-VL-8B-Instruct-Uncensored-V2.Q4_K_M.gguf (Uncensored • Balanced)", "quant": "Q4_K_M", "format": "GGUF", "size": "5.03 GB", "repo_id": "mradermacher/Qwen3-VL-8B-Instruct-Uncensored-V2-GGUF", "rpath": "Qwen3-VL-8B-Instruct-Uncensored-V2.Q4_K_M.gguf", "uncensored": True},
+            {"label": "Qwen3-VL-8B-Instruct-Uncensored-V2.Q6_K.gguf (Uncensored • High Quality)", "quant": "Q6_K", "format": "GGUF", "size": "6.73 GB", "repo_id": "mradermacher/Qwen3-VL-8B-Instruct-Uncensored-V2-GGUF", "rpath": "Qwen3-VL-8B-Instruct-Uncensored-V2.Q6_K.gguf", "uncensored": True},
+            {"label": "Qwen3-VL-8B-Instruct-Uncensored-V2.Q8_0.gguf (Uncensored • Max Precision)", "quant": "Q8_0", "format": "GGUF", "size": "8.71 GB", "repo_id": "mradermacher/Qwen3-VL-8B-Instruct-Uncensored-V2-GGUF", "rpath": "Qwen3-VL-8B-Instruct-Uncensored-V2.Q8_0.gguf", "uncensored": True},
         ]
     },
     "qwen3_vl_4b_enc": {
-        "role_label": "Qwen3-VL-4B Text Encoder",
-        "desc_en": "Required Qwen3-VL-4B language encoder used by FLUX-3 Klein for prompt conditioning.",
+        "role_group": "encoder",
+        "role_label": "Qwen3-VL-4B / Qwen3-4B Text Encoder (Standard / Uncensored)",
+        "desc_en": "Required Qwen3 4B language encoder used by FLUX-3 Klein. Choose Standard or Uncensored (Abliterated) quant.",
         "variations": [
-            {"label": "Qwen3-VL-4B-Instruct-Q4_K_M.gguf (Light)", "quant": "Q4_K_M", "format": "GGUF", "size": "2.50 GB", "repo_id": "unsloth/Qwen3-VL-4B-Instruct-GGUF", "rpath": "Qwen3-VL-4B-Instruct-Q4_K_M.gguf"},
-            {"label": "Qwen3-VL-4B-Instruct-Q8_0.gguf (High Quality)", "quant": "Q8_0", "format": "GGUF", "size": "4.28 GB", "repo_id": "unsloth/Qwen3-VL-4B-Instruct-GGUF", "rpath": "Qwen3-VL-4B-Instruct-Q8_0.gguf"},
+            {"label": "Qwen3-VL-4B-Instruct-Q4_K_M.gguf (Standard • Light)", "quant": "Q4_K_M", "format": "GGUF", "size": "2.50 GB", "repo_id": "unsloth/Qwen3-VL-4B-Instruct-GGUF", "rpath": "Qwen3-VL-4B-Instruct-Q4_K_M.gguf", "uncensored": False},
+            {"label": "Qwen3-VL-4B-Instruct-Q8_0.gguf (Standard • High Quality)", "quant": "Q8_0", "format": "GGUF", "size": "4.28 GB", "repo_id": "unsloth/Qwen3-VL-4B-Instruct-GGUF", "rpath": "Qwen3-VL-4B-Instruct-Q8_0.gguf", "uncensored": False},
+            {"label": "mlabonne_Qwen3-4B-abliterated-Q4_K_M.gguf (Uncensored • Light)", "quant": "Q4_K_M", "format": "GGUF", "size": "2.50 GB", "repo_id": "bartowski/mlabonne_Qwen3-4B-abliterated-GGUF", "rpath": "mlabonne_Qwen3-4B-abliterated-Q4_K_M.gguf", "uncensored": True},
+            {"label": "mlabonne_Qwen3-4B-abliterated-Q6_K.gguf (Uncensored • Balanced)", "quant": "Q6_K", "format": "GGUF", "size": "3.31 GB", "repo_id": "bartowski/mlabonne_Qwen3-4B-abliterated-GGUF", "rpath": "mlabonne_Qwen3-4B-abliterated-Q6_K.gguf", "uncensored": True},
+            {"label": "mlabonne_Qwen3-4B-abliterated-Q8_0.gguf (Uncensored • Max)", "quant": "Q8_0", "format": "GGUF", "size": "4.28 GB", "repo_id": "bartowski/mlabonne_Qwen3-4B-abliterated-GGUF", "rpath": "mlabonne_Qwen3-4B-abliterated-Q8_0.gguf", "uncensored": True},
+        ]
+    },
+    "qwen_image_lightning_lora": {
+        "role_group": "lora",
+        "optional": True,
+        "role_label": "Qwen-Image Lightning Speed LoRA (Optional)",
+        "desc_en": "Optional 4-step / 8-step distillation LoRA to accelerate Qwen-Image generation.",
+        "variations": [
+            {"label": "Qwen-Image-Lightning-8steps-V1.0.safetensors (8-Step Fast)", "quant": "BF16", "format": "SafeTensors", "size": "1.60 GB", "repo_id": "lightx2v/Qwen-Image-Lightning", "rpath": "Qwen-Image-Lightning-8steps-V1.0.safetensors"},
+            {"label": "Qwen-Image-Lightning-4steps-V1.0.safetensors (4-Step Turbo)", "quant": "BF16", "format": "SafeTensors", "size": "1.60 GB", "repo_id": "lightx2v/Qwen-Image-Lightning", "rpath": "Qwen-Image-Lightning-4steps-V1.0.safetensors"},
+        ]
+    },
+    "flux_turbo_lora": {
+        "role_group": "lora",
+        "optional": True,
+        "role_label": "FLUX.1 Hyper / Turbo Speed LoRA (Optional)",
+        "desc_en": "Optional 8-step distillation LoRA for faster FLUX.1-dev image synthesis.",
+        "variations": [
+            {"label": "Hyper-FLUX.1-dev-8steps-lora.safetensors (8-Step Turbo)", "quant": "FP16", "format": "SafeTensors", "size": "1.37 GB", "repo_id": "ByteDance/Hyper-SD", "rpath": "Hyper-FLUX.1-dev-8steps-lora.safetensors"},
         ]
     },
     "ace_step_vae": {
+        "role_group": "vae",
         "role_label": "ACE-Step 1.5 Audio VAE",
         "desc_en": "Required Audio VAE (vae-BF16.gguf) to decode ACE-Step 1.5 music latents into 48 kHz stereo audio.",
         "variations": [
@@ -165,6 +215,7 @@ COMPANION_VARIATIONS = {
         ]
     },
     "ace_step_emb": {
+        "role_group": "encoder",
         "role_label": "ACE-Step Text Embedding (Qwen3-0.6B)",
         "desc_en": "Required Qwen3-Embedding-0.6B text encoder used by ACE-Step 1.5 to understand your style prompt.",
         "variations": [
@@ -173,6 +224,7 @@ COMPANION_VARIATIONS = {
         ]
     },
     "yue2_vae": {
+        "role_group": "vae",
         "role_label": "YuE 2 Audio VAE",
         "desc_en": "Required Audio VAE to reconstruct YuE 2 discrete tokens into playable audio.",
         "variations": [
@@ -180,16 +232,111 @@ COMPANION_VARIATIONS = {
         ]
     },
     "music_codec": {
+        "role_group": "vae",
         "role_label": "Audio Codec / Vocoder",
         "desc_en": "Required neural audio codec / vocoder to synthesize discrete audio tokens into playable WAV waveforms. Use 'Scan HF Repo' to fetch the exact matching codec for this music architecture.",
         "variations": []
     },
     "music_lm": {
+        "role_group": "encoder",
         "role_label": "Music Planner / Lyrics LM",
         "desc_en": "Companion language / planning model for song structure and lyrics alignment. Use 'Scan HF Repo' to fetch the matching file from Hugging Face.",
         "variations": []
     },
 }
+
+_UNCENSORED_KEYWORDS = (
+    "uncensored", "abliterated", "heretic", "nsfw", "unleashed",
+    "dealigned", "unfiltered", "erotica", "horny", "lewd", "xrated",
+)
+
+
+def is_uncensored_name(text: str) -> bool:
+    low = (text or "").lower()
+    return any(k in low for k in _UNCENSORED_KEYWORDS)
+
+
+def _sort_variations_for_model(variations: list, prefer_uncensored: bool) -> list:
+    items = [dict(v) for v in (variations or [])]
+    if prefer_uncensored and any(v.get("uncensored") for v in items):
+        items.sort(key=lambda v: (not bool(v.get("uncensored")),))
+    return items
+
+
+def get_recommended_companions_for_repo(repo_id: str, category: str, existing_files: list = None) -> dict:
+    """
+    Bir Hugging Face deposu için mimari ailesini ve sansürsüzlük (uncensored/abliterated)
+    durumunu tespit edip uyumlu Encoder, VAE ve LoRA önerilerini döndürür.
+    """
+    cat = (category or "").lower()
+    if cat not in ("photo", "music", "video"):
+        return {"family_id": "", "family_name": "", "is_uncensored": False, "groups": []}
+
+    fnames = [str(f.get("display_name") or f.get("rpath") or "") for f in (existing_files or []) if isinstance(f, dict)]
+    blob = f"{repo_id} {' '.join(fnames)}".lower()
+    # Tek dosya Cortiq CMF ise harici bileşen gerekmez
+    if fnames and all(fn.lower().endswith(".cmf") for fn in fnames):
+        return {"family_id": "cortiq_cmf", "family_name": "Cortiq CMF", "is_uncensored": False, "groups": []}
+    # Saf LoRA / VAE reposunda tekrar aynı bileşenleri önerme
+    repo_low = (repo_id or "").lower()
+    if any(k in repo_low for k in ("-lora", "_lora", "/lora", "vae-only", "text_encoders", "text-encoder")):
+        return {"family_id": "", "family_name": "", "is_uncensored": is_uncensored_name(blob), "groups": []}
+
+    family_name, _eng, family_id = detect_media_family(repo_id, fnames, cat)
+    prefer_unc = is_uncensored_name(blob)
+
+    comp_keys = []
+    if family_id == "flux3_klein":
+        comp_keys = ["qwen3_vl_4b_enc", "flux3_klein_vae"]
+    elif family_id == "flux":
+        comp_keys = ["t5_xxl", "clip_l", "flux_vae", "flux_turbo_lora"]
+    elif family_id == "chroma":
+        comp_keys = ["t5_xxl", "flux_vae"]
+    elif family_id == "qwen_image":
+        is_q21 = ("2.1" in blob or "2_1" in blob)
+        if is_q21:
+            comp_keys = ["qwen3_vl_8b_enc", "qwen_image_21_vae", "qwen_image_lightning_lora"]
+        else:
+            comp_keys = ["qwen_vl_enc", "qwen_image_vae", "qwen_image_lightning_lora"]
+    elif family_id == "z_image":
+        comp_keys = ["qwen3_4b_enc", "flux_vae"]
+    elif family_id == "sd35":
+        comp_keys = ["t5_xxl", "clip_l", "clip_g"]
+    elif family_id == "sdxl":
+        comp_keys = ["sdxl_vae"]
+    elif family_id in ("wan21", "wan22"):
+        comp_keys = ["umt5_xxl", "wan_vae", "clip_vision_h"]
+    elif family_id == "hunyuan_video":
+        comp_keys = ["hunyuan_llm_enc", "clip_l", "hunyuan_vae"]
+    elif family_id == "ltx":
+        comp_keys = ["t5_xxl"]
+    elif family_id == "ace_step":
+        comp_keys = ["ace_step_emb", "ace_step_vae"]
+    elif family_id == "yue2":
+        comp_keys = ["yue2_vae"]
+
+    groups = []
+    for k in comp_keys:
+        spec = COMPANION_VARIATIONS.get(k)
+        if not spec or not spec.get("variations"):
+            continue
+        sorted_vars = _sort_variations_for_model(spec["variations"], prefer_uncensored=prefer_unc)
+        groups.append({
+            "key": k,
+            "role_group": spec.get("role_group", "encoder"),
+            "role_label": spec["role_label"],
+            "desc_en": spec["desc_en"],
+            "optional": bool(spec.get("optional", False)),
+            "has_uncensored": any(v.get("uncensored") for v in sorted_vars),
+            "variations": sorted_vars,
+        })
+
+    return {
+        "family_id": family_id,
+        "family_name": family_name,
+        "is_uncensored": prefer_unc,
+        "groups": groups,
+    }
 
 
 def classify_cortiq_cmf_category(filepath: str) -> str:
@@ -755,6 +902,7 @@ def _compute_missing_components(family_id: str, category: str, classified_files:
         if "audio_codec" not in roles and "vae" not in roles and len(non_cfg) == 1:
             missing_keys.append("music_codec")
 
+    prefer_unc = is_uncensored_name(blob)
     out = []
     for key in missing_keys:
         spec = COMPANION_VARIATIONS.get(key)
@@ -763,7 +911,7 @@ def _compute_missing_components(family_id: str, category: str, classified_files:
                 "key": key,
                 "role_label": spec["role_label"],
                 "desc_en": spec["desc_en"],
-                "variations": list(spec["variations"]),
+                "variations": _sort_variations_for_model(spec["variations"], prefer_uncensored=prefer_unc),
             })
     return out
 

@@ -89,7 +89,7 @@ class HFFileRow(QFrame):
     """Sağ çekmecedeki tekil quant / dosya satırı + donanım sığma rozeti + 4x İndir butonu."""
     download_clicked = pyqtSignal(dict)
 
-    def __init__(self, f_info: dict, category: str, repo_id: str, hw_budget: tuple, parent=None):
+    def __init__(self, f_info: dict, category: str, repo_id: str, hw_budget: tuple, is_ideal: bool = False, parent=None):
         super().__init__(parent)
         self.setProperty("class", "hf-file-row")
         self.f_info = f_info
@@ -171,14 +171,19 @@ class HFFileRow(QFrame):
             fc = QLabel(fit_txt)
             fc.setProperty("class", fit_cls)
             sub_row.addWidget(fc)
+        if is_ideal:
+            ideal_chip = QLabel(i18n.tr("hf.ideal_quant_badge", "⭐ Sistemin İçin İdeal"))
+            ideal_chip.setProperty("class", "cap-chip-think")
+            sub_row.addWidget(ideal_chip)
         sub_row.addStretch()
         left.addLayout(sub_row)
         row.addLayout(left, 1)
 
-        self.dl_btn = QPushButton(i18n.pick("İndirildi ✓", "Downloaded ✓") if already_local else i18n.pick("İndir (4x)", "Download (4x)"))
+        self.dl_btn = QPushButton(i18n.pick("İndirildi ✓", "Downloaded ✓") if already_local else i18n.pick("İndir (6x)", "Download (6x)"))
         if not already_local:
             self.dl_btn.setIcon(load_svg_icon("music_download.svg", "#ffffff", 13))
         self.dl_btn.setProperty("class", "mini-btn" if already_local else "primary-btn")
+        self.dl_btn.setFixedHeight(32)
         self.dl_btn.setEnabled(not already_local)
         self.dl_btn.clicked.connect(self._on_clicked)
         row.addWidget(self.dl_btn)
@@ -190,17 +195,20 @@ class HFFileRow(QFrame):
 
 
 class HFDownloadCard(QFrame):
-    """İndirmeler sekmesindeki canlı 4x indirme kartı."""
+    """İndirmeler sekmesindeki canlı 6x indirme kartı."""
     pause_clicked = pyqtSignal(str)
     resume_clicked = pyqtSignal(str)
     cancel_clicked = pyqtSignal(str)
     remove_clicked = pyqtSignal(str)
+    open_model_clicked = pyqtSignal(str, str)  # (category, primary_file_path)
 
     def __init__(self, task: dict, parent=None):
         super().__init__(parent)
         self.setProperty("class", "model-card")
         self.task_id = task["task_id"]
+        self.task_category = task.get("category", "llm")
         self.target_dir = task.get("target_dir", "")
+        self._task_parts = list(task.get("parts") or [])
         self._last_status = None
 
         layout = QVBoxLayout(self)
@@ -256,6 +264,11 @@ class HFDownloadCard(QFrame):
         self.cancel_btn.setProperty("class", "mini-btn")
         self.cancel_btn.clicked.connect(lambda: self.cancel_clicked.emit(self.task_id))
 
+        open_lbl = i18n.tr("hf.dl_open_llm", "▶ Modeli Yükle") if self.task_category == "llm" else i18n.tr("hf.dl_open_studio", "🚀 Stüdyoda Aç")
+        self.open_btn = QPushButton(open_lbl)
+        self.open_btn.setProperty("class", "primary-btn")
+        self.open_btn.clicked.connect(self._on_open_model)
+
         self.folder_btn = QPushButton(i18n.pick("Klasör", "Folder"))
         self.folder_btn.setIcon(load_svg_icon("music_folder.svg", "#60a5fa", 12))
         self.folder_btn.setProperty("class", "mini-btn")
@@ -266,11 +279,27 @@ class HFDownloadCard(QFrame):
         self.remove_btn.setProperty("class", "mini-btn")
         self.remove_btn.clicked.connect(lambda: self.remove_clicked.emit(self.task_id))
 
-        for w in (self.pause_btn, self.resume_btn, self.cancel_btn, self.folder_btn, self.remove_btn):
+        for w in (self.pause_btn, self.resume_btn, self.cancel_btn, self.open_btn, self.folder_btn, self.remove_btn):
             btns.addWidget(w)
         layout.addLayout(btns)
 
         self.update_state(task)
+
+    def _resolve_primary_downloaded_path(self) -> str:
+        if not self.target_dir:
+            return ""
+        for p in self._task_parts:
+            fn = os.path.basename(p.get("rpath") or "")
+            if fn:
+                cand = os.path.join(self.target_dir, fn)
+                if os.path.isfile(cand):
+                    return cand
+        return self.target_dir
+
+    def _on_open_model(self):
+        fp = self._resolve_primary_downloaded_path()
+        if fp:
+            self.open_model_clicked.emit(self.task_category, fp)
 
     def _open_folder(self):
         if self.target_dir and os.path.isdir(self.target_dir):
@@ -308,12 +337,20 @@ class HFDownloadCard(QFrame):
             self.bar.setProperty("class", "load-bar-idle")
             self.bar.setFormat(f"{i18n.pick('Duraklatıldı', 'Paused')} ({pct}% • {dl_s} / {tot_s})")
             self.detail_lbl.setText(i18n.pick("Kaldığı yerden devam ettirebilirsiniz", "You can resume from where it left off"))
+        elif st == "verifying":
+            self.status_badge.setText(i18n.tr("hf.dl_verifying_badge", "🛡 Doğrulanıyor"))
+            self.status_badge.setProperty("class", "cap-chip-think")
+            self.bar.setProperty("class", "load-progress-bar")
+            self.bar.setFormat(i18n.tr("hf.dl_verifying_bar", "🛡 Bütünlük kontrol ediliyor (SHA256 / Başlık)..."))
+            self.detail_lbl.setText(i18n.tr("hf.dl_verifying_detail", "Dosya başlığı ve SHA256 doğrulaması yapılıyor..."))
         elif st == "completed":
-            self.status_badge.setText(i18n.pick("✓ Tamamlandı", "✓ Completed"))
+            vnote = str(t.get("verified_note") or "").strip()
+            self.status_badge.setText(f"✓ {vnote}" if vnote else i18n.pick("✓ Tamamlandı", "✓ Completed"))
             self.status_badge.setProperty("class", "badge-live")
             self.bar.setProperty("class", "load-bar-ready")
             self.bar.setFormat(f"✓ {i18n.pick('Tamamlandı', 'Completed')} ({tot_s})")
-            self.detail_lbl.setText(i18n.pick("Model kütüphaneye eklendi", "Model added to your local library"))
+            done_msg = i18n.pick("Model kütüphaneye eklendi", "Model added to your local library")
+            self.detail_lbl.setText(f"{done_msg} • 🛡 {vnote}" if vnote else done_msg)
         elif st == "error":
             self.status_badge.setText(i18n.pick("⚠ Hata", "⚠ Error"))
             self.status_badge.setProperty("class", "cap-chip-audio")
@@ -331,6 +368,7 @@ class HFDownloadCard(QFrame):
             self.pause_btn.setVisible(st in ("downloading", "queued"))
             self.resume_btn.setVisible(st in ("paused", "error"))
             self.cancel_btn.setVisible(st in ("downloading", "queued", "paused"))
+            self.open_btn.setVisible(st == "completed")
             self.folder_btn.setVisible(st == "completed")
             self.remove_btn.setVisible(st in ("completed", "cancelled", "error", "paused"))
             for w in (self.status_badge, self.bar):

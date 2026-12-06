@@ -5,6 +5,7 @@ import time
 import base64
 import shutil
 import tempfile
+import threading
 import subprocess
 from pathlib import Path
 import requests
@@ -15,13 +16,60 @@ from PyQt6.QtWidgets import (
     QFileDialog, QCheckBox, QMessageBox, QProgressBar, QSpinBox
 )
 from PyQt6.QtGui import QPixmap, QKeySequence, QShortcut
-from PyQt6.QtCore import Qt, QSize, pyqtSlot, pyqtSignal, QThread
+from PyQt6.QtCore import Qt, QSize, QTimer, QEvent, pyqtSlot, pyqtSignal, QThread
 from core.llama_engine import LlamaEngineManager
 from core.config_manager import ConfigManager
 from core.model_config_store import ModelConfigStore
 from core.rag_manager import RAGManager
 from core.i18n import i18n
+from core.studio_orchestrator import (
+    StudioOrchestrator,
+    STUDIO_AGENT_TOOLS,
+    STUDIO_TOOL_NAMES,
+    parse_fallback_studio_requests,
+)
+from core.photo.engine import PhotoEngineManager
+from core.music.engine import MusicEngineManager
+from core.video.engine import VideoEngineManager
+from core.library.indexer import LibraryManager
+from core.library.subtitles import prepare_subtitle_for_video
+from core.chat_memory import UserMemoryStore
+from core.chat_macros import ChatMacroManager
+from core.data_lab import run_python_data_lab
+from core.system_doctor import run_system_doctor
+from core.voice_transcriber import (
+    LinuxMicRecorder,
+    extract_clickable_timestamps,
+    transcribe_audio_wav,
+    transcribe_media,
+)
+from core.web_tools import (
+    LIBRARY_AND_WEB_AGENT_TOOLS,
+    LIBRARY_WEB_TOOL_NAMES,
+    fetch_rss_news,
+    fetch_webpage,
+    fetch_youtube_transcript,
+    get_weather_and_rates,
+    parse_fallback_lib_web_requests,
+    web_deep_research,
+    web_download_file,
+    web_search,
+)
 from ui.widgets.music.icons import load_svg_icon
+from ui.widgets.chat_media_cards import InlineStudioTaskCard, _InlineImagePreview
+from ui.widgets.chat_library_cards import (
+    InlineLibraryFontCard,
+    InlineLibraryMusicCard,
+    InlineLibraryVideoCard,
+)
+from ui.widgets.chat_superpowers_ui import (
+    InlineCouncilCard,
+    InlineDataLabCard,
+    InlineTimestampJumpBar,
+    MacroManagerDialog,
+    MemoryManagerDialog,
+)
+from ui.widgets.artifact_drawer import LiveArtifactDrawer
 from ui.widgets.chat_artifacts import (
     InlineTerminalCard,
     InlinePaintCanvas,
@@ -66,7 +114,19 @@ WORKSPACE_CAP_HINT = (
     "(desteklenen op'lar: bg, rect{x,y,w,h,color,fill,rx}, circle{x,y,r,color,fill}, ellipse{x,y,rx,ry,color,fill}, "
     "line{x1,y1,x2,y2,color,stroke_width}, arrow{x1,y1,x2,y2,color}, path{points:[[x,y],...],color,closed,fill}, text{x,y,text,color,size}). "
     "Kullanıcı kendisi çizmek isterse [OPEN_CANVAS] yaz. "
-    "(4) Görsel/Müzik/Video üretimi için [GEN_PHOTO]prompt[/GEN_PHOTO], [GEN_MUSIC]prompt[/GEN_MUSIC] veya [GEN_VIDEO]prompt[/GEN_VIDEO] kartı açabilirsin."
+    "(4) Görsel, Müzik veya Video üretimi istendiğinde ÖNCE `list_studio_models` ile kurulu yerel modelleri gör, ardından "
+    "`generate_image`, `generate_music` veya `generate_video` aracını zengin İngilizce prompt, uygun boyut/süre/stil ve en iyi model seçimiyle çağır "
+    "(araç çağrısı yoksa [GEN_PHOTO]{\"prompt\":\"...\"}[/GEN_PHOTO], [GEN_MUSIC]{\"prompt\":\"...\"}[/GEN_MUSIC] veya [GEN_VIDEO]{\"prompt\":\"...\"}[/GEN_VIDEO] yaz). "
+    "Üretilen medya hem ilgili Studio'ya hem sohbet içine önizleme kartı olarak düşer ve çok adımlı zincirleyebilirsin (ör. görsel üret → init_image ile videoya çevir). "
+    "(5) Kullanıcının indekslenmiş yerel Kütüphanesi (E-Kitap, Müzik, Film, Dizi, Ofis, Resim, Font, Proje, Torrent) için `search_library`, `read_library_item`, `play_library_media`, `prepare_subtitle` ve `library_insights` araçlarına sahipsin: "
+    "şarkı çalma / AI DJ listesi, altyazılı film/dizi açma, altyazı çevirme, e-kitap/ofis belgesi özetleme, font önizleme ve çift dosya raporlamasını doğrudan yapabilirsin. "
+    "(6) Gelişmiş Canlı İnternet hakimiyetin var: `web_search` (hızlı arama), `fetch_webpage` (sayfa okuma), `web_deep_research` (çoklu kaynak paralel derin araştırma), "
+    "`fetch_rss_news` (Google News / Hacker News / arXiv / RSS haberleri), `fetch_youtube_transcript` (YouTube zaman damgalı döküm), `get_weather_and_rates` (canlı hava durumu, döviz, kripto, GitHub istatistikleri) ve `web_download_file` (güvenli dosya indirme). "
+    "(7) Süper güç araçların: `save_user_memory` / `recall_user_memory` (sohbetler arası kalıcı yerel kullanıcı hafızası), "
+    "`run_python_data_lab` (izole Python/matplotlib ile gerçek hesaplama + sohbet içi grafik çizimi), "
+    "`run_system_doctor` (sıcaklık, RAM, disk, süreç, journalctl tek tıkla Linux sistem teşhisi), "
+    "`transcribe_media` (video/podcast/YouTube [MM:SS] zaman damgalı döküm) ve "
+    "`open_live_artifact` (yan panelde canlı HTML/JS/SVG mini uygulama / hesaplayıcı / oyun açma)."
 )
 
 AGENT_SHELL_RULE = (
@@ -440,8 +500,19 @@ class _HistoryRowWidget(QWidget):
 class ChatView(QWidget):
     open_models_requested = pyqtSignal()
     studio_bridge_requested = pyqtSignal(str, str)
+    studio_media_generated = pyqtSignal(str, dict)
+    studio_open_result_requested = pyqtSignal(str, dict)
+    studio_send_to_video_i2v = pyqtSignal(str)
+    studio_job_started = pyqtSignal(str, dict)                  # (category, plan)
+    studio_progress_updated = pyqtSignal(str, int, str, str)    # (category, pct, msg, live_preview_path)
+    studio_log_received = pyqtSignal(str, str)                  # (category, log_line)
+    play_library_music_requested = pyqtSignal(list, int)        # (tracks_list, start_idx)
+    seek_library_music_requested = pyqtSignal(int)              # (seconds,)
+    _lib_web_tools_done = pyqtSignal(list, list)                # (tool_msgs, media_cards_to_open)
+    _voice_done = pyqtSignal(dict)                              # (transcribe_result,)
+    _council_step_done = pyqtSignal(object, str, str, bool)     # (card, role_key, text, finished_all)
 
-    def __init__(self, llm_engine: LlamaEngineManager, gateway=None, parent=None):
+    def __init__(self, llm_engine: LlamaEngineManager, gateway=None, library_manager=None, memory_store=None, macro_manager=None, parent=None):
         super().__init__(parent)
         self.setObjectName("ChatView")
         self.setAcceptDrops(True)
@@ -450,6 +521,19 @@ class ChatView(QWidget):
         self.gateway = gateway
         self.model_store = ModelConfigStore()
         self.rag_mgr = RAGManager()
+        self.library_mgr = library_manager if library_manager is not None else LibraryManager(config=self.config)
+        self.memory_store = memory_store if memory_store is not None else UserMemoryStore()
+        self.macro_mgr = macro_manager if macro_manager is not None else ChatMacroManager()
+        self._memory_auto_inject = True
+        self._mic_recorder = LinuxMicRecorder()
+        self._jarvis_reply_speak = False
+        self._last_video_card = None
+        self.studio_orchestrator = StudioOrchestrator(self.config)
+        self._active_studio_jobs = {}   # id(card) -> {"engine": ..., "card": ..., ...}
+        self._last_user_img_path = ""
+        self._lib_web_tools_done.connect(self._on_lib_web_tools_done, Qt.ConnectionType.QueuedConnection)
+        self._voice_done.connect(self._on_voice_transcribed, Qt.ConnectionType.QueuedConnection)
+        self._council_step_done.connect(self._on_council_step_done, Qt.ConnectionType.QueuedConnection)
 
         self.llm_engine.state_changed.connect(self._on_engine_state, Qt.ConnectionType.QueuedConnection)
 
@@ -609,6 +693,35 @@ class ChatView(QWidget):
         )
         self.agent_term_btn.toggled.connect(self._on_agent_btn_toggled)
 
+        # Süper Güç Kısa Yolları (Hafıza, /Makrolar, Sistem Doktoru, AI Konsey, Canlı Uygulama Stüdyosu)
+        self.memory_btn = QPushButton(f"🧠 {self.memory_store.count()}")
+        self.memory_btn.setProperty("class", "mini-btn")
+        self.memory_btn.setToolTip(i18n.tr("chat.memory_tip", "Kalıcı Uzun Süreli Hafıza (Modelin senin hakkında bildikleri)"))
+        self.memory_btn.clicked.connect(self._open_memory_dialog)
+
+        self.macros_btn = QPushButton("⚡")
+        self.macros_btn.setProperty("class", "mini-btn")
+        self.macros_btn.setFixedWidth(30)
+        self.macros_btn.setToolTip(i18n.tr("chat.macros_tip", "/komut Makro Zincirleri (/film-gecesi, /sabah-brifing, /derin-arastir...)"))
+        self.macros_btn.clicked.connect(self._open_macros_dialog)
+
+        self.doctor_btn = QPushButton("🩺")
+        self.doctor_btn.setProperty("class", "mini-btn")
+        self.doctor_btn.setFixedWidth(30)
+        self.doctor_btn.setToolTip(i18n.tr("chat.doctor_tip", "Tek Tıkla Linux Sistem Doktoru (Sıcaklık, RAM, Disk, Hatalar)"))
+        self.doctor_btn.clicked.connect(self._run_quick_system_doctor)
+
+        self.council_btn = QPushButton(i18n.tr("chat.council_btn", "⚔️ Konsey"))
+        self.council_btn.setProperty("class", "mini-btn")
+        self.council_btn.setCheckable(True)
+        self.council_btn.setToolTip(i18n.tr("chat.council_tip", "AI Konsey Modu: Aynı soruyu Mimar + Güvenlik Denetçisi + Hakem Sentezi ile çözer"))
+
+        self.artifact_btn = QPushButton("🧩")
+        self.artifact_btn.setProperty("class", "mini-btn")
+        self.artifact_btn.setFixedWidth(30)
+        self.artifact_btn.setToolTip(i18n.tr("chat.artifact_tip", "Yan Panel Canlı Mini-Uygulama / Artifact Stüdyosu"))
+        self.artifact_btn.clicked.connect(lambda: self.artifact_drawer.setVisible(not self.artifact_drawer.isVisible()))
+
         self.loop_badge = QLabel("")
         self.loop_badge.setProperty("class", "badge-live")
         self.loop_badge.setVisible(False)
@@ -641,7 +754,11 @@ class ChatView(QWidget):
         self.go_models_btn.setProperty("class", "mini-btn")
         self.go_models_btn.clicked.connect(self.open_models_requested.emit)
 
-        for w in (self.history_btn, self.new_chat_btn, self.tpl_label, self.template_combo, self.agent_term_btn, self.loop_badge):
+        for w in (
+            self.history_btn, self.new_chat_btn, self.tpl_label, self.template_combo,
+            self.agent_term_btn, self.memory_btn, self.macros_btn, self.doctor_btn,
+            self.council_btn, self.artifact_btn, self.loop_badge,
+        ):
             top_bar.addWidget(w)
         top_bar.addStretch()
         for w in (self.ctx_bar, self.compact_btn, self.search_chat_btn, self.active_model_badge, self.go_models_btn):
@@ -679,11 +796,14 @@ class ChatView(QWidget):
         self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.messages_widget = QWidget()
         self.messages_widget.setObjectName("ChatContainer")
+        self.messages_widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.messages_widget.setMinimumWidth(0)
         self.messages_layout = QVBoxLayout(self.messages_widget)
         self.messages_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.messages_layout.setSpacing(12)
         self.messages_layout.setContentsMargins(8, 8, 8, 8)
         self.scroll_area.setWidget(self.messages_widget)
+        self.scroll_area.viewport().installEventFilter(self)
         chat_col.addWidget(self.scroll_area, 1)
 
         # Ekli Dosya & Görsel Şeridi
@@ -727,6 +847,12 @@ class ChatView(QWidget):
         self.screen_btn.setToolTip(i18n.tr("chat.screen_capture_tip", "Masaüstü Ekran Görüntüsü Yakala → Vision LLM'e Ekle"))
         self.screen_btn.clicked.connect(self._capture_screen_to_chat)
 
+        self.voice_btn = QPushButton("🎙️")
+        self.voice_btn.setCheckable(True)
+        self.voice_btn.setFixedSize(40, 68)
+        self.voice_btn.setToolTip(i18n.tr("chat.voice_jarvis_tip", "Jarvis Sesli Sohbet (Tıkla konuş → Tekrar tıkla yerel Whisper ile gönder + sesli yanıtla)"))
+        self.voice_btn.toggled.connect(self._on_voice_btn_toggled)
+
         self.input_field = ChatInputEdit()
         self.input_field.setObjectName("ChatInput")
         self.input_field.setFixedHeight(68)
@@ -745,7 +871,7 @@ class ChatView(QWidget):
         self.stop_btn.setVisible(False)
         self.stop_btn.clicked.connect(self.cancel_stream)
 
-        for w in (self.quick_term_btn, self.paint_btn, self.attach_btn, self.screen_btn):
+        for w in (self.quick_term_btn, self.paint_btn, self.attach_btn, self.screen_btn, self.voice_btn):
             input_row.addWidget(w)
         input_row.addWidget(self.input_field, 1)
         input_row.addWidget(self.send_btn)
@@ -753,6 +879,8 @@ class ChatView(QWidget):
         chat_col.addLayout(input_row)
 
         outer.addLayout(chat_col, 1)
+        self.artifact_drawer = LiveArtifactDrawer(self)
+        outer.addWidget(self.artifact_drawer)
         self.retranslate_ui()
         self._populate_history_list()
         self._refresh_rag_summary()
@@ -1288,6 +1416,18 @@ class ChatView(QWidget):
                 self._add_manual_terminal_card(cmd, auto_run=True)
             return
 
+        # Özel /komut makro zinciri kontrolü (/film-gecesi, /sabah-brifing, /sistem-doktoru, /derin-arastir, /youtube, /konsey...)
+        macro_hit = self.macro_mgr.expand_input(raw_text) if raw_text.startswith("/") else None
+        if macro_hit:
+            if macro_hit.get("mode") == "council":
+                q_c = macro_hit.get("arg") or macro_hit.get("prompt") or raw_text
+                self._run_ai_council(q_c)
+                return
+            raw_text = macro_hit["prompt"]
+        elif self.council_btn.isChecked() and raw_text and not has_img and not has_files:
+            self._run_ai_council(raw_text)
+            return
+
         text = raw_text or ("Bu görseli detaylı analiz edip açıkla." if has_img else "Ekli dosyaları inceleyip özetle.")
         img_path = None
         attached_names = [f["name"] for f in self._attached_files]
@@ -1299,6 +1439,7 @@ class ChatView(QWidget):
 
         if has_img:
             img_path = self._attached_image["path"]
+            self._last_user_img_path = img_path
             full_text = file_prefix + text
             api_content = [
                 {"type": "text", "text": full_text},
@@ -1380,23 +1521,27 @@ class ChatView(QWidget):
         agent_on = allow_tools and self._is_agent_terminal_enabled()
 
         sys_prompt = custom_sys or SYSTEM_PROMPTS.get(tpl_idx, SYSTEM_PROMPTS[0])
+        if self._memory_auto_inject:
+            mem_blk = self.memory_store.build_system_prompt_block()
+            if mem_blk:
+                sys_prompt = sys_prompt + mem_blk
         if agent_on and AGENT_SHELL_RULE not in sys_prompt:
             sys_prompt = sys_prompt + "\n\n" + AGENT_SHELL_RULE
         if agent_on:
             sys_prompt += f"\n(Mevcut çalışma dizinin: {self._agent_cwd})"
 
-        # Cortiq veya native tool destekli llama-server için şema
-        use_native_tools = agent_on and (not self.llm_engine.current_backend.startswith("cortiq"))
+        # Cortiq dışındaki llama-server modellerinde Stüdyo araçları her zaman açık; Terminal aracı Ajan Terminali açıksa eklenir
+        use_native_tools = allow_tools and (not self.llm_engine.current_backend.startswith("cortiq"))
         payload_msgs = self._build_api_messages(sys_prompt, use_native_tools=use_native_tools)
-        self._start_llm_request(payload_msgs, placeholder_text="...", allow_tools=use_native_tools)
+        self._start_llm_request(payload_msgs, placeholder_text="...", allow_tools=use_native_tools, include_terminal=agent_on)
 
-    def _start_llm_request(self, payload_msgs: list, placeholder_text: str = "...", allow_tools: bool = False):
+    def _start_llm_request(self, payload_msgs: list, placeholder_text: str = "...", allow_tools: bool = False, include_terminal: bool = False):
         self._stop_stream = False
         self._is_generating = True
         self.send_btn.setVisible(False)
         self.stop_btn.setVisible(True)
         self.llm_engine.state_changed.emit("active")
-        self.llm_engine.update_metrics(client_status="Sohbet Yanıtı Üretiliyor...", prompt_pct=10, tokens=0)
+        self.llm_engine.update_metrics(client_status=i18n.pick("Sohbet Yanıtı Üretiliyor...", "Generating Chat Response..."), prompt_pct=10, tokens=0)
 
         self._active_turn_id = self._new_msg_id()
         self._active_turn = self._add_assistant_widget(
@@ -1416,7 +1561,7 @@ class ChatView(QWidget):
                 mc = " ".join(x.get("text", "") for x in mc if isinstance(x, dict) and x.get("type") == "text")
             est_ptok += max(1, len(str(mc)) // 4)
 
-        payload = self._build_chat_payload(payload_msgs, allow_tools=allow_tools)
+        payload = self._build_chat_payload(payload_msgs, allow_tools=allow_tools, include_terminal=include_terminal)
         w = ChatStreamWorker(url, headers, payload, self.llm_engine, est_ptok, parent=self)
         w.chunk.connect(self._on_stream_chunk, Qt.ConnectionType.QueuedConnection)
         w.finished_stream.connect(self._on_stream_finished, Qt.ConnectionType.QueuedConnection)
@@ -1425,7 +1570,7 @@ class ChatView(QWidget):
         self._stream_worker_obj = w
         w.start()
 
-    def _build_chat_payload(self, messages: list, allow_tools: bool = False) -> dict:
+    def _build_chat_payload(self, messages: list, allow_tools: bool = False, include_terminal: bool = False) -> dict:
         mcfg = self.model_store.get_model_config(self.llm_engine.current_model_path) if self.llm_engine.current_model_path else {}
         payload = {
             "model": self.llm_engine.current_model_name or "local",
@@ -1441,7 +1586,10 @@ class ChatView(QWidget):
             "frequency_penalty": float(mcfg.get("frequency_penalty", 0.0)),
         }
         if allow_tools:
-            payload["tools"] = AGENT_TERMINAL_TOOLS
+            tools_list = list(STUDIO_AGENT_TOOLS) + list(LIBRARY_AND_WEB_AGENT_TOOLS)
+            if include_terminal:
+                tools_list = list(AGENT_TERMINAL_TOOLS) + tools_list
+            payload["tools"] = tools_list
             payload["tool_choice"] = "auto"
         if int(mcfg.get("max_tokens", 0) or 0) > 0:
             payload["max_tokens"] = int(mcfg["max_tokens"])
@@ -1486,8 +1634,24 @@ class ChatView(QWidget):
         self._scroll_to_bottom()
 
     @staticmethod
+    def _parse_tool_args(tc: dict) -> dict:
+        fn = tc.get("function") or {}
+        raw_args = fn.get("arguments") or ""
+        if isinstance(raw_args, dict):
+            return dict(raw_args)
+        try:
+            parsed = json.loads(str(raw_args).strip())
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+        return {}
+
+    @staticmethod
     def _extract_cmd_from_tool_call(tc: dict) -> str:
         fn = tc.get("function") or {}
+        if (fn.get("name") or "").strip() in STUDIO_TOOL_NAMES:
+            return ""
         raw_args = str(fn.get("arguments") or "").strip()
         if not raw_args:
             return ""
@@ -1508,8 +1672,9 @@ class ChatView(QWidget):
         self._is_generating = False
         self.stop_btn.setVisible(False)
         self.send_btn.setVisible(True)
+        self.llm_engine.set_tool_active(False, "")
         self.llm_engine.state_changed.emit("loaded" if self.llm_engine.is_running() else "idle")
-        self.llm_engine.update_metrics(client_status="İstek Bekleniyor...")
+        self.llm_engine.update_metrics(client_status=i18n.tr("logs.llama.client_waiting"))
 
         was_compact = self._compact_mode
         self._compact_mode = False
@@ -1529,21 +1694,46 @@ class ChatView(QWidget):
             self._active_turn = None
             return
 
-        # 1) Native tool_calls içindeki komutları ayıkla
+        # 1) Native tool_calls içindeki Terminal, Kütüphane/Web ve Stüdyo araç çağrılarını ayıkla
         native_batch = []
+        studio_list_calls = []
+        studio_gen_calls = []
+        lib_web_calls = []
+        tool_to_cat = {"generate_image": "photo", "generate_music": "music", "generate_video": "video"}
         for tc in (tool_calls or []):
-            cmd = self._extract_cmd_from_tool_call(tc)
-            if cmd:
-                native_batch.append((tc.get("id") or f"call_{int(time.time() * 1000)}", cmd, True))
+            fn_name = ((tc.get("function") or {}).get("name") or "").strip()
+            tc_id = tc.get("id") or f"call_{int(time.time() * 1000)}"
+            if fn_name == "list_studio_models":
+                studio_list_calls.append((tc_id, self._parse_tool_args(tc)))
+            elif fn_name in tool_to_cat:
+                studio_gen_calls.append((tc_id, fn_name, tool_to_cat[fn_name], self._parse_tool_args(tc), True))
+            elif fn_name in LIBRARY_WEB_TOOL_NAMES:
+                lib_web_calls.append((tc_id, fn_name, self._parse_tool_args(tc), True))
+            else:
+                cmd = self._extract_cmd_from_tool_call(tc)
+                if cmd:
+                    native_batch.append((tc_id, cmd, True))
+
+        has_any_tool = bool(native_batch or studio_list_calls or studio_gen_calls or lib_web_calls)
 
         if self._active_turn:
             if err:
                 self._active_turn.set_answer_text(f"Akış hatası: {err}")
-            elif not answer_text and not thinking_text and not native_batch:
+            elif not answer_text and not thinking_text and not has_any_tool:
                 self._active_turn.set_answer_text("Model boş yanıt döndürdü. Ayrıntılar için Sunucu Konsolu'nu kontrol edin.")
             else:
                 if not answer_text and native_batch:
                     self._active_turn.mark_tool_invoked(native_batch[0][1])
+                elif not answer_text and lib_web_calls:
+                    first_fn = lib_web_calls[0][1]
+                    if first_fn in ("web_search", "fetch_webpage"):
+                        self._active_turn.set_answer_text(i18n.pick("🌐 İnternette araştırma yapılıyor...", "🌐 Searching the web..."))
+                    else:
+                        self._active_turn.set_answer_text(i18n.pick("📚 Yerel kütüphane taranıyor / işleniyor...", "📚 Querying local library..."))
+                elif not answer_text and studio_list_calls:
+                    self._active_turn.set_answer_text(i18n.tr("chat.studio_scanning_models", "🔎 Kurulu yerel stüdyo modelleri inceleniyor..."))
+                elif not answer_text and studio_gen_calls:
+                    self._active_turn.set_answer_text(i18n.tr("chat.studio_preparing_plan", "✨ Stüdyo üretim planı hazırlanıyor..."))
                 elif not answer_text and thinking_text:
                     self._active_turn.set_answer_text("(Yalnızca düşünce çıktısı üretildi — yukarıdaki Düşünce Kartını açın.)")
                 self._active_turn.finalize_markdown_and_stats(
@@ -1551,7 +1741,7 @@ class ChatView(QWidget):
                     stats.get("answer_stats_str", "")
                 )
 
-        if not err and (answer_text or thinking_text or native_batch):
+        if not err and (answer_text or thinking_text or has_any_tool):
             msg_rec = {
                 "id": self._active_turn_id or self._new_msg_id(),
                 "role": "assistant",
@@ -1573,13 +1763,89 @@ class ChatView(QWidget):
                 self.loop_badge.setVisible(False)
                 return
 
-            # Öncelik 1: Native OpenAI tool_calls (Model bizzat run_terminal çağırdı!)
+            # Öncelik 0a: Kütüphane & Canlı Web araç çağrıları (arka plan thread'inde UI kilitlemeden çalışır)
+            if lib_web_calls:
+                self._active_turn = None
+                self._run_library_and_web_tools(lib_web_calls)
+                return
+
+            # Öncelik 0b: Salt-okunur Stüdyo model listesi sorgusu (anında modele geri döner)
+            if studio_list_calls:
+                self._active_turn = None
+                for tc_id, sargs in studio_list_calls:
+                    cat = str(sargs.get("category") or "all")
+                    catalog = self.studio_orchestrator.list_installed_models(category=cat)
+                    self._messages.append({
+                        "id": self._new_msg_id(),
+                        "role": "tool",
+                        "name": "list_studio_models",
+                        "tool_call_id": tc_id,
+                        "native_tool": True,
+                        "hidden_replay": True,
+                        "content": json.dumps(catalog, ensure_ascii=False),
+                    })
+                self._save_current_session()
+                self._loop_turn += 1
+                if self._loop_turn <= 8 and not studio_gen_calls and not native_batch:
+                    self._trigger_llm_for_current_history(allow_tools=True)
+                    return
+
+            # Öncelik 1: Native Stüdyo Üretim Çağrıları (Görsel / Müzik / Video)
+            if studio_gen_calls:
+                self._active_turn = None
+                self._present_studio_generation_requests(studio_gen_calls)
+                return
+
+            # Öncelik 2: Native OpenAI Terminal tool_calls
             if native_batch:
                 self._active_turn = None
                 self._enqueue_agent_tool_batch(native_batch)
                 return
 
-            # Öncelik 2: Fallback [RUN_CMD] / ```bash ... ``` yakalama
+            # Öncelik 3a: Fallback Kütüphane & Web araç çağrıları (Gemma-4 / küçük yerel modeller için)
+            fb_lib_web = parse_fallback_lib_web_requests(answer_text)
+            if fb_lib_web:
+                self._active_turn = None
+                fb_lw_batch = [
+                    (f"fb_lw_{int(time.time() * 1000)}_{i}", it["tool_name"], it["args"], False)
+                    for i, it in enumerate(fb_lib_web[:4])
+                ]
+                self._run_library_and_web_tools(fb_lw_batch)
+                return
+
+            # Öncelik 3b: Fallback [GEN_PHOTO] / ```json {"tool_name": ...}``` / <tool_call> yakalama (küçük modeller için)
+            fb_studio = parse_fallback_studio_requests(answer_text)
+            if fb_studio:
+                self._active_turn = None
+                fb_lists = [x for x in fb_studio if x["category"] == "list"]
+                fb_gens = [x for x in fb_studio if x["category"] != "list"]
+                if fb_lists and not fb_gens:
+                    for i, item in enumerate(fb_lists[:2]):
+                        cat = str((item.get("args") or {}).get("category") or "all")
+                        catalog = self.studio_orchestrator.list_installed_models(category=cat)
+                        self._messages.append({
+                            "id": self._new_msg_id(),
+                            "role": "tool",
+                            "name": "list_studio_models",
+                            "tool_call_id": f"fb_list_{int(time.time() * 1000)}_{i}",
+                            "native_tool": False,
+                            "hidden_replay": True,
+                            "content": json.dumps(catalog, ensure_ascii=False),
+                        })
+                    self._save_current_session()
+                    self._loop_turn += 1
+                    if self._loop_turn <= 8:
+                        self._trigger_llm_for_current_history(allow_tools=True)
+                    return
+                if fb_gens:
+                    fb_items = [
+                        (f"fb_st_{int(time.time() * 1000)}_{i}", item["tool_name"], item["category"], item["args"], False)
+                        for i, item in enumerate(fb_gens[:2])
+                    ]
+                    self._present_studio_generation_requests(fb_items)
+                    return
+
+            # Öncelik 4: Fallback [RUN_CMD] / ```bash ... ``` yakalama
             cmds = []
             for c in re.findall(r"\[RUN_CMD\](.*?)\[/RUN_CMD\]", answer_text, flags=re.DOTALL):
                 if c.strip():
@@ -1600,9 +1866,785 @@ class ChatView(QWidget):
             else:
                 self._loop_turn = 0
                 self.loop_badge.setVisible(False)
+                # Nihai yanıt süper güç kancaları: [MM:SS] zaman damgası atlama çubuğu, HTML mini-uygulama ve Jarvis sesli okuma
+                self._post_process_final_answer(answer_text)
 
         self._active_turn = None
         self._scroll_to_bottom()
+
+    # =========================================================================
+    # SOHBETTEN STÜDYO ORKESTRASYONU (GÖRSEL / MÜZİK / VİDEO)
+    # =========================================================================
+
+    def _get_llm_gpu_context(self) -> tuple:
+        """Aktif LLM'in bellek kullanımını ve GPU indeksini (loaded, vram_gb, gpu_idx) döndürür."""
+        loaded = self.llm_engine.is_running()
+        if not loaded:
+            return False, 0.0, None
+        vram_gb = self.llm_engine.get_process_memory_gb()
+        try:
+            mp = self.llm_engine.current_model_path
+            if mp and os.path.isfile(mp):
+                vram_gb = max(vram_gb, os.path.getsize(mp) / (1024 ** 3))
+        except Exception:
+            pass
+        gpu_idx = None
+        try:
+            llm_hw = (self.config.get("hardware_allocation", {}) or {}).get("llm", {}) or {}
+            pk = str(llm_hw.get("primary_gpu", "auto"))
+            if pk.startswith("gpu_"):
+                gpu_idx = int(pk.split("_", 1)[1])
+            elif pk != "cpu":
+                gpu_idx = 0
+        except Exception:
+            gpu_idx = 0
+        return True, round(vram_gb, 1), gpu_idx
+
+    def _present_studio_generation_requests(self, req_items: list):
+        """
+        LLM'in talep ettiği Görsel/Müzik/Video üretimlerini planlar, VRAM denetimi yapar
+        ve kullanıcı onay kartı (InlineStudioTaskCard) olarak sohbete ekler.
+        """
+        llm_loaded, llm_vram_gb, llm_gpu_idx = self._get_llm_gpu_context()
+        error_tools = []
+        for tc_id, tool_name, cat, args, is_native in req_items[:3]:
+            plan = self.studio_orchestrator.plan_generation(
+                category=cat,
+                args=args,
+                llm_loaded=llm_loaded,
+                llm_vram_gb=llm_vram_gb,
+                llm_gpu_index=llm_gpu_idx,
+                fallback_ref_image=self._last_user_img_path,
+            )
+            if not plan.get("ok"):
+                err_msg = plan.get("error") or i18n.pick("Uygun stüdyo modeli bulunamadı.", "No suitable studio model found.")
+                if is_native:
+                    error_tools.append((tc_id, tool_name, err_msg))
+                else:
+                    aid = self._new_msg_id()
+                    self._add_assistant_widget(
+                        {"id": aid, "role": "assistant", "content": f"⚠ {err_msg}", "thinking": "", "stats": {}},
+                        render_rich=True,
+                    )
+                continue
+
+            card = InlineStudioTaskCard(
+                plan=plan,
+                tool_call_id=tc_id if is_native else "",
+                llm_loaded=llm_loaded,
+                parent=self.messages_widget,
+            )
+            card._tool_name = tool_name
+            card._is_native_tool = is_native
+            card.approved.connect(self._on_studio_card_approved)
+            card.rejected.connect(self._on_studio_card_rejected)
+            card.cancel_requested.connect(self._on_studio_card_cancel)
+            card.open_in_studio_requested.connect(self.studio_open_result_requested.emit)
+            card.send_to_video_i2v_requested.connect(self.studio_send_to_video_i2v.emit)
+
+            h = QHBoxLayout()
+            h.addWidget(card, 92)
+            h.addStretch(8)
+            self.messages_layout.addLayout(h)
+            self._scroll_to_bottom()
+
+        if error_tools:
+            for tc_id, tool_name, err_msg in error_tools:
+                self._messages.append({
+                    "id": self._new_msg_id(),
+                    "role": "tool",
+                    "name": tool_name,
+                    "tool_call_id": tc_id,
+                    "native_tool": True,
+                    "hidden_replay": True,
+                    "content": json.dumps({"status": "error", "error": err_msg}, ensure_ascii=False),
+                })
+            self._save_current_session()
+            if self.llm_engine.is_running() and self._loop_turn < 8:
+                self._loop_turn += 1
+                self._trigger_llm_for_current_history(allow_tools=True)
+
+    def _on_studio_card_rejected(self, card: InlineStudioTaskCard):
+        if getattr(card, "_is_native_tool", False) and card.tool_call_id:
+            self._messages.append({
+                "id": self._new_msg_id(),
+                "role": "tool",
+                "name": getattr(card, "_tool_name", "generate_image"),
+                "tool_call_id": card.tool_call_id,
+                "native_tool": True,
+                "hidden_replay": True,
+                "content": json.dumps({"status": "cancelled_by_user"}, ensure_ascii=False),
+            })
+            self._save_current_session()
+
+    def _on_studio_card_cancel(self, card: InlineStudioTaskCard):
+        job = self._active_studio_jobs.get(id(card))
+        if job and job.get("engine"):
+            eng = job["engine"]
+            try:
+                if hasattr(eng, "stop_generation"):
+                    eng.stop_generation()
+                elif hasattr(eng, "stop"):
+                    eng.stop()
+            except Exception:
+                pass
+
+    def _on_studio_card_approved(self, card: InlineStudioTaskCard, temp_unload_llm: bool):
+        plan = card.plan
+        cat = plan.get("category", "photo")
+        params = dict(plan.get("params") or {})
+
+        reload_llm_info = None
+        if temp_unload_llm and self.llm_engine.is_running() and self.llm_engine.current_model_path:
+            mp = self.llm_engine.current_model_path
+            reload_llm_info = {
+                "model_path": mp,
+                "model_cfg": self.model_store.get_model_config(mp),
+                "hw_alloc": (self.config.get("hardware_allocation", {}) or {}).get("llm", {}) or {},
+            }
+
+        if cat == "photo":
+            eng = PhotoEngineManager()
+        elif cat == "music":
+            eng = MusicEngineManager()
+        else:
+            eng = VideoEngineManager()
+
+        job = {
+            "engine": eng,
+            "card": card,
+            "category": cat,
+            "records": [],
+            "reload_llm_info": reload_llm_info,
+        }
+        self._active_studio_jobs[id(card)] = job
+
+        start_msg = i18n.pick("Stüdyo motoru başlatılıyor...", "Starting studio engine...")
+        card.set_stage_status(3, start_msg)
+        self.studio_job_started.emit(cat, dict(plan))
+        self.studio_progress_updated.emit(cat, 3, start_msg, "")
+
+        eng.generation_progress.connect(
+            lambda pct, msg, c=card, ct=cat: (c.set_stage_status(pct, msg), self.studio_progress_updated.emit(ct, pct, msg, "")),
+            Qt.ConnectionType.QueuedConnection,
+        )
+        eng.log_received.connect(
+            lambda ln, c=card, ct=cat: (c.append_log(ln), self.studio_log_received.emit(ct, ln)),
+            Qt.ConnectionType.QueuedConnection,
+        )
+        if cat == "photo" and hasattr(eng, "preview_updated"):
+            eng.preview_updated.connect(
+                lambda pp, c=card, ct=cat: (c.set_live_preview(pp), self.studio_progress_updated.emit(ct, -1, "", pp)),
+                Qt.ConnectionType.QueuedConnection,
+            )
+
+        def _on_media(rec: dict, c=card, ct=cat, j=job):
+            j["records"].append(dict(rec))
+            if ct == "photo" and rec.get("path"):
+                self._last_user_img_path = rec["path"]
+            c.add_result_record(rec)
+            self.studio_media_generated.emit(ct, dict(rec))
+            self._scroll_to_bottom()
+
+        if cat == "photo":
+            eng.image_generated.connect(_on_media, Qt.ConnectionType.QueuedConnection)
+        elif cat == "music":
+            eng.track_generated.connect(_on_media, Qt.ConnectionType.QueuedConnection)
+        else:
+            eng.video_generated.connect(_on_media, Qt.ConnectionType.QueuedConnection)
+
+        eng.generation_finished.connect(
+            lambda ok, msg, c=card: self._on_studio_job_finished(c, ok, msg),
+            Qt.ConnectionType.QueuedConnection,
+        )
+
+        def _runner():
+            try:
+                if reload_llm_info is not None:
+                    QTimer.singleShot(0, lambda c=card: c.set_stage_status(2, i18n.tr("chat.studio_unloading_llm", "LLM geçici olarak bellekten çıkarılıyor...")))
+                    try:
+                        self.llm_engine.stop_server()
+                        time.sleep(0.4)
+                    except Exception:
+                        pass
+                if cat == "photo":
+                    eng.generate_image(params)
+                elif cat == "music":
+                    eng.generate_batch(params)
+                else:
+                    eng.generate_video(params)
+            except Exception as exc:
+                eng.log_received.emit(f"[HATA] {exc}")
+                eng.generation_finished.emit(False, str(exc))
+
+        threading.Thread(target=_runner, daemon=True).start()
+
+    def _on_studio_job_finished(self, card: InlineStudioTaskCard, ok: bool, msg: str):
+        job = self._active_studio_jobs.pop(id(card), None)
+        card.mark_finished(ok, msg)
+        self._scroll_to_bottom()
+        if not job:
+            return
+        cat = job["category"]
+        self.studio_progress_updated.emit(cat, 100 if ok else 0, msg, "")
+        records = job.get("records") or []
+        reload_info = job.get("reload_llm_info")
+        is_native = bool(getattr(card, "_is_native_tool", False) and card.tool_call_id)
+        tool_name = getattr(card, "_tool_name", f"generate_{cat}")
+
+        if ok and records:
+            first_rec = records[0]
+            tool_payload = {
+                "status": "ok",
+                "category": cat,
+                "file_path": first_rec.get("path", ""),
+                "model": first_rec.get("model_name", ""),
+                "summary": card.plan.get("summary", ""),
+                "count": len(records),
+            }
+            if cat == "photo":
+                tool_payload["width"] = first_rec.get("width", 0)
+                tool_payload["height"] = first_rec.get("height", 0)
+            elif cat == "music":
+                tool_payload["duration_sec"] = first_rec.get("duration_sec", 0)
+            elif cat == "video":
+                tool_payload["duration_sec"] = first_rec.get("duration_sec", 0)
+                tool_payload["fps"] = first_rec.get("fps", 0)
+
+            self._messages.append({
+                "id": self._new_msg_id(),
+                "role": "tool",
+                "name": tool_name,
+                "tool_call_id": card.tool_call_id or f"studio_{int(time.time() * 1000)}",
+                "native_tool": is_native,
+                "studio_media": {
+                    "category": cat,
+                    "plan": {
+                        "category": cat,
+                        "summary": card.plan.get("summary", ""),
+                        "params": {"prompt": (card.plan.get("params") or {}).get("prompt", "")},
+                    },
+                    "record": first_rec,
+                },
+                "content": json.dumps(tool_payload, ensure_ascii=False),
+            })
+            self._save_current_session()
+            self._update_context_bar()
+        elif is_native:
+            self._messages.append({
+                "id": self._new_msg_id(),
+                "role": "tool",
+                "name": tool_name,
+                "tool_call_id": card.tool_call_id,
+                "native_tool": True,
+                "hidden_replay": True,
+                "content": json.dumps({"status": "error", "error": msg}, ensure_ascii=False),
+            })
+            self._save_current_session()
+
+        if reload_info is not None:
+            def _reload_worker():
+                reloaded = self.llm_engine.start_model(
+                    reload_info["model_path"],
+                    model_cfg=reload_info["model_cfg"],
+                    hardware_alloc=reload_info["hw_alloc"],
+                )
+                if reloaded and is_native and self._loop_turn < 8:
+                    QTimer.singleShot(250, self._continue_after_studio_tool)
+            threading.Thread(target=_reload_worker, daemon=True).start()
+        elif is_native and self.llm_engine.is_running() and self._loop_turn < 8:
+            QTimer.singleShot(200, self._continue_after_studio_tool)
+
+    def _continue_after_studio_tool(self):
+        if self._is_generating or not self.llm_engine.is_running():
+            return
+        self._loop_turn += 1
+        self._trigger_llm_for_current_history(allow_tools=True)
+
+    # =========================================================================
+    # KÜTÜPHANE & CANLI WEB ARAÇLARI (MÜZİK / FİLM-ALTYAZI / KİTAP / OFİS / FONT / WEB)
+    # =========================================================================
+
+    def _run_library_and_web_tools(self, calls: list):
+        """Kütüphane ve canlı web araçlarını arayüzü kilitlemeden arka planda çalıştırır."""
+        self.llm_engine.set_tool_active(True, calls[0][1] if calls else "library")
+
+        def _worker():
+            tool_msgs = []
+            media_cards = []
+            for tc_id, fn_name, args, is_native in calls[:4]:
+                args = dict(args or {})
+                try:
+                    if fn_name == "search_library":
+                        q = str(args.get("query") or "")
+                        cat = str(args.get("category") or "")
+                        lim = max(1, min(30, int(args.get("limit") or 12)))
+                        rows = self.library_mgr.search(q, category=cat, limit=lim)
+                        slim = [
+                            {
+                                "category": r["category"], "title": r["title"], "path": r["path"],
+                                "author": r.get("author", ""), "album": r.get("album", ""),
+                                "series_name": r.get("series_name", ""), "season": r.get("season", 0),
+                                "episode": r.get("episode", 0), "year": r.get("year", ""),
+                                "size_bytes": r.get("size_bytes", 0), "ext": r.get("ext", ""),
+                            }
+                            for r in rows
+                        ]
+                        res = {"ok": True, "count": len(slim), "items": slim}
+
+                    elif fn_name == "read_library_item":
+                        fp = str(args.get("file_path") or "")
+                        mc = max(2000, min(32000, int(args.get("max_chars") or 18000)))
+                        res = self.library_mgr.read_item_content(fp, max_chars=mc)
+
+                    elif fn_name == "play_library_media":
+                        fp = str(args.get("file_path") or "")
+                        mtype = str(args.get("media_type") or "music").lower()
+                        tlang = str(args.get("target_lang") or i18n.current_lang or "tr").lower()
+                        auto_sub = bool(args.get("auto_subtitle", True))
+                        pl_paths = args.get("playlist_paths") or []
+                        if not fp or not os.path.exists(fp):
+                            res = {"ok": False, "error": f"Medya dosyası bulunamadı: {fp}"}
+                        else:
+                            sub_info = {}
+                            if mtype in ("movies", "series") and auto_sub:
+                                sub_info = prepare_subtitle_for_video(fp, target_lang=tlang)
+                            card_payload = {
+                                "media_type": mtype,
+                                "file_path": fp,
+                                "subtitle_path": sub_info.get("subtitle_path", ""),
+                                "target_lang": tlang,
+                                "auto_subtitle": False,
+                                "playlist_paths": [fp] + [str(p) for p in pl_paths if str(p) != fp and os.path.isfile(str(p))],
+                            }
+                            media_cards.append(card_payload)
+                            res = {
+                                "ok": True,
+                                "opened_in_chat": True,
+                                "media_type": mtype,
+                                "file_path": fp,
+                                "subtitle": sub_info,
+                            }
+
+                    elif fn_name == "prepare_subtitle":
+                        vp = str(args.get("video_path") or "")
+                        tlang = str(args.get("target_lang") or i18n.current_lang or "tr").lower()
+                        res = prepare_subtitle_for_video(vp, target_lang=tlang)
+
+                    elif fn_name == "library_insights":
+                        act = str(args.get("action") or "counts")
+                        if act == "counts":
+                            res = {"ok": True, "counts": self.library_mgr.get_counts(), "folders": self.library_mgr.get_folders()}
+                        elif act == "duplicates":
+                            dups = self.library_mgr.find_duplicates(category=str(args.get("category") or ""), limit_groups=15)
+                            res = {"ok": True, "duplicate_groups": dups}
+                        elif act == "next_episode":
+                            ep = self.library_mgr.get_next_episode(str(args.get("series_name") or ""))
+                            res = {"ok": bool(ep), "episode": ep} if ep else {"ok": False, "error": "Dizi bölümü bulunamadı."}
+                        else:
+                            res = {"ok": False, "error": f"Bilinmeyen action: {act}"}
+
+                    elif fn_name == "web_search":
+                        res = web_search(str(args.get("query") or ""), max_results=int(args.get("max_results") or 6))
+
+                    elif fn_name == "fetch_webpage":
+                        res = fetch_webpage(str(args.get("url") or ""), max_chars=int(args.get("max_chars") or 10000))
+
+                    elif fn_name == "web_deep_research":
+                        res = web_deep_research(str(args.get("topic") or ""), max_sources=int(args.get("max_sources") or 4))
+
+                    elif fn_name == "fetch_rss_news":
+                        res = fetch_rss_news(
+                            str(args.get("topic_or_url") or "yapay zeka"),
+                            lang=str(args.get("lang") or i18n.current_lang or "tr"),
+                            limit=int(args.get("limit") or 10),
+                        )
+
+                    elif fn_name == "fetch_youtube_transcript":
+                        res = fetch_youtube_transcript(
+                            str(args.get("url") or ""),
+                            lang=str(args.get("lang") or i18n.current_lang or "tr"),
+                        )
+
+                    elif fn_name == "web_download_file":
+                        res = web_download_file(
+                            str(args.get("url") or ""),
+                            filename=str(args.get("filename") or ""),
+                        )
+
+                    elif fn_name == "get_weather_and_rates":
+                        res = get_weather_and_rates(str(args.get("kind") or "weather"), str(args.get("query") or ""))
+
+                    elif fn_name == "save_user_memory":
+                        res = self.memory_store.add_memory(
+                            str(args.get("fact") or ""),
+                            category=str(args.get("category") or "notes"),
+                            source="llm",
+                        )
+
+                    elif fn_name == "recall_user_memory":
+                        items = self.memory_store.list_memories(query=str(args.get("query") or ""), limit=40)
+                        res = {"ok": True, "count": len(items), "memories": items}
+
+                    elif fn_name == "run_python_data_lab":
+                        res = run_python_data_lab(
+                            str(args.get("code") or ""),
+                            title=str(args.get("title") or "Veri Analizi"),
+                        )
+                        media_cards.append({"media_type": "datalab", "result": res})
+
+                    elif fn_name == "run_system_doctor":
+                        res = run_system_doctor(focus=str(args.get("focus") or "all"))
+
+                    elif fn_name == "transcribe_media":
+                        res = transcribe_media(
+                            str(args.get("source") or ""),
+                            lang=str(args.get("lang") or i18n.current_lang or "tr"),
+                        )
+
+                    elif fn_name == "open_live_artifact":
+                        art_title = str(args.get("title") or "Mini Uygulama")
+                        art_kind = str(args.get("kind") or "html")
+                        art_code = str(args.get("code") or "")
+                        media_cards.append({"media_type": "artifact", "title": art_title, "kind": art_kind, "code": art_code})
+                        res = {"ok": True, "opened_in_drawer": True, "title": art_title, "kind": art_kind, "chars": len(art_code)}
+
+                    else:
+                        res = {"ok": False, "error": f"Bilinmeyen araç: {fn_name}"}
+                except Exception as exc:
+                    res = {"ok": False, "error": str(exc)}
+
+                tool_msgs.append({
+                    "id": self._new_msg_id(),
+                    "role": "tool",
+                    "name": fn_name,
+                    "tool_call_id": tc_id,
+                    "native_tool": is_native,
+                    "hidden_replay": True,
+                    "content": json.dumps(res, ensure_ascii=False),
+                })
+
+            self._lib_web_tools_done.emit(tool_msgs, media_cards)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @pyqtSlot(list, list)
+    def _on_lib_web_tools_done(self, tool_msgs: list, media_cards: list):
+        self.llm_engine.set_tool_active(False, "")
+        self._refresh_memory_badge()
+        for mc in (media_cards or []):
+            self.open_library_media_card(mc)
+        for tm in (tool_msgs or []):
+            self._messages.append(tm)
+        self._save_current_session()
+        self._update_context_bar()
+        self._loop_turn += 1
+        if self.llm_engine.is_running() and self._loop_turn <= 8 and not self._stop_stream:
+            self._trigger_llm_for_current_history(allow_tools=True)
+
+    def open_library_media_card(self, payload: dict):
+        """Kütüphaneden veya LLM araç çağrısından gelen medya/font/grafik/artifact'ı doğrudan sohbet içine gömer."""
+        if not isinstance(payload, dict):
+            return
+        mtype = str(payload.get("media_type") or "").lower()
+
+        if mtype == "artifact":
+            self.artifact_drawer.load_artifact(
+                title=str(payload.get("title") or "Mini Uygulama"),
+                code=str(payload.get("code") or ""),
+                kind=str(payload.get("kind") or "html"),
+                show_panel=True,
+            )
+            return
+
+        if mtype == "datalab":
+            card = InlineDataLabCard(payload.get("result") or {}, parent=self.messages_widget)
+            h = QHBoxLayout()
+            h.addWidget(card, 92)
+            h.addStretch(8)
+            self.messages_layout.addLayout(h)
+            self._scroll_to_bottom()
+            return
+
+        fp = str(payload.get("file_path") or "")
+        if not fp or not os.path.exists(fp):
+            return
+
+        card = None
+        if mtype == "music":
+            pl_paths = payload.get("playlist_paths") or [fp]
+            tracks = []
+            for p in pl_paths:
+                it = self.library_mgr.get_item_by_path(p) or {}
+                tracks.append({"path": p, "title": it.get("title") or Path(p).stem, "artist": it.get("author", "")})
+            card = InlineLibraryMusicCard(tracks, parent=self.messages_widget)
+            card.play_requested.connect(self.play_library_music_requested.emit)
+            # Kalıcı mini çalarda hemen çalmaya başla!
+            self.play_library_music_requested.emit(tracks, 0)
+        elif mtype in ("movies", "series"):
+            card = InlineLibraryVideoCard(
+                video_path=fp,
+                category=mtype,
+                subtitle_path=str(payload.get("subtitle_path") or ""),
+                target_lang=str(payload.get("target_lang") or i18n.current_lang or "tr"),
+                auto_prepare_subtitle=bool(payload.get("auto_subtitle", True)),
+                parent=self.messages_widget,
+            )
+            card.watch_progress_updated.connect(self.library_mgr.save_watch_progress)
+            self._last_video_card = card
+        elif mtype == "fonts":
+            card = InlineLibraryFontCard(fp, parent=self.messages_widget)
+        elif mtype == "images":
+            card = _InlineImagePreview({"path": fp, "model_name": Path(fp).name}, parent=self.messages_widget)
+            card.send_to_video.connect(self.studio_send_to_video_i2v.emit)
+
+        if card is not None:
+            h = QHBoxLayout()
+            h.addWidget(card, 92)
+            h.addStretch(8)
+            self.messages_layout.addLayout(h)
+            self._scroll_to_bottom()
+
+    def ask_about_library_item(self, prompt_text: str, item: dict):
+        """Kütüphane sekmesindeki 'Sohbette Özetle' butonundan gelen istemi doğrudan sohbete iletir."""
+        if not prompt_text:
+            return
+        if self.llm_engine.is_running() and not self._is_generating:
+            self._dispatch_user_message(display_text=prompt_text, api_content=prompt_text)
+        else:
+            self.input_field.setPlainText(prompt_text)
+            self.input_field.setFocus()
+
+    # =========================================================================
+    # SOHBET SÜPER GÜÇLERİ (HAFIZA, MAKROLAR, SİSTEM DOKTORU, JARVİS SES, KONSEY, ARTİFACT)
+    # =========================================================================
+
+    def _refresh_memory_badge(self):
+        if hasattr(self, "memory_btn"):
+            self.memory_btn.setText(f"🧠 {self.memory_store.count()}")
+
+    def _open_memory_dialog(self):
+        dlg = MemoryManagerDialog(self.memory_store, auto_inject=self._memory_auto_inject, parent=self)
+        dlg.exec()
+        self._memory_auto_inject = dlg.chk_auto.isChecked()
+        self._refresh_memory_badge()
+
+    def _open_macros_dialog(self):
+        dlg = MacroManagerDialog(self.macro_mgr, parent=self)
+        dlg.run_macro_requested.connect(self._apply_macro_command)
+        dlg.exec()
+
+    @pyqtSlot(str)
+    def _apply_macro_command(self, cmd: str):
+        needs_arg = cmd in ("/derin-arastir", "/youtube", "/konsey")
+        if needs_arg:
+            self.input_field.setPlainText(f"{cmd} ")
+            self.input_field.setFocus()
+            cur = self.input_field.textCursor()
+            cur.movePosition(cur.MoveOperation.End)
+            self.input_field.setTextCursor(cur)
+        else:
+            self.input_field.setPlainText(cmd)
+            self._handle_send()
+
+    def _run_quick_system_doctor(self):
+        self.input_field.setPlainText("/sistem-doktoru")
+        self._handle_send()
+
+    def _on_voice_btn_toggled(self, checked: bool):
+        if checked:
+            ok, info = self._mic_recorder.start()
+            if not ok:
+                self.voice_btn.blockSignals(True)
+                self.voice_btn.setChecked(False)
+                self.voice_btn.blockSignals(False)
+                QMessageBox.information(self, "Jarvis Sesli Sohbet", info)
+                return
+            self.voice_btn.setText("⏹")
+            self.voice_btn.setStyleSheet("background: #dc2626; color: white; border-radius: 8px;")
+            self.loop_badge.setText(i18n.pick("🎙️ Dinleniyor... Durdurmak için tekrar tıklayın", "🎙️ Listening... Click again to send"))
+            self.loop_badge.setVisible(True)
+        else:
+            self.voice_btn.setText("🎙️")
+            self.voice_btn.setStyleSheet("")
+            wav = self._mic_recorder.stop()
+            if not wav:
+                self.loop_badge.setVisible(False)
+                return
+            self.loop_badge.setText(i18n.pick("🎙️ Yerel Whisper ile çözümleniyor...", "🎙️ Transcribing with local Whisper..."))
+            self.loop_badge.setVisible(True)
+            tlang = i18n.current_lang or "tr"
+
+            def _tr_worker():
+                res = transcribe_audio_wav(wav, lang=tlang)
+                self._voice_done.emit(res)
+
+            threading.Thread(target=_tr_worker, daemon=True).start()
+
+    @pyqtSlot(dict)
+    def _on_voice_transcribed(self, res: dict):
+        self.loop_badge.setVisible(False)
+        if not res.get("ok") or not (res.get("text") or "").strip():
+            QMessageBox.information(
+                self,
+                i18n.pick("Jarvis Sesli Sohbet", "Jarvis Voice Chat"),
+                res.get("error") or i18n.pick("Konuşma metne dönüştürülemedi.", "Could not transcribe speech."),
+            )
+            return
+        spoken = res["text"].strip()
+        self._jarvis_reply_speak = True
+        self.input_field.setPlainText(spoken)
+        self._handle_send()
+
+    def _post_process_final_answer(self, answer_text: str):
+        if not answer_text:
+            return
+        # 1) Tıklanabilir [MM:SS] zaman damgası atlama çubuğu
+        ts_list = extract_clickable_timestamps(answer_text)
+        if len(ts_list) >= 2:
+            bar = InlineTimestampJumpBar(ts_list, parent=self.messages_widget)
+            bar.jump_requested.connect(self._seek_active_media_to)
+            h = QHBoxLayout()
+            h.addWidget(bar, 92)
+            h.addStretch(8)
+            self.messages_layout.addLayout(h)
+
+        # 2) Yanıtta tam etkileşimli HTML mini-uygulama varsa Artifact Stüdyosu'na yükle
+        hm = re.search(r"```html\s*\n([\s\S]*?)```", answer_text, flags=re.IGNORECASE)
+        if hm:
+            html_code = hm.group(1).strip()
+            if len(html_code) >= 180 and ("<script" in html_code.lower() or "<!doctype html" in html_code.lower() or "<html" in html_code.lower()):
+                self.artifact_drawer.load_artifact(
+                    title=i18n.pick("Sohbet Mini Uygulaması", "Chat Mini App"),
+                    code=html_code,
+                    kind="html",
+                    show_panel=False,
+                )
+
+        # 3) Jarvis sesli sohbet aktifse yanıtı yerel TTS ile sesli oku!
+        if self._jarvis_reply_speak:
+            self._jarvis_reply_speak = False
+            try:
+                from core.chat_renderers import strip_markdown_for_speech
+                from core.local_tts import LocalTTSEngine
+                clean_s = strip_markdown_for_speech(answer_text)[:1500]
+                if clean_s:
+                    LocalTTSEngine.instance().speak(clean_s, lang=i18n.current_lang or "tr")
+            except Exception:
+                pass
+
+    @pyqtSlot(int)
+    def _seek_active_media_to(self, seconds: int):
+        if self._last_video_card is not None:
+            try:
+                self._last_video_card.seek_to_seconds(seconds)
+                return
+            except RuntimeError:
+                self._last_video_card = None
+        self.seek_library_music_requested.emit(int(seconds))
+
+    def _run_ai_council(self, question: str):
+        """Aynı soruyu sırayla Mimar + Güvenlik/Risk Denetçisi + Hakem Sentezi olarak çözer (ek VRAM gerektirmez)."""
+        q = (question or "").strip()
+        if not q:
+            return
+        uid = self._new_msg_id()
+        msg_obj = {"id": uid, "role": "user", "content": q, "display": f"⚔️ [AI Konsey] {q}", "ts": time.strftime("%H:%M")}
+        self._messages.append(msg_obj)
+        self._add_user_widget(msg_obj)
+        self._save_current_session()
+
+        if not self.llm_engine.is_running():
+            aid = self._new_msg_id()
+            self._add_assistant_widget(
+                {"id": aid, "role": "assistant", "content": i18n.pick("AI Konsey için önce bir yerel dil modeli yükleyin.", "Load a local LLM first to run AI Council."), "thinking": "", "stats": {}},
+                render_rich=True,
+            )
+            return
+
+        card = InlineCouncilCard(q, parent=self.messages_widget)
+        h = QHBoxLayout()
+        h.addWidget(card, 92)
+        h.addStretch(8)
+        self.messages_layout.addLayout(h)
+        self._scroll_to_bottom()
+
+        self._is_generating = True
+        self.send_btn.setVisible(False)
+        self.stop_btn.setVisible(True)
+        self._stop_stream = False
+
+        gw_port = self.gateway.port if self.gateway else self.llm_engine.internal_port
+        gw_key = self.gateway.api_key if self.gateway else ""
+        url = f"http://127.0.0.1:{gw_port}/v1/chat/completions"
+        headers = {"Authorization": f"Bearer {gw_key}"} if gw_key else {}
+        model_name = self.llm_engine.current_model_name or "local"
+
+        def _call_role(sys_msg: str, user_msg: str) -> str:
+            payload = {
+                "model": model_name,
+                "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}],
+                "stream": False,
+                "temperature": 0.55,
+            }
+            r = requests.post(url, json=payload, headers=headers, timeout=180)
+            r.raise_for_status()
+            d = r.json()
+            return (((d.get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
+
+        def _council_worker():
+            try:
+                arch_txt = _call_role(
+                    "Sen Kıdemli Sistem Mimarı'sın. Soruya en temiz, ölçeklenebilir, uygulanabilir mimari çözümü ve somut adımları sun (Türkçe, öz ve net).",
+                    q,
+                )
+                self._council_step_done.emit(card, "architect", arch_txt, False)
+                if self._stop_stream:
+                    self._council_step_done.emit(card, "judge", "Kullanıcı tarafından durduruldu.", True)
+                    return
+
+                crit_txt = _call_role(
+                    "Sen Güvenlik, Performans ve Risk Denetçisi'sin. Mimarin önerisini acımasızca ama yapıcı şekilde incele; gizli bug, güvenlik açığı, darboğaz ve alternatif yaklaşımları belirt (Türkçe, maddeli).",
+                    f"Soru: {q}\n\nMimarın Önerisi:\n{arch_txt}",
+                )
+                self._council_step_done.emit(card, "critic", crit_txt, False)
+                if self._stop_stream:
+                    self._council_step_done.emit(card, "judge", "Kullanıcı tarafından durduruldu.", True)
+                    return
+
+                judge_txt = _call_role(
+                    "Sen Baş Hakem'sin. Mimar ve Güvenlik Denetçisi'nin görüşlerini birleştirerek en sağlam, dengeli, doğrudan uygulanabilir nihai kararı ve eylem planını yaz (Türkçe).",
+                    f"Soru: {q}\n\n[Mimar]:\n{arch_txt}\n\n[Güvenlik & Risk Denetçisi]:\n{crit_txt}",
+                )
+                self._council_step_done.emit(card, "judge", judge_txt, True)
+            except Exception as exc:
+                self._council_step_done.emit(card, "judge", f"⚠ Konsey hatası: {exc}", True)
+
+        threading.Thread(target=_council_worker, daemon=True).start()
+
+    @pyqtSlot(object, str, str, bool)
+    def _on_council_step_done(self, card: InlineCouncilCard, role_key: str, text: str, finished_all: bool):
+        status_map = {
+            "architect": i18n.pick("🏗️ Mimar tamamladı • 🛡️ Denetçi inceliyor...", "🏗️ Architect done • 🛡️ Critic reviewing..."),
+            "critic": i18n.pick("🛡️ Denetçi tamamladı • ⚖️ Hakem sentezliyor...", "🛡️ Critic done • ⚖️ Judge synthesizing..."),
+            "judge": i18n.pick("✓ AI Konsey Tamamlandı", "✓ AI Council Completed"),
+        }
+        card.set_status(status_map.get(role_key, ""))
+        card.set_role_text(role_key, text, select_tab=(role_key == "judge"))
+        if finished_all:
+            self._is_generating = False
+            self.stop_btn.setVisible(False)
+            self.send_btn.setVisible(True)
+            self._messages.append({
+                "id": self._new_msg_id(),
+                "role": "assistant",
+                "content": f"[AI Konsey — Hakem Sentezi]\n\n{text}",
+                "thinking": "",
+                "stats": {},
+            })
+            self._save_current_session()
+            self._update_context_bar()
+            self._scroll_to_bottom()
 
     # ---- Mesaj Bazlı Aksiyonlar ----
     def _find_msg_index(self, msg_id: str) -> int:
@@ -1706,6 +2748,22 @@ class ChatView(QWidget):
         return turn
 
     def _add_replay_tool_widget(self, msg_obj: dict):
+        if msg_obj.get("hidden_replay"):
+            return
+        sm = msg_obj.get("studio_media")
+        if isinstance(sm, dict) and isinstance(sm.get("record"), dict):
+            card = InlineStudioTaskCard(
+                plan=sm.get("plan") or {"category": sm.get("category", "photo")},
+                replay_record=sm["record"],
+                parent=self.messages_widget,
+            )
+            card.open_in_studio_requested.connect(self.studio_open_result_requested.emit)
+            card.send_to_video_i2v_requested.connect(self.studio_send_to_video_i2v.emit)
+            h = QHBoxLayout()
+            h.addWidget(card, 92)
+            h.addStretch(8)
+            self.messages_layout.addLayout(h)
+            return
         card = InlineTerminalCard(
             command=str(msg_obj.get("command") or "terminal"),
             auto_run=False,
@@ -1737,6 +2795,17 @@ class ChatView(QWidget):
                     cmd = self._extract_cmd_from_tool_call(m["tool_calls"][0])
                     if cmd:
                         turn.mark_tool_invoked(cmd)
+
+    def eventFilter(self, obj, event):
+        if (
+            hasattr(self, "scroll_area")
+            and obj is self.scroll_area.viewport()
+            and event.type() == QEvent.Type.Resize
+        ):
+            vp_w = obj.width()
+            if vp_w > 0:
+                self.messages_widget.setMaximumWidth(vp_w)
+        return super().eventFilter(obj, event)
 
     def _scroll_to_bottom(self):
         sb = self.scroll_area.verticalScrollBar()
@@ -1798,7 +2867,7 @@ class ChatView(QWidget):
                 "thinking": m.get("thinking", ""),
                 "stats": m.get("stats", {})
             }
-            for extra_k in ("tool_calls", "tool_call_id", "name", "native_tool", "command", "exit_code", "cwd"):
+            for extra_k in ("tool_calls", "tool_call_id", "name", "native_tool", "command", "exit_code", "cwd", "studio_media", "hidden_replay"):
                 if extra_k in m:
                     rec[extra_k] = m[extra_k]
             compact_msgs.append(rec)
@@ -1889,12 +2958,18 @@ class ChatView(QWidget):
         while self.messages_layout.count():
             item = self.messages_layout.takeAt(0)
             if item.widget():
-                item.widget().deleteLater()
+                w = item.widget()
+                if hasattr(w, "stop_all_media"):
+                    w.stop_all_media()
+                w.deleteLater()
             elif item.layout():
                 while item.layout().count():
                     sub = item.layout().takeAt(0)
                     if sub.widget():
-                        sub.widget().deleteLater()
+                        sw = sub.widget()
+                        if hasattr(sw, "stop_all_media"):
+                            sw.stop_all_media()
+                        sw.deleteLater()
 
     def _new_chat(self):
         self._clear_chat_widgets()

@@ -100,7 +100,7 @@ class _FastTestWorker(_MultiSegmentDownloadWorker):
 
 class TestHFDownloader(unittest.TestCase):
     def test_sliding_window_download_exact_integrity(self):
-        payload = os.urandom(900 * 1024)  # 900 KB -> 8 dilim x 4 worker
+        payload = b"GGUF" + os.urandom(900 * 1024 - 4)  # 900 KB -> 8 dilim x 4 worker
         expected_sha = hashlib.sha256(payload).hexdigest()
         srv = _MockRangeServer(payload)
         try:
@@ -109,7 +109,7 @@ class TestHFDownloader(unittest.TestCase):
                     "task_id": "t_full",
                     "repo_id": "test/repo",
                     "target_dir": td,
-                    "parts": [{"rpath": "model.gguf", "size": len(payload), "url": srv.url}],
+                    "parts": [{"rpath": "model.gguf", "size": len(payload), "sha256": expected_sha, "url": srv.url}],
                 }
                 w = _FastTestWorker(task)
                 res = {}
@@ -125,7 +125,7 @@ class TestHFDownloader(unittest.TestCase):
             srv.close()
 
     def test_instant_pause_on_stalled_sockets_and_fast_cached_resume(self):
-        payload = os.urandom(1024 * 1024)  # 1 MB
+        payload = b"GGUF" + os.urandom(1024 * 1024 - 4)  # 1 MB
         expected_sha = hashlib.sha256(payload).hexdigest()
         # 256 KB'tan sonra tüm bağlantıları 15 sn askıya alan sunucu
         stalling_srv = _MockRangeServer(payload, stall_after_bytes=256 * 1024, stall_sec=15.0)
@@ -135,7 +135,7 @@ class TestHFDownloader(unittest.TestCase):
                     "task_id": "t_pause",
                     "repo_id": "test/repo",
                     "target_dir": td,
-                    "parts": [{"rpath": "model.gguf", "size": len(payload), "url": stalling_srv.url}],
+                    "parts": [{"rpath": "model.gguf", "size": len(payload), "sha256": expected_sha, "url": stalling_srv.url}],
                 }
                 w1 = _FastTestWorker(task)
                 res1 = {}

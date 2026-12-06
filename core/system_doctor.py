@@ -1,0 +1,163 @@
+"""
+Linux AI Studio — Tek Tıkla Linux Sistem Doktoru
+Salt-okunur hızlı sistem teşhisi: CPU/RAM/Swap, Disk doluluğu, sıcaklık sensörleri (sensors/hwmon),
+en çok kaynak tüketen süreçler, başarısız systemd servisleri ve son journalctl hata kayıtları.
+"""
+import os
+import platform
+import shutil
+import subprocess
+import time
+
+try:
+    import psutil
+except Exception:
+    psutil = None
+
+
+def _run_ro(cmd: list, timeout: int = 4) -> str:
+    if not cmd or not shutil.which(cmd[0]):
+        return ""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return (r.stdout or "").strip()
+    except Exception:
+        return ""
+
+
+def _read_temperatures() -> dict:
+    temps = {}
+    if psutil is not None and hasattr(psutil, "sensors_temperatures"):
+        try:
+            raw = psutil.sensors_temperatures() or {}
+            for chip, entries in raw.items():
+                vals = []
+                for e in entries[:6]:
+                    lbl = e.label or chip
+                    vals.append({"label": lbl, "current_c": round(float(e.current), 1), "high_c": e.high})
+                if vals:
+                    temps[chip] = vals
+        except Exception:
+            pass
+    if not temps:
+        s_out = _run_ro(["sensors"], timeout=3)
+        if s_out:
+            temps["sensors_raw"] = s_out[:1800]
+    return temps
+
+
+def _top_processes(limit: int = 8) -> dict:
+    if psutil is None:
+        return {"top_cpu": _run_ro(["ps", "-eo", "pid,comm,%cpu,%mem", "--sort=-%cpu"])[:1200]}
+    procs = []
+    for p in psutil.process_iter(["pid", "name", "cpu_percent", "memory_percent", "memory_info"]):
+        try:
+            info = p.info
+            rss_mb = round((info["memory_info"].rss / (1024 * 1024)), 1) if info.get("memory_info") else 0.0
+            procs.append({
+                "pid": info["pid"],
+                "name": info["name"] or "",
+                "cpu_pct": round(float(info.get("cpu_percent") or 0.0), 1),
+                "mem_mb": rss_mb,
+                "mem_pct": round(float(info.get("memory_percent") or 0.0), 1),
+            })
+        except Exception:
+            continue
+    return {
+        "top_mem": sorted(procs, key=lambda x: -x["mem_mb"])[:limit],
+        "top_cpu": sorted(procs, key=lambda x: -x["cpu_pct"])[:limit],
+    }
+
+
+def _disk_summary() -> list:
+    out = []
+    if psutil is not None:
+        seen = set()
+        for part in psutil.disk_partitions(all=False):
+            if part.mountpoint in seen or part.fstype in ("squashfs", "tmpfs", "devtmpfs", "overlay"):
+                continue
+            seen.add(part.mountpoint)
+            try:
+                u = psutil.disk_usage(part.mountpoint)
+                out.append({
+                    "mount": part.mountpoint,
+                    "fstype": part.fstype,
+                    "total_gb": round(u.total / (1024 ** 3), 1),
+                    "used_gb": round(u.used / (1024 ** 3), 1),
+                    "free_gb": round(u.free / (1024 ** 3), 1),
+                    "percent": round(u.percent, 1),
+                })
+            except Exception:
+                continue
+    return out
+
+
+def run_system_doctor(focus: str = "all") -> dict:
+    """Kapsamlı, güvenli, salt-okunur Linux sistem sağlık teşhis raporu üretir."""
+    f = (focus or "all").strip().lower()
+    report = {
+        "ok": True,
+        "focus": f,
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "system": {
+            "os": platform.platform(),
+            "kernel": platform.release(),
+            "arch": platform.machine(),
+            "cpu_cores": os.cpu_count() or 0,
+        },
+        "warnings": [],
+    }
+
+    try:
+        la = os.getloadavg()
+        report["system"]["load_avg"] = [round(x, 2) for x in la]
+    except Exception:
+        pass
+
+    if psutil is not None:
+        vm = psutil.virtual_memory()
+        sw = psutil.swap_memory()
+        report["memory"] = {
+            "total_gb": round(vm.total / (1024 ** 3), 1),
+            "used_gb": round(vm.used / (1024 ** 3), 1),
+            "available_gb": round(vm.available / (1024 ** 3), 1),
+            "percent": round(vm.percent, 1),
+            "swap_used_gb": round(sw.used / (1024 ** 3), 1),
+            "swap_total_gb": round(sw.total / (1024 ** 3), 1),
+        }
+        if vm.percent >= 88.0:
+            report["warnings"].append(f"Yüksek RAM kullanımı: %{vm.percent:.1f}")
+        report["cpu_percent"] = round(psutil.cpu_percent(interval=0.15), 1)
+
+    if f in ("all", "disk"):
+        disks = _disk_summary()
+        report["disks"] = disks
+        for d in disks:
+            if d["percent"] >= 90.0:
+                report["warnings"].append(f"Disk kritik dolulukta: {d['mount']} (%{d['percent']})")
+
+    if f in ("all", "thermals", "performance"):
+        temps = _read_temperatures()
+        report["temperatures"] = temps
+        for chip, entries in temps.items():
+            if isinstance(entries, list):
+                for e in entries:
+                    if e.get("current_c", 0) >= 85.0:
+                        report["warnings"].append(f"Yüksek sıcaklık ({chip}/{e['label']}): {e['current_c']}°C")
+
+    if f in ("all", "performance"):
+        report["processes"] = _top_processes(limit=8)
+
+    if f in ("all", "errors"):
+        j_err = _run_ro(["journalctl", "-p", "err", "-n", "20", "--no-pager", "-q"], timeout=4)
+        failed_u = _run_ro(["systemctl", "--failed", "--no-pager", "--plain"], timeout=3)
+        report["journal_errors"] = j_err[-3000:] if j_err else "(Hata kaydı yok veya erişim kısıtlı)"
+        report["failed_units"] = failed_u[:1200] if failed_u else "(Başarısız servis yok)"
+        if failed_u and "failed" in failed_u.lower() and "0 loaded units" not in failed_u.lower():
+            report["warnings"].append("Başarısız systemd servis(ler)i tespit edildi.")
+
+    if f in ("all", "network"):
+        net_brief = _run_ro(["ip", "-brief", "addr"], timeout=3)
+        report["network_interfaces"] = net_brief[:1200]
+
+    return report

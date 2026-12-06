@@ -1757,6 +1757,7 @@ class AssistantTurnWidget(QWidget):
 
     def __init__(self, msg_id: str, initial_answer: str = "", initial_thinking: str = "", stats: dict = None, render_rich: bool = False, parent=None):
         super().__init__(parent)
+        self.setMinimumWidth(0)
         self.msg_id = msg_id
         self._answer_text = initial_answer
         self._thinking_text = initial_thinking

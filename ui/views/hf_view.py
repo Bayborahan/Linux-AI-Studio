@@ -10,15 +10,17 @@ from core.hf import (
     HF_CATEGORY_TABS, HF_SUBTABS, HF_QUICK_FILTERS, HF_SORT_OPTIONS,
     HFSearchWorker, HFDownloadManager
 )
-from ui.widgets.hf import HFModelCard, HFModelDetailDrawer, HFDownloadCard
+from core.hf.smart_helper import parse_hf_direct_repo
+from ui.widgets.hf import HFModelCard, HFModelDetailDrawer, HFDownloadCard, HFAuthDialog
 
 
 class HuggingFaceView(QWidget):
     """
-    Tarayıcı benzeri çift kademeli Hugging Face Model Keşif + Sağ Kayar Quant/README Çekmecesi + 4x İndirme Yöneticisi.
+    Tarayıcı benzeri çift kademeli Hugging Face Model Keşif + Sağ Kayar Quant/README Çekmecesi + 6x İndirme Yöneticisi.
     Üst sekmeler: Dil Modelleri (LLM) | Görsel Modeller | Müzik Modeller | Video Modeller | İndirmeler (N)
     """
     download_completed = pyqtSignal(dict)
+    open_model_requested = pyqtSignal(str, str)  # (category, model_file_path)
     DRAWER_WIDTH = 520
 
     def __init__(self, parent=None):
@@ -121,6 +123,9 @@ class HuggingFaceView(QWidget):
         self.drawer.setVisible(False)
         self.drawer.close_requested.connect(self.close_drawer)
         self.drawer.download_requested.connect(self._on_download_requested)
+        self.drawer.companion_download_requested.connect(self._on_companion_download_requested)
+        self.drawer.companion_linked_locally.connect(self._on_companion_linked_locally)
+        self.drawer.token_settings_requested.connect(self._edit_hf_token)
         body.addWidget(self.drawer)
 
         root.addLayout(body, 1)
@@ -300,6 +305,28 @@ class HuggingFaceView(QWidget):
         if not cat_id or not sub_id:
             return
         q = self.search_edit.text().strip()
+
+        # Doğrudan HF URL'si (https://huggingface.co/owner/repo) veya 'owner/repo' yapıştırıldıysa direkt çekmeceyi aç!
+        direct_repo = parse_hf_direct_repo(q)
+        if direct_repo and force:
+            author, name = direct_repo.split("/", 1)
+            direct_item = {
+                "id": direct_repo,
+                "author": author,
+                "name": name,
+                "category": cat_id,
+                "subtab": sub_id,
+                "pipeline_tag": "",
+                "downloads": 0,
+                "likes": 0,
+                "last_modified": "",
+                "gated": False,
+                "tags": [],
+                "formats": {},
+            }
+            self.open_drawer_for_repo(direct_item)
+            return
+
         sort_by = self.sort_combo.currentData() or "trendingScore"
         cache_key = (cat_id, sub_id, q.lower(), sort_by)
 
@@ -380,22 +407,24 @@ class HuggingFaceView(QWidget):
             self._selected_repo_id = ""
             self._animate_drawer(0, hide_on_end=True)
 
-    # ---- HF Token ----
+    # ---- HF Token & Hesap ----
     def _refresh_token_btn_label(self):
         has_tok = bool((self.config.get("hf_token", "") or "").strip())
-        self.token_btn.setText(i18n.tr("hf.token_set", "HF Token ✓") if has_tok else i18n.tr("hf.token_btn", "HF Token"))
+        uname = str(self.config.get("hf_username", "") or "").strip()
+        if has_tok and uname:
+            self.token_btn.setText(f"@{uname} ✓")
+        elif has_tok:
+            self.token_btn.setText(i18n.tr("hf.token_set", "HF Token ✓"))
+        else:
+            self.token_btn.setText(i18n.tr("hf.token_btn", "HF Token"))
 
     def _edit_hf_token(self):
-        cur = str(self.config.get("hf_token", "") or "")
-        tok, ok = QInputDialog.getText(
-            self, "Hugging Face Erişim Anahtarı (Token)",
-            "Kapılı (Gated) modeller (Llama, Gemma, Flux.1-dev vb.) için hf_... token'ınızı girin (boş bırakmak temizler):",
-            QLineEdit.EchoMode.Password,
-            cur
-        )
-        if ok:
-            self.config.set("hf_token", tok.strip())
+        dlg = HFAuthDialog(self.config, parent=self)
+        if dlg.exec():
             self._refresh_token_btn_label()
+            # Açık çekmece varsa yeni token'la kapılı model erişimini yeniden kontrol et
+            if self._drawer_open and self.drawer._current_item:
+                self.drawer.load_repo(self.drawer._current_item)
 
     # ---- İndirme Yönetimi ----
     def _on_download_requested(self, repo_id: str, category: str, file_info: dict, mmproj_info):
@@ -411,6 +440,13 @@ class HuggingFaceView(QWidget):
                 "parts_count": 1,
             }
             self.dl_mgr.enqueue_download(repo_id, category, mm_pkg)
+
+    def _on_companion_download_requested(self, src_repo_id: str, category: str, file_info: dict, bundle_target_dir: str):
+        self.dl_mgr.enqueue_download(src_repo_id, category, file_info, custom_target_dir=bundle_target_dir)
+
+    def _on_companion_linked_locally(self, linked_path: str):
+        cat = (self.drawer._current_item or {}).get("category", "photo")
+        self.download_completed.emit({"category": cat, "linked": True, "path": linked_path})
 
     def _populate_saved_downloads(self):
         for tid, t in sorted(self.dl_mgr.tasks.items(), key=lambda kv: kv[1].get("created", 0), reverse=True):
@@ -428,6 +464,7 @@ class HuggingFaceView(QWidget):
         card.resume_clicked.connect(self.dl_mgr.resume_task)
         card.cancel_clicked.connect(self.dl_mgr.cancel_task)
         card.remove_clicked.connect(self.dl_mgr.remove_task)
+        card.open_model_clicked.connect(self.open_model_requested.emit)
         self._dl_cards[tid] = card
         self.dl_list_layout.insertWidget(0, card)
         self._update_dl_summary()
