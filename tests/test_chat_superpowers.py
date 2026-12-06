@@ -208,6 +208,17 @@ class TestMemoryMacrosDataLabAndDoctor(unittest.TestCase):
             self.assertEqual(len(res["charts"]), 1)
             self.assertTrue(Path(res["charts"][0]).is_file())
 
+            # matplotlib olmayan temiz ortamda (CI / minimal kurulum) Pillow yedeğinin çalıştığını doğrula!
+            with patch.dict(os.environ, {"_LAS_DISABLE_MPL": "1"}):
+                res_fb = run_python_data_lab(
+                    "import matplotlib.pyplot as plt\n" + code,
+                    title="Pillow Yedek Grafik",
+                    out_root=td,
+                )
+            self.assertTrue(res_fb["ok"], res_fb.get("stderr") or res_fb.get("error"))
+            self.assertEqual(len(res_fb["charts"]), 1)
+            self.assertTrue(Path(res_fb["charts"][0]).is_file())
+
     def test_linux_system_doctor_snapshot(self):
         rep = run_system_doctor(focus="all")
         self.assertTrue(rep["ok"])
