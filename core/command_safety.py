@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 from dataclasses import dataclass
+from core.i18n import i18n
 
 
 @dataclass(frozen=True)
@@ -234,7 +235,7 @@ def assess_command_safety(command: str) -> CommandSafetyResult:
     """
     raw = (command or "").strip()
     if not raw:
-        return CommandSafetyResult(False, False, True, "medium", ("Boş komut",))
+        return CommandSafetyResult(False, False, True, "medium", (i18n.tr("logs.safety.empty_cmd"),))
 
     reasons = []
     risk = "low"
@@ -242,83 +243,83 @@ def assess_command_safety(command: str) -> CommandSafetyResult:
 
     if ":(){" in raw or re.search(r"/dev/(?:sd[a-z]|nvme\d|hd[a-z]|vd[a-z]|mem|kmem)", raw):
         risk = _bump_risk(risk, "critical")
-        reasons.append("Kritik sistem/cihaz deseni tespit edildi")
+        reasons.append(i18n.pick("Kritik sistem/cihaz deseni tespit edildi", "Critical system/device pattern detected"))
 
     sq_masked = _strip_single_quoted(raw)
     if "$(" in sq_masked or "`" in sq_masked:
         risk = _bump_risk(risk, "high")
-        reasons.append("Alt kabuk komut ikamesi ($(...) veya `) içeriyor")
+        reasons.append(i18n.tr("logs.safety.subshell"))
 
     all_masked = _strip_all_quoted(raw)
     if "<(" in all_masked or ">(" in all_masked:
         risk = _bump_risk(risk, "high")
-        reasons.append("Süreç ikamesi (<(...) / >(...)) içeriyor")
+        reasons.append(i18n.tr("logs.safety.proc_subst"))
 
     if _has_unsafe_redirection(all_masked):
         risk = _bump_risk(risk, "medium")
-        reasons.append("Dosyaya çıktı yönlendirmesi (>, >>) içeriyor")
+        reasons.append(i18n.tr("logs.safety.redirect"))
 
     segments = _split_shell_segments(raw)
     if not segments:
-        return CommandSafetyResult(False, False, True, "medium", ("Ayrıştırılabilir komut bulunamadı",))
+        return CommandSafetyResult(False, False, True, "medium", (i18n.tr("logs.safety.unparseable_empty"),))
 
     for seg in segments:
         try:
             cmd, args, seg_sudo = _extract_cmd_and_args(seg)
         except ValueError:
             risk = _bump_risk(risk, "high")
-            reasons.append("Dengesiz tırnak / ayrıştırılamayan kabuk sözdizimi")
+            reasons.append(i18n.tr("logs.safety.unbalanced_quotes"))
             continue
 
         if seg_sudo:
             is_sudo = True
             risk = _bump_risk(risk, "high")
-            reasons.append("Yönetici yetkisi (sudo/doas/pkexec/su) istiyor")
+            reasons.append(i18n.tr("logs.safety.privilege"))
 
         if not cmd:
             continue
 
         if cmd in _CRITICAL_CMDS or cmd.startswith("mkfs."):
             risk = _bump_risk(risk, "critical")
-            reasons.append(f"Yıkıcı/kritik sistem komutu: {cmd}")
+            reasons.append(i18n.tr("logs.safety.destructive_cmd", cmd=cmd))
         elif cmd in _MUTATING_CMDS:
             risk = _bump_risk(risk, "high")
-            reasons.append(f"Sistem/dosya değiştiren komut: {cmd}")
+            reasons.append(i18n.tr("logs.safety.mutating_cmd", cmd=cmd))
         elif cmd in _SHELL_AND_INTERPRETER_CMDS:
             # Yalnızca --version / -V sorgusu zararsızdır; diğer tüm çağrılar kod yürütebilir
             if not (len(args) == 1 and args[0] in ("--version", "-V", "-v")):
                 risk = _bump_risk(risk, "high")
-                reasons.append(f"Kabuk veya betik yorumlayıcı çalıştırıyor: {cmd}")
+                reasons.append(i18n.tr("logs.safety.shell_interpreter", cmd=cmd))
         elif cmd == "find":
             if any(a in ("-delete", "-exec", "-execdir", "-ok", "-okdir") for a in args):
                 risk = _bump_risk(risk, "high")
-                reasons.append("find komutu -delete veya -exec içeriyor")
+                reasons.append(i18n.tr("logs.safety.find_exec"))
         elif cmd == "sed":
             if any(a == "-i" or a.startswith("-i") or a == "--in-place" or a.startswith("--in-place=") for a in args):
                 risk = _bump_risk(risk, "medium")
-                reasons.append("sed yerinde dosya düzenleme (-i) içeriyor")
+                reasons.append(i18n.tr("logs.safety.sed_inplace"))
         elif cmd == "awk" or cmd == "gawk" or cmd == "mawk":
             if "system(" in seg.lower():
                 risk = _bump_risk(risk, "high")
-                reasons.append("awk içinde system() çağrısı tespit edildi")
+                reasons.append(i18n.tr("logs.safety.awk_system"))
         elif cmd == "git":
             sub = next((a for a in args if not a.startswith("-")), "")
             if sub not in _GIT_READONLY_SUBCMDS:
                 risk = _bump_risk(risk, "medium")
-                reasons.append(f"Değişiklik yapan git alt komutu: git {sub or '(bilinmiyor)'}")
+                reasons.append(i18n.tr("logs.safety.git_mutating", sub=sub or i18n.tr("logs.safety.unknown_sub")))
         elif cmd == "systemctl":
             sub = next((a for a in args if not a.startswith("-")), "")
             if sub not in _SYSTEMCTL_READONLY_SUBCMDS:
                 risk = _bump_risk(risk, "high")
-                reasons.append(f"Servis durumunu değiştiren systemctl komutu: {sub or '(bilinmiyor)'}")
+                reasons.append(i18n.tr("logs.safety.systemctl_mutating", sub=sub or i18n.tr("logs.safety.unknown_sub")))
         elif cmd == "crontab":
             if "-l" not in args or any(a in ("-r", "-e") for a in args):
                 risk = _bump_risk(risk, "high")
-                reasons.append("crontab düzenleme/silme komutu")
+                reasons.append(i18n.tr("logs.safety.crontab_mutating"))
         elif cmd == "sysctl":
             if any(a == "-w" or "=" in a for a in args):
                 risk = _bump_risk(risk, "high")
-                reasons.append("Çekirdek parametresi değiştirme (sysctl)")
+                reasons.append(i18n.tr("logs.safety.sysctl_mutating"))
         elif cmd in ("curl", "wget"):
             mut_flags = {"-o", "-O", "--output", "--output-document", "-d", "--data", "--data-raw", "--data-binary", "-F", "--form", "-T", "--upload-file"}
             if any(a in mut_flags or a.startswith("--output=") for a in args) or any(
@@ -326,7 +327,7 @@ def assess_command_safety(command: str) -> CommandSafetyResult:
                 for i in range(len(args))
             ):
                 risk = _bump_risk(risk, "medium")
-                reasons.append(f"Ağdan dosya yazma veya veri gönderme: {cmd}")
+                reasons.append(i18n.tr("logs.safety.network_write", cmd=cmd))
 
     uniq_reasons = tuple(dict.fromkeys(reasons))
     is_safe = (risk == "low") and (not is_sudo)

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import requests
+from core.i18n import i18n
 
 GITHUB_REPO = "Bayborahan/Linux-AI-Studio"
 RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -136,7 +137,7 @@ def check_latest_release(timeout: int = 8) -> dict:
             timeout=timeout,
         )
         if resp.status_code == 404:
-            base["error"] = "GitHub deposunda henüz yayınlanmış sürüm (Release) bulunamadı."
+            base["error"] = i18n.tr("logs.updater.no_release")
             return base
         resp.raise_for_status()
         data = resp.json()
@@ -183,7 +184,7 @@ def _download_asset(
     tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
     try:
         if log_cb:
-            log_cb(f"İndiriliyor: {url}")
+            log_cb(i18n.tr("logs.updater.downloading", url=url))
         with requests.get(
             url,
             stream=True,
@@ -197,7 +198,7 @@ def _download_asset(
                 for chunk in r.iter_content(chunk_size=65536):
                     if cancel_check and cancel_check():
                         tmp_path.unlink(missing_ok=True)
-                        return False, "İndirme kullanıcı tarafından iptal edildi."
+                        return False, i18n.tr("logs.updater.cancelled")
                     if not chunk:
                         continue
                     f.write(chunk)
@@ -206,12 +207,12 @@ def _download_asset(
                         pct = min(65, max(5, int((done / total) * 65)))
                         mb_done = done / (1024 * 1024)
                         mb_tot = total / (1024 * 1024)
-                        progress_cb(pct, f"İndiriliyor... {mb_done:.1f} / {mb_tot:.1f} MB")
+                        progress_cb(pct, i18n.tr("logs.updater.downloading_mb", done=f"{mb_done:.1f}", total=f"{mb_tot:.1f}"))
         tmp_path.replace(dest_path)
         return True, str(dest_path)
     except Exception as e:
         tmp_path.unlink(missing_ok=True)
-        return False, f"İndirme hatası: {e}"
+        return False, i18n.tr("logs.updater.download_err", err=e)
 
 
 def _run_stream_cmd(
@@ -240,8 +241,8 @@ def _run_stream_cmd(
                     log_cb(s)
         rc = proc.wait()
         if rc == 0:
-            return True, "Tamamlandı."
-        tail = out_lines[-1] if out_lines else f"Çıkış kodu: {rc}"
+            return True, i18n.tr("logs.updater.done")
+        tail = out_lines[-1] if out_lines else i18n.tr("logs.updater.exit_code", code=rc)
         return False, tail
     except Exception as e:
         return False, str(e)
@@ -258,26 +259,26 @@ def install_release_update(
 
     if mode == "git":
         if progress_cb:
-            progress_cb(25, "Git deposundan yeni sürüm çekiliyor...")
+            progress_cb(25, i18n.tr("logs.updater.git_pulling"))
         ok, msg = _run_stream_cmd(["git", "-C", str(PROJECT_ROOT), "pull", "--ff-only"], log_cb=log_cb)
         if not ok:
-            return False, f"git pull başarısız: {msg}"
+            return False, i18n.tr("logs.updater.git_pull_err", msg=msg)
         req = PROJECT_ROOT / "requirements.txt"
         if req.is_file():
             if progress_cb:
-                progress_cb(75, "Python bağımlılıkları güncelleniyor...")
+                progress_cb(75, i18n.tr("logs.updater.pip_updating"))
             _run_stream_cmd([sys.executable, "-m", "pip", "install", "-r", str(req)], log_cb=log_cb)
         if progress_cb:
-            progress_cb(100, "Güncelleme tamamlandı!")
-        return True, "Kaynak kod başarıyla güncellendi."
+            progress_cb(100, i18n.tr("logs.updater.update_done"))
+        return True, i18n.tr("logs.updater.source_updated")
 
     if mode == "deb":
         url = release_info.get("deb_url") or ""
         name = release_info.get("deb_name") or f"linux-ai-studio_{release_info.get('latest_version', 'latest')}_amd64.deb"
         if not url:
-            return False, "Bu sürümde .deb paketi bulunamadı. GitHub sayfasından indirebilirsiniz."
+            return False, i18n.tr("logs.updater.no_deb")
         if not shutil.which("pkexec"):
-            return False, "Sistem kurulumu için 'pkexec' bulunamadı. Paketi GitHub sayfasından indirip kurabilirsiniz."
+            return False, i18n.tr("logs.updater.no_pkexec")
 
         pkg_path = Path(tempfile.gettempdir()) / name
         ok, res = _download_asset(url, pkg_path, progress_cb=progress_cb, log_cb=log_cb, cancel_check=cancel_check)
@@ -285,7 +286,7 @@ def install_release_update(
             return False, res
 
         if progress_cb:
-            progress_cb(75, "Yönetici onayı bekleniyor ve .deb paketi kuruluyor...")
+            progress_cb(75, i18n.tr("logs.updater.installing_deb"))
         if shutil.which("apt-get"):
             cmd = ["pkexec", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--allow-downgrades", str(pkg_path.resolve())]
         else:
@@ -293,18 +294,18 @@ def install_release_update(
         ok, msg = _run_stream_cmd(cmd, log_cb=log_cb)
         pkg_path.unlink(missing_ok=True)
         if not ok:
-            return False, f".deb kurulumu başarısız veya iptal edildi: {msg}"
+            return False, i18n.tr("logs.updater.deb_failed", msg=msg)
         if progress_cb:
-            progress_cb(100, "Yeni sürüm kuruldu!")
-        return True, f"v{release_info.get('latest_version', '')} başarıyla kuruldu."
+            progress_cb(100, i18n.tr("logs.updater.new_version_installed"))
+        return True, i18n.tr("logs.updater.version_installed_ok", ver=release_info.get("latest_version", ""))
 
     if mode == "rpm":
         url = release_info.get("rpm_url") or ""
         name = release_info.get("rpm_name") or f"linux-ai-studio-{release_info.get('latest_version', 'latest')}.x86_64.rpm"
         if not url:
-            return False, "Bu sürümde .rpm paketi bulunamadı. GitHub sayfasından indirebilirsiniz."
+            return False, i18n.tr("logs.updater.no_rpm")
         if not shutil.which("pkexec"):
-            return False, "Sistem kurulumu için 'pkexec' bulunamadı. Paketi GitHub sayfasından indirip kurabilirsiniz."
+            return False, i18n.tr("logs.updater.no_pkexec")
 
         pkg_path = Path(tempfile.gettempdir()) / name
         ok, res = _download_asset(url, pkg_path, progress_cb=progress_cb, log_cb=log_cb, cancel_check=cancel_check)
@@ -312,7 +313,7 @@ def install_release_update(
             return False, res
 
         if progress_cb:
-            progress_cb(75, "Yönetici onayı bekleniyor ve .rpm paketi kuruluyor...")
+            progress_cb(75, i18n.tr("logs.updater.installing_rpm"))
         if shutil.which("dnf"):
             cmd = ["pkexec", "dnf", "install", "-y", str(pkg_path.resolve())]
         elif shutil.which("zypper"):
@@ -322,12 +323,12 @@ def install_release_update(
         ok, msg = _run_stream_cmd(cmd, log_cb=log_cb)
         pkg_path.unlink(missing_ok=True)
         if not ok:
-            return False, f".rpm kurulumu başarısız veya iptal edildi: {msg}"
+            return False, i18n.tr("logs.updater.rpm_failed", msg=msg)
         if progress_cb:
-            progress_cb(100, "Yeni sürüm kuruldu!")
-        return True, f"v{release_info.get('latest_version', '')} başarıyla kuruldu."
+            progress_cb(100, i18n.tr("logs.updater.new_version_installed"))
+        return True, i18n.tr("logs.updater.version_installed_ok", ver=release_info.get("latest_version", ""))
 
-    return False, "Otomatik kurulum bu kurulum türünde desteklenmiyor. Lütfen paketi GitHub Releases sayfasından indirin."
+    return False, i18n.tr("logs.updater.unsupported_type")
 
 
 def relaunch_application():

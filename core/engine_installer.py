@@ -9,6 +9,7 @@ import tempfile
 import subprocess
 from pathlib import Path
 import requests
+from core.i18n import i18n
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -258,7 +259,7 @@ def _fetch_latest_commit_sha(repo: str) -> str:
 def fetch_latest_remote_version(repo: str, eng_id: str = "") -> str:
     """Her motor icin gercekten kurulabilir en son Linux x64 surumunu (veya kaynak derlenenlerde son commit SHA'yi) dondurur."""
     if not repo:
-        return "Yerel"
+        return i18n.tr("logs.installer.local")
     try:
         # 1) Cortiq: Linux x64 cortiq arsivi iceren en son surum etiketi
         if eng_id == "cortiq":
@@ -288,11 +289,11 @@ def fetch_latest_remote_version(repo: str, eng_id: str = "") -> str:
             return r.json().get("tag_name") or "latest"
     except Exception:
         pass
-    return "Erişilemedi"
+    return i18n.tr("logs.installer.unreachable")
 
 
 def _download_file(url: str, dest: Path, log_cb):
-    log_cb(f"  ↓ İndiriliyor: {url}")
+    log_cb(i18n.tr("logs.installer.downloading", url=url))
     with requests.get(url, headers=_gh_headers(), stream=True, timeout=120) as r:
         r.raise_for_status()
         total = int(r.headers.get("content-length", 0))
@@ -306,7 +307,7 @@ def _download_file(url: str, dest: Path, log_cb):
                     if total > 0:
                         pct = int(done * 100 / total)
                         if pct >= last_pct + 20 or pct == 100:
-                            log_cb(f"    ... %{pct} ({done // (1024*1024)} / {total // (1024*1024)} MB)")
+                            log_cb(i18n.tr("logs.installer.download_pct", pct=pct, done=done // (1024 * 1024), total=total // (1024 * 1024)))
                             last_pct = pct
 
 
@@ -389,7 +390,7 @@ def _check_dir_abi_compatible(target_dir: Path, keep_prefixes: tuple) -> tuple:
             cand = p
             break
     if cand is None:
-        return False, "hedef ikili bulunamadı"
+        return False, i18n.tr("logs.installer.target_bin_missing")
     try:
         env = os.environ.copy()
         env["LD_LIBRARY_PATH"] = f"{target_dir}:{env.get('LD_LIBRARY_PATH', '')}"
@@ -407,26 +408,26 @@ def _check_dir_abi_compatible(target_dir: Path, keep_prefixes: tuple) -> tuple:
 def _can_compile_backend(backend: str) -> tuple:
     b = backend.lower()
     if not shutil.which("cmake"):
-        return False, "cmake kurulu değil"
+        return False, i18n.tr("logs.installer.cmake_missing")
     if b == "cpu":
         if shutil.which("g++") or shutil.which("clang++"):
             return True, "OK"
-        return False, "g++/clang++ bulunamadı"
+        return False, i18n.tr("logs.installer.cxx_missing")
     if b == "vulkan":
         has_glslc = bool(shutil.which("glslc") or Path("/usr/bin/glslc").exists())
         has_hdr = Path("/usr/include/vulkan/vulkan.h").exists()
         if has_glslc and has_hdr:
             return True, "OK"
-        return False, "libvulkan-dev veya glslc bulunamadı"
+        return False, i18n.tr("logs.installer.vulkan_dev_missing")
     if b == "rocm":
         if Path("/opt/rocm/bin/hipcc").exists() or shutil.which("hipcc"):
             return True, "OK"
-        return False, "/opt/rocm (ROCm SDK / hipcc) kurulu değil"
+        return False, i18n.tr("logs.installer.rocm_missing")
     if b == "cuda":
         if shutil.which("nvcc") or Path("/usr/local/cuda/bin/nvcc").exists():
             return True, "OK"
-        return False, "CUDA Toolkit (nvcc) kurulu değil"
-    return False, f"bilinmeyen backend: {b}"
+        return False, i18n.tr("logs.installer.cuda_missing")
+    return False, i18n.tr("logs.installer.unknown_backend", backend=b)
 
 
 def _find_release_assets_by_backend(repo: str, per_page: int = 12) -> dict:
@@ -544,11 +545,11 @@ def ensure_heartmula_model_specs(bin_path: Path, family: str = "heartmula", log_
                 fetched += 1
         if fetched > 0 and (dst_dir / f"{(family or 'heartmula').lower()}.json").is_file():
             if callable(log_cb):
-                log_cb(f"[✓] Eksik audio.cpp model_specs dosyaları indirildi ({fetched} dosya -> {dst_dir})")
+                log_cb(i18n.tr("logs.installer.specs_downloaded", count=fetched, dst=dst_dir))
             return dst_dir
     except Exception as e:
         if callable(log_cb):
-            log_cb(f"[!] model_specs otomatik indirilemedi: {e}")
+            log_cb(i18n.tr("logs.installer.specs_download_err", err=e))
     return None
 
 
@@ -592,7 +593,7 @@ def _install_sd_to_base(base_dir: Path, ver_key: str, backends=ALL_BACKENDS, reu
                         except OSError:
                             shutil.copy2(item, dst_item)
                     cnt += 1
-                log_cb(f"  [✓] {ver_key} ({b.upper()}) mevcut Photo motorundan bağlandı ({cnt} dosya -> {dst_b})")
+                log_cb(i18n.tr("logs.installer.sd_reused", key=ver_key, backend=b.upper(), count=cnt, dst=dst_b))
                 installed_list.append(b)
             else:
                 missing_backends.append(b)
@@ -600,10 +601,10 @@ def _install_sd_to_base(base_dir: Path, ver_key: str, backends=ALL_BACKENDS, reu
         missing_backends = list(backends)
 
     if missing_backends:
-        log_cb(f"[+] leejet/stable-diffusion.cpp sürümleri taranıyor ({', '.join(missing_backends)})...")
+        log_cb(i18n.tr("logs.installer.sd_scanning", backends=", ".join(missing_backends)))
         found_assets = _find_release_assets_by_backend("leejet/stable-diffusion.cpp", per_page=15)
         if "cuda" in missing_backends and "cuda" not in found_assets:
-            log_cb("  [+] Linux CUDA paketi için unslothai/stable-diffusion.cpp taranıyor...")
+            log_cb(i18n.tr("logs.installer.sd_scanning_cuda"))
             unsloth_assets = _find_release_assets_by_backend("unslothai/stable-diffusion.cpp", per_page=8)
             if "cuda" in unsloth_assets:
                 found_assets["cuda"] = unsloth_assets["cuda"]
@@ -622,10 +623,10 @@ def _install_sd_to_base(base_dir: Path, ver_key: str, backends=ALL_BACKENDS, reu
                     count = _flatten_binaries(ext_dir, target_dir, ("sd-cli", "sd-server", "sd"))
                     abi_ok, abi_msg = _check_dir_abi_compatible(target_dir, ("sd-cli", "sd"))
                     if abi_ok:
-                        log_cb(f"  [✓] {ver_key} ({b.upper()}) kuruldu ({count} dosya -> {target_dir})")
+                        log_cb(i18n.tr("logs.installer.installed_files", key=ver_key, backend=b.upper(), count=count, dst=target_dir))
                         installed_list.append(b)
                     else:
-                        log_cb(f"  [!] Hazır {ver_key} ({b.upper()}) GLIBC uyumsuz ({abi_msg}) -> yerel CMake ile derleniyor...")
+                        log_cb(i18n.tr("logs.installer.abi_mismatch_compile", key=ver_key, backend=b.upper(), msg=abi_msg))
                         ok_b, rsn = _can_compile_backend(b)
                         if ok_b:
                             with tempfile.TemporaryDirectory(prefix=f"sd_{b}_native_") as btmp:
@@ -639,14 +640,14 @@ def _install_sd_to_base(base_dir: Path, ver_key: str, backends=ALL_BACKENDS, reu
                                 subprocess.run(["cmake", "-S", str(ssrc), "-B", str(sbld), *sflags], check=True)
                                 subprocess.run(["cmake", "--build", str(sbld), "--config", "Release", "-j", str(os.cpu_count() or 4)], check=True)
                                 cnt2 = _flatten_binaries(sbld, target_dir, ("sd-cli", "sd-server", "sd"))
-                                log_cb(f"  [✓] {ver_key} ({b.upper()}) yerel derlendi ({cnt2} dosya -> {target_dir})")
+                                log_cb(i18n.tr("logs.installer.compiled_files", key=ver_key, backend=b.upper(), count=cnt2, dst=target_dir))
                                 installed_list.append(b)
                         else:
-                            log_cb(f"  [!] Yerel derleme atlandı ({rsn}).")
+                            log_cb(i18n.tr("logs.installer.compile_skipped", reason=rsn))
             else:
                 ok_build, reason = _can_compile_backend(b)
                 if ok_build and b == "cuda":
-                    log_cb(f">>> [{ver_key} / {b.upper()}] /tmp içinde derleniyor...")
+                    log_cb(i18n.tr("logs.installer.compiling_tmp", key=ver_key, backend=b.upper()))
                     with tempfile.TemporaryDirectory(prefix=f"sd_{b}_build_") as tmp:
                         src = Path(tmp) / "src"
                         bld = Path(tmp) / "build"
@@ -655,19 +656,19 @@ def _install_sd_to_base(base_dir: Path, ver_key: str, backends=ALL_BACKENDS, reu
                         subprocess.run(["cmake", "-S", str(src), "-B", str(bld), *flags], check=True)
                         subprocess.run(["cmake", "--build", str(bld), "--config", "Release", "-j", str(os.cpu_count() or 4)], check=True)
                         count = _flatten_binaries(bld, target_dir, ("sd-cli", "sd-server", "sd"))
-                        log_cb(f"  [✓] {ver_key} ({b.upper()}) derlendi ({count} dosya) ve /tmp silindi.")
+                        log_cb(i18n.tr("logs.installer.compiled_tmp_cleaned", key=ver_key, backend=b.upper(), count=count))
                         installed_list.append(b)
                 else:
-                    log_cb(f"  [i] {ver_key} ({b.upper()}) atlandı ({reason}).")
+                    log_cb(i18n.tr("logs.installer.backend_skipped", key=ver_key, backend=b.upper(), reason=reason))
 
     if installed_list:
         save_engine_version(ver_key, chosen_tag or "installed", {"backends": installed_list})
-        return True, f"{ver_key} kuruldu: {', '.join(installed_list)}"
-    return False, f"{ver_key} için paket bulunamadı."
+        return True, i18n.tr("logs.installer.installed_summary", name=ver_key, backends=", ".join(installed_list))
+    return False, i18n.tr("logs.installer.no_package_found", key=ver_key)
 
 
 def install_llama_cpp(log_cb=print, backends=ALL_BACKENDS):
-    log_cb("[+] ggml-org/llama.cpp sürümleri taranıyor (CPU / Vulkan / CUDA)...")
+    log_cb(i18n.tr("logs.installer.llama_scanning"))
     found_assets = _find_release_assets_by_backend("ggml-org/llama.cpp", per_page=10)
     installed_list = []
     chosen_tag = None
@@ -685,19 +686,19 @@ def install_llama_cpp(log_cb=print, backends=ALL_BACKENDS):
                 ext_dir.mkdir()
                 _extract_archive(arch, ext_dir)
                 count = _flatten_binaries(ext_dir, target_dir, ("llama-server", "llama-cli", "llama-mtmd-cli"))
-                log_cb(f"  [✓] LLM ({b.upper()}) kuruldu ({count} dosya -> {target_dir})")
+                log_cb(i18n.tr("logs.installer.installed_files", key="LLM", backend=b.upper(), count=count, dst=target_dir))
                 installed_list.append(b)
         else:
-            log_cb(f"  [i] LLM ({b.upper()}) resmi pakette bulunamadı (atlandı).")
+            log_cb(i18n.tr("logs.installer.llama_skipped", backend=b.upper()))
 
     if installed_list:
         save_engine_version("llama_cpp", chosen_tag or "installed", {"backends": installed_list})
-        return True, f"llama.cpp kuruldu: {', '.join(installed_list)}"
-    return False, "llama.cpp paketi bulunamadı."
+        return True, i18n.tr("logs.installer.installed_summary", name="llama.cpp", backends=", ".join(installed_list))
+    return False, i18n.tr("logs.installer.llama_no_pkg")
 
 
 def install_cortiq(log_cb=print):
-    log_cb("[+] infosave2007/cmf (Cortiq Rust Runtime) taranıyor...")
+    log_cb(i18n.tr("logs.installer.cortiq_scanning"))
     r = requests.get("https://api.github.com/repos/infosave2007/cmf/releases?per_page=5", headers=_gh_headers(), timeout=15)
     r.raise_for_status()
     releases = r.json()
@@ -718,7 +719,7 @@ def install_cortiq(log_cb=print):
             break
 
     if not chosen:
-        return False, "infosave2007/cmf içinde Linux x64 ikilisi bulunamadı."
+        return False, i18n.tr("logs.installer.cortiq_no_linux")
 
     tag, name, url = chosen
     target_dir = ENGINES_ROOT / "Cortiq"
@@ -742,7 +743,7 @@ def install_cortiq(log_cb=print):
                 break
 
         if not found_bin:
-            return False, "Arşivden 'cortiq' ikilisi çıkarılamadı."
+            return False, i18n.tr("logs.installer.cortiq_no_bin")
 
         dst = target_dir / "cortiq"
         shutil.copy2(found_bin, dst)
@@ -754,14 +755,14 @@ def install_cortiq(log_cb=print):
             res = subprocess.run([str(dst), "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5)
             test_ok = (res.returncode == 0)
             if not test_ok:
-                log_cb(f"  [!] Hazır Cortiq ikilisi sistem GLIBC'siyle uyumsuz: {(res.stdout or '').strip()[:160]}")
+                log_cb(i18n.tr("logs.installer.cortiq_abi_mismatch", msg=(res.stdout or "").strip()[:160]))
         except Exception as e:
-            log_cb(f"  [!] Hazır Cortiq ikilisi doğrulanamadı: {e}")
+            log_cb(i18n.tr("logs.installer.cortiq_verify_err", err=e))
 
         if not test_ok:
             cargo_bin = shutil.which("cargo") or str(Path.home() / ".cargo" / "bin" / "cargo")
             if Path(cargo_bin).is_file():
-                log_cb("  [+] Cortiq sistem GLIBC'sine uyumlu şekilde /tmp içinde Cargo ile derleniyor...")
+                log_cb(i18n.tr("logs.installer.cortiq_cargo_build"))
                 with tempfile.TemporaryDirectory(prefix="build_cortiq_") as btmp:
                     src = Path(btmp) / "src"
                     subprocess.run(["git", "clone", "--depth", "1", "https://github.com/infosave2007/cmf.git", str(src)], check=True)
@@ -773,19 +774,19 @@ def install_cortiq(log_cb=print):
                     shutil.copy2(built, dst)
                     dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
                     save_engine_version("cortiq", tag, {"native_build": True})
-                    log_cb(f"  [✓] Cortiq ({tag}-native) yerel derlendi -> {dst}")
-                    return True, f"Cortiq ({tag}-native) yerel derlenerek kuruldu."
-            return False, "Hazır Cortiq ikilisi daha yeni GLIBC istiyor ve cargo bulunamadı."
+                    log_cb(i18n.tr("logs.installer.cortiq_native_ok", tag=tag, dst=dst))
+                    return True, i18n.tr("logs.installer.cortiq_native_summary", tag=tag)
+            return False, i18n.tr("logs.installer.cortiq_no_cargo")
 
         save_engine_version("cortiq", tag)
-        log_cb(f"  [✓] Cortiq {tag} kuruldu -> {dst}")
-        return True, f"Cortiq {tag} başarıyla kuruldu."
+        log_cb(i18n.tr("logs.installer.cortiq_ok", tag=tag, dst=dst))
+        return True, i18n.tr("logs.installer.cortiq_summary", tag=tag)
 
 
 def install_native_cmake_multi(eng_id: str, repo_slug: str, repo_url: str, base_target: Path, keep_prefixes: tuple, backends=ALL_BACKENDS, log_cb=print):
     """Çoklu backend (cpu/vulkan/rocm/cuda) için önce release indirir, eksikleri tek klonla /tmp'te derler."""
     meta = ENGINES_CATALOG[eng_id]
-    log_cb(f"[+] {meta['name']} için GitHub Releases kontrol ediliyor ({', '.join(backends)})...")
+    log_cb(i18n.tr("logs.installer.checking_releases", name=meta["name"], backends=", ".join(backends)))
     release_assets = _find_release_assets_by_backend(repo_slug, per_page=10)
 
     installed_backends = []
@@ -797,7 +798,7 @@ def install_native_cmake_multi(eng_id: str, repo_slug: str, repo_url: str, base_
         if b in release_assets:
             tag, name, url = release_assets[b]
             chosen_version = chosen_version or tag
-            log_cb(f">>> [{eng_id} / {b.upper()}] Hazır sürüm indiriliyor: {tag} -> {name}")
+            log_cb(i18n.tr("logs.installer.downloading_release", eng_id=eng_id, backend=b.upper(), tag=tag, name=name))
             try:
                 with tempfile.TemporaryDirectory(prefix=f"{eng_id}_{b}_") as tmp:
                     arch = Path(tmp) / name
@@ -811,13 +812,13 @@ def install_native_cmake_multi(eng_id: str, repo_slug: str, repo_url: str, base_
                         _write_mula_wrapper(b_dir)
                     abi_ok, abi_msg = _check_dir_abi_compatible(b_dir, keep_prefixes)
                     if abi_ok:
-                        log_cb(f"  [✓] {eng_id} ({b.upper()}) kuruldu ({count} dosya -> {b_dir})")
+                        log_cb(i18n.tr("logs.installer.installed_files", key=eng_id, backend=b.upper(), count=count, dst=b_dir))
                         installed_backends.append(b)
                     else:
-                        log_cb(f"  [!] Hazır {eng_id} ({b.upper()}) paketi sistem GLIBC'siyle uyumsuz ({abi_msg}) -> yerel derlemeye geçiliyor.")
+                        log_cb(i18n.tr("logs.installer.abi_mismatch_native", eng_id=eng_id, backend=b.upper(), msg=abi_msg))
                         to_compile.append(b)
             except Exception as e:
-                log_cb(f"  [!] {eng_id} ({b.upper()}) indirme hatası: {e}")
+                log_cb(i18n.tr("logs.installer.download_err", eng_id=eng_id, backend=b.upper(), err=e))
                 to_compile.append(b)
         else:
             to_compile.append(b)
@@ -828,13 +829,13 @@ def install_native_cmake_multi(eng_id: str, repo_slug: str, repo_url: str, base_
         if ok:
             buildable.append(b)
         else:
-            log_cb(f"  [i] {eng_id} ({b.upper()}): Hazır paket yok, derleme atlandı ({reason}).")
+            log_cb(i18n.tr("logs.installer.no_pkg_skip_build", eng_id=eng_id, backend=b.upper(), reason=reason))
 
     if buildable:
         jobs = str(os.cpu_count() or 4)
         with tempfile.TemporaryDirectory(prefix=f"build_{eng_id}_") as tmp:
             src = Path(tmp) / "src"
-            log_cb(f">>> [{eng_id}] Kaynak /tmp içine klonlanıyor (tek klon -> {', '.join(buildable)}): {repo_url}")
+            log_cb(i18n.tr("logs.installer.cloning_src", eng_id=eng_id, backends=", ".join(buildable), url=repo_url))
             subprocess.run(
                 ["git", "clone", "--depth", "1", "--recurse-submodules", "--shallow-submodules", repo_url, str(src)],
                 check=True
@@ -846,7 +847,7 @@ def install_native_cmake_multi(eng_id: str, repo_slug: str, repo_url: str, base_
                 bld = Path(tmp) / f"build-{b}"
                 b_dir = base_target / b
                 flags = _cmake_flags_for_backend(b, eng_id)
-                log_cb(f">>> [{eng_id} / {b.upper()}] CMake yapılandırılıyor & derleniyor (-j {jobs})...")
+                log_cb(i18n.tr("logs.installer.cmake_building", eng_id=eng_id, backend=b.upper(), jobs=jobs))
                 try:
                     subprocess.run(["cmake", "-S", str(src), "-B", str(bld), *flags], check=True)
                     build_cmd = ["cmake", "--build", str(bld), "--config", "Release", "-j", jobs]
@@ -873,29 +874,29 @@ def install_native_cmake_multi(eng_id: str, repo_slug: str, repo_url: str, base_
                         _write_mula_wrapper(b_dir)
 
                     if count > 0:
-                        log_cb(f"  [✓] {eng_id} ({b.upper()}) derlendi ({count} dosya -> {b_dir})")
+                        log_cb(i18n.tr("logs.installer.compiled_files", key=eng_id, backend=b.upper(), count=count, dst=b_dir))
                         installed_backends.append(b)
                     else:
-                        log_cb(f"  [!] {eng_id} ({b.upper()}) derlendi fakat hedef ikili çıkmadı.")
+                        log_cb(i18n.tr("logs.installer.compiled_no_bin", eng_id=eng_id, backend=b.upper()))
                 except subprocess.CalledProcessError as e:
-                    log_cb(f"  [!] {eng_id} ({b.upper()}) derleme hatası (kod {e.returncode}), devam ediliyor.")
+                    log_cb(i18n.tr("logs.installer.compile_err_continue", eng_id=eng_id, backend=b.upper(), code=e.returncode))
                 finally:
                     if bld.exists():
                         shutil.rmtree(bld, ignore_errors=True)
 
-            log_cb(f"  [+] {eng_id} geçici /tmp kaynak klasörü silindi.")
+            log_cb(i18n.tr("logs.installer.tmp_cleaned", eng_id=eng_id))
 
     if installed_backends:
         all_present = [b for b in ALL_BACKENDS if (base_target / b).is_dir() and any((base_target / b).iterdir())]
         save_engine_version(eng_id, chosen_version or "native", {"backends": all_present or installed_backends})
-        return True, f"{meta['name']} kuruldu: {', '.join(installed_backends)}"
-    return False, f"{meta['name']} için hiçbir backend kurulamadı."
+        return True, i18n.tr("logs.installer.installed_summary", name=meta["name"], backends=", ".join(installed_backends))
+    return False, i18n.tr("logs.installer.no_backend_installed", name=meta["name"])
 
 
 def install_engine(eng_id: str, log_cb=print, backends=ALL_BACKENDS):
     meta = ENGINES_CATALOG.get(eng_id)
     if not meta:
-        return False, f"Bilinmeyen motor: {eng_id}"
+        return False, i18n.tr("logs.installer.unknown_engine", eng_id=eng_id)
     kind = meta["kind"]
     try:
         if kind == "llama_release":
@@ -905,7 +906,7 @@ def install_engine(eng_id: str, log_cb=print, backends=ALL_BACKENDS):
         elif kind == "video_sd_release":
             photo_ver = get_raw_installed_version("sd_cpp")
             latest_sd = fetch_latest_remote_version("leejet/stable-diffusion.cpp", eng_id="sd_cpp")
-            can_reuse = bool(photo_ver and latest_sd not in ("Erişilemedi", "") and photo_ver == latest_sd)
+            can_reuse = bool(photo_ver and latest_sd not in ("Erişilemedi", "Unreachable", "") and photo_ver == latest_sd)
             return _install_sd_to_base(
                 ENGINES_ROOT / "Video" / "sd_video",
                 "video_sd",
@@ -935,7 +936,7 @@ def install_engine(eng_id: str, log_cb=print, backends=ALL_BACKENDS):
                 eng_id, repo_slug, repo_url, ENGINES_ROOT / meta["target_dir"].removeprefix("engines/"), keep_prefixes, backends=backends, log_cb=log_cb
             )
     except Exception as e:
-        log_cb(f"[!] Hata ({eng_id}): {e}")
+        log_cb(i18n.tr("logs.installer.install_err", eng_id=eng_id, err=e))
         return False, str(e)
 
 

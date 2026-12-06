@@ -9,6 +9,7 @@ import tempfile
 import subprocess
 from pathlib import Path
 from core.hardware_detector import HardwareDetector
+from core.i18n import i18n
 from core.music.audio_utils import (
     get_music_output_dir,
     eliminate_mid_track_silent_gaps,
@@ -71,8 +72,8 @@ class MiniMaxRunnerMixin:
         env = os.environ.copy()
         env["LD_LIBRARY_PATH"] = f"{synth_bin.parent}:{env.get('LD_LIBRARY_PATH', '')}"
 
-        self.stage_changed.emit(1, "Hazırlık")
-        self.generation_progress.emit(6, f"MiniMax Music 3 hazırlanıyor ({active_backend.upper()})...")
+        self.stage_changed.emit(1, i18n.tr("logs.music.stage_prep"))
+        self.generation_progress.emit(6, i18n.tr("logs.music.preparing", engine="MiniMax Music 3", backend=active_backend.upper()))
 
         with tempfile.TemporaryDirectory(prefix="las_minimax_") as tmp:
             tmp_path = Path(tmp)
@@ -91,7 +92,7 @@ class MiniMaxRunnerMixin:
                             if not dst.exists():
                                 os.symlink(os.path.abspath(str(cands[0])), dst)
                                 linked.append(cands[0].name)
-            self.log_received.emit(f"[+] MiniMax Music 3 paketi (--models): {', '.join(linked)}")
+            self.log_received.emit(i18n.tr("logs.music.mm_bundle", files=", ".join(linked)))
 
             work_dir = tmp_path / "work"
             work_dir.mkdir(parents=True, exist_ok=True)
@@ -100,7 +101,7 @@ class MiniMaxRunnerMixin:
 
             for idx in range(batch_count):
                 if self._cancel_requested:
-                    self.generation_finished.emit(False, "Üretim kullanıcı tarafından durduruldu.")
+                    self.generation_finished.emit(False, i18n.tr("logs.music.stopped_by_user"))
                     return
                 s_now = seed_val + idx
                 lm_s_now = lm_seed_base if raw_lm_seed >= 0 else s_now
@@ -146,18 +147,21 @@ class MiniMaxRunnerMixin:
                     cmd.extend(["--device", dit_dev])
 
                 self.log_received.emit(
-                    f"[i] MiniMax İstek JSON (Format={mm_fmt}, lm_cfg={comp['cfg_lm']}, dit_cfg={comp['cfg_dit']}, "
-                    f"Temp={comp['temperature']}, TopK={comp['top_k']}, Süre={duration or 'Otonom'})"
+                    i18n.tr(
+                        "logs.music.mm_req",
+                        fmt=mm_fmt, lm_cfg=comp["cfg_lm"], dit_cfg=comp["cfg_dit"],
+                        temp=comp["temperature"], topk=comp["top_k"], dur=duration or "Auto",
+                    )
                 )
                 self.stage_changed.emit(2, "MiniMax LM")
-                self.generation_progress.emit(12, f"MiniMax LM ses kodlarını üretiyor ({active_backend.upper()})...")
-                rc, lines = self._run_subprocess_stream(cmd, env, str(work_dir), "mm-synth", 12, 82, "MiniMax Sentez", detect_vae=True)
+                self.generation_progress.emit(12, i18n.tr("logs.music.mm_lm_run", backend=active_backend.upper()))
+                rc, lines = self._run_subprocess_stream(cmd, env, str(work_dir), "mm-synth", 12, 82, "MiniMax", detect_vae=True)
                 if self._cancel_requested:
-                    self.generation_finished.emit(False, "Üretim kullanıcı tarafından durduruldu.")
+                    self.generation_finished.emit(False, i18n.tr("logs.music.stopped_by_user"))
                     return
                 if rc != 0:
-                    detail = " | ".join(lines[-3:]) if lines else f"çıkış kodu {rc}"
-                    self.generation_finished.emit(False, f"mm-synth hatası (kod {rc}): {detail}")
+                    detail = " | ".join(lines[-3:]) if lines else i18n.tr("logs.music.exit_code", code=rc)
+                    self.generation_finished.emit(False, i18n.tr("logs.music.err_with_code", tool="mm-synth", code=rc, detail=detail))
                     return
 
                 found_audio = [out_f] if out_f.is_file() else sorted(
@@ -167,20 +171,17 @@ class MiniMaxRunnerMixin:
                 if found_audio:
                     rms_val = self._measure_audio_rms(found_audio[0])
                     if rms_val is not None and (rms_val < 0.0002 or rms_val > 0.85):
-                        kind_s = "tamamen sessiz (NaN)" if rms_val < 0.0002 else f"aşırı kırpılmış/patlamış (RMS={rms_val:.2f})"
+                        kind_s = i18n.tr("logs.music.mm_silent") if rms_val < 0.0002 else i18n.tr("logs.music.mm_clipped", rms=f"{rms_val:.2f}")
                         cur_m = os.path.basename(params.get("model_path", ""))
                         cur_lm = os.path.basename(params.get("lm_path", ""))
                         alt_hint = ""
                         if src_folder and os.path.isdir(src_folder):
                             alts = [p.name for p in sorted(Path(src_folder).glob("*transformer*.gguf")) if p.name != cur_m]
                             if alts:
-                                alt_hint = f" Sağ panelden alternatif quant seçmeyi deneyin (örn. {alts[0]})."
-                        warn_msg = (
-                            f"MiniMax Music 3 {kind_s} çıktı üretti ({cur_m}"
-                            + (f" + {cur_lm}" if cur_lm else "")
-                            + f"). Seçili quant dosyası sayısal taşmaya (NaN) yol açıyor olabilir.{alt_hint}"
-                        )
-                        self.log_received.emit(f"[HATA] {warn_msg}")
+                                alt_hint = i18n.tr("logs.music.mm_alt_hint", alt=alts[0])
+                        models_lbl = cur_m + (f" + {cur_lm}" if cur_lm else "")
+                        warn_msg = i18n.tr("logs.music.mm_nan_warn", kind=kind_s, models=models_lbl, hint=alt_hint)
+                        self.log_received.emit(f"[!] {warn_msg}")
                         self.generation_finished.emit(False, warn_msg)
                         return
                     ts = int(time.time())
@@ -192,9 +193,9 @@ class MiniMaxRunnerMixin:
                     self._emit_track_record(dst, params, "minimax_music", active_backend, s_now, steps, elapsed, idx, batch_count, duration or 180)
 
             if produced == 0:
-                self.generation_finished.emit(False, "mm-synth tamamlandı fakat ses dosyası oluşmadı.")
+                self.generation_finished.emit(False, i18n.tr("logs.music.no_output_file", tool="mm-synth"))
                 return
             elapsed = round(time.monotonic() - t_start, 1)
-            self.stage_changed.emit(5, "Tamamlandı")
-            self.generation_progress.emit(100, f"✓ {produced} parça üretildi ({elapsed:.1f} sn)")
-            self.generation_finished.emit(True, f"✓ {produced} parça üretildi ({active_backend.upper()} • {elapsed:.1f} sn).")
+            self.stage_changed.emit(5, i18n.tr("logs.music.stage_done"))
+            self.generation_progress.emit(100, i18n.tr("logs.music.done_progress_n", count=produced, elapsed=f"{elapsed:.1f}"))
+            self.generation_finished.emit(True, i18n.tr("logs.music.done_finished_n", count=produced, backend=active_backend.upper(), elapsed=f"{elapsed:.1f}"))

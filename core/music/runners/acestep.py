@@ -9,6 +9,7 @@ import tempfile
 import subprocess
 from pathlib import Path
 from core.hardware_detector import HardwareDetector
+from core.i18n import i18n
 from core.music.audio_utils import (
     get_music_output_dir,
     eliminate_mid_track_silent_gaps,
@@ -39,7 +40,7 @@ class AceStepRunnerMixin:
         is_sftturbo = "sftturbo" in low_mname
         is_pure_turbo = ("turbo" in low_mname) and (not is_sftturbo)
         if is_pure_turbo and steps > 12:
-            self.log_received.emit(f"[i] ACE-Step Turbo modeli için adım sayısı {steps} -> 8 olarak optimize edildi (ses kalitesi koruması).")
+            self.log_received.emit(i18n.tr("logs.music.acestep_turbo_opt", steps=steps))
             steps = 8
         guidance_scale = comp["cfg_dit"]
         shift_val = float(comp.get("shift", 3.0))
@@ -99,15 +100,15 @@ class AceStepRunnerMixin:
         dit_dev = self._resolve_device_arg(active_backend, dit_gpu)
         lm_dev = self._resolve_device_arg(active_backend, lm_gpu, fallback_gpu_key=dit_gpu)
 
-        self.stage_changed.emit(1, "Hazırlık")
-        self.generation_progress.emit(6, f"ACE-Step hazırlanıyor ({active_backend.upper()})...")
+        self.stage_changed.emit(1, i18n.tr("logs.music.stage_prep"))
+        self.generation_progress.emit(6, i18n.tr("logs.music.preparing", engine="ACE-Step", backend=active_backend.upper()))
 
         with tempfile.TemporaryDirectory(prefix="las_acestep_") as tmp:
             tmp_path = Path(tmp)
             stage_dir = tmp_path / "models"
             linked = self._stage_selected_model_dir(stage_dir, params)
             self.log_received.emit(
-                f"[+] ACE-Step ({active_backend.upper()} • DiT={dit_dev or 'Oto'} • LM={lm_dev or 'Oto'} • "
+                f"[+] ACE-Step ({active_backend.upper()} • DiT={dit_dev or 'Auto'} • LM={lm_dev or 'Auto'} • "
                 f"LM_CFG={comp['cfg_lm']} • Temp={comp['temperature']} • TopK={comp['top_k']}): {', '.join(linked)}"
             )
 
@@ -124,15 +125,16 @@ class AceStepRunnerMixin:
                 if lm_dev and "--device" in lm_help:
                     lm_cmd.extend(["--device", lm_dev])
 
-                self.stage_changed.emit(2, "Beste LLM")
-                self.generation_progress.emit(12, "Beste LLM (ace-lm) şarkı yapısını planlıyor...")
-                rc_lm, lm_lines = self._run_subprocess_stream(lm_cmd, env, str(work_dir), "ace-lm", 12, 34, "Beste LLM")
+                lm_stage = i18n.tr("logs.music.stage_lm")
+                self.stage_changed.emit(2, lm_stage)
+                self.generation_progress.emit(12, i18n.tr("logs.music.acestep_lm_plan"))
+                rc_lm, lm_lines = self._run_subprocess_stream(lm_cmd, env, str(work_dir), "ace-lm", 12, 34, lm_stage)
                 if self._cancel_requested:
-                    self.generation_finished.emit(False, "Üretim kullanıcı tarafından durduruldu.")
+                    self.generation_finished.emit(False, i18n.tr("logs.music.stopped_by_user"))
                     return
                 if rc_lm != 0:
-                    err_hint = " | ".join(lm_lines[-3:]) if lm_lines else f"çıkış kodu {rc_lm}"
-                    self.generation_finished.emit(False, f"ace-lm hatası (kod {rc_lm}): {err_hint}")
+                    err_hint = " | ".join(lm_lines[-3:]) if lm_lines else i18n.tr("logs.music.exit_code", code=rc_lm)
+                    self.generation_finished.emit(False, i18n.tr("logs.music.err_with_code", tool="ace-lm", code=rc_lm, detail=err_hint))
                     return
 
                 new_jsons = sorted(
@@ -170,8 +172,11 @@ class AceStepRunnerMixin:
                     eff_d = last_em.get("duration", duration)
                     cot_lbl = "CoT-Gen" if use_cot else "Locked"
                     self.log_received.emit(
-                        f"[✓] ACE-Step request0.json hazır ({eff_d}s • {c_cnt} kod • {cot_lbl} • "
-                        f"DiT_CFG={guidance_scale} • shift={shift_val} • steps={steps} • lm_top_k={comp['top_k']})."
+                        i18n.tr(
+                            "logs.music.acestep_req_ready",
+                            dur=eff_d, codes=c_cnt, cot=cot_lbl,
+                            cfg=guidance_scale, shift=shift_val, steps=steps, topk=comp["top_k"],
+                        )
                     )
                     synth_requests = new_jsons
             elif batch_count > 1:
@@ -194,7 +199,7 @@ class AceStepRunnerMixin:
                 if ref_mode in ("cover", "style"):
                     eff_ref = prepare_reference_audio(ref_audio, work_dir, trim_silence=True, normalize_lufs=True)
                     if eff_ref != ref_audio:
-                        self.log_received.emit("[✓] Referans ses -14 LUFS normalize edildi ve sessiz başlangıç kırpıldı.")
+                        self.log_received.emit(i18n.tr("logs.music.ref_normalized"))
                 synth_cmd.extend(["--src-audio" if ref_mode in ("cover", "extend", "repaint") else "--ref-audio", eff_ref])
             synth_help = self._get_help_text(synth_bin)
             dit_vram_gb = 0.0
@@ -214,18 +219,19 @@ class AceStepRunnerMixin:
                 if "--no-batch-cfg" in synth_help:
                     synth_cmd.append("--no-batch-cfg")
 
-            self.stage_changed.emit(3, "DiT Sentez")
-            self.generation_progress.emit(48 if use_lm else 18, "DiT ses sentezi (ace-synth) çalışıyor...")
+            dit_stage = i18n.tr("logs.music.stage_dit")
+            self.stage_changed.emit(3, dit_stage)
+            self.generation_progress.emit(48 if use_lm else 18, i18n.tr("logs.music.acestep_synth_run"))
             rc_s, s_lines = self._run_subprocess_stream(
                 synth_cmd, env, str(work_dir), "ace-synth",
-                48 if use_lm else 18, 42 if use_lm else 72, "DiT Sentez", detect_vae=True
+                48 if use_lm else 18, 42 if use_lm else 72, dit_stage, detect_vae=True
             )
             if self._cancel_requested:
-                self.generation_finished.emit(False, "Üretim kullanıcı tarafından durduruldu.")
+                self.generation_finished.emit(False, i18n.tr("logs.music.stopped_by_user"))
                 return
             if rc_s != 0:
-                err_hint = " | ".join(s_lines[-3:]) if s_lines else f"çıkış kodu {rc_s}"
-                self.generation_finished.emit(False, f"ace-synth hatası (kod {rc_s}): {err_hint}")
+                err_hint = " | ".join(s_lines[-3:]) if s_lines else i18n.tr("logs.music.exit_code", code=rc_s)
+                self.generation_finished.emit(False, i18n.tr("logs.music.err_with_code", tool="ace-synth", code=rc_s, detail=err_hint))
                 return
 
             produced_files = sorted(
@@ -233,7 +239,7 @@ class AceStepRunnerMixin:
                 key=lambda x: x.stat().st_mtime
             )
             if not produced_files:
-                self.generation_finished.emit(False, "ace-synth tamamlandı fakat ses dosyası oluşmadı.")
+                self.generation_finished.emit(False, i18n.tr("logs.music.no_output_file", tool="ace-synth"))
                 return
 
             elapsed = round(time.monotonic() - t_start, 1)
@@ -241,21 +247,27 @@ class AceStepRunnerMixin:
             slug = re.sub(r"[^a-zA-Z0-9]+", "_", (params.get("prompt") or "acestep")[:26]).strip("_") or "acestep"
             for idx, src_f in enumerate(produced_files):
                 if eliminate_mid_track_silent_gaps(str(src_f), max_silence_sec=2.8, silence_db=-54.0, crossfade_sec=0.30):
-                    self.log_received.emit("[✓] DSP: Parça ortasındaki >2.8 sn ölü dijital sessizlik otomatik temizlendi.")
+                    self.log_received.emit(i18n.tr("logs.music.dsp_silence_trimmed"))
                 qa = inspect_audio_quality(str(src_f))
                 if not qa["ok"]:
                     self.log_received.emit(
-                        f"[!] Ses Kalite Uyarısı ({src_f.name}): durum={qa['issue']} "
-                        f"(RMS={qa['rms']:.4f}, Peak={qa['peak']:.3f}, Clip=%{qa['clip_ratio']*100:.1f})"
+                        i18n.tr(
+                            "logs.music.qa_warn",
+                            name=src_f.name, issue=qa["issue"],
+                            rms=f"{qa['rms']:.4f}", peak=f"{qa['peak']:.3f}", clip=f"{qa['clip_ratio']*100:.1f}",
+                        )
                     )
                 else:
                     self.log_received.emit(
-                        f"[✓] Ses QA ({src_f.name}): RMS={qa['rms']:.3f} • Peak={qa['peak']:.3f} • Süre={qa['duration_sec']}s"
+                        i18n.tr(
+                            "logs.music.qa_ok",
+                            name=src_f.name, rms=f"{qa['rms']:.3f}", peak=f"{qa['peak']:.3f}", dur=qa["duration_sec"],
+                        )
                     )
                 dst_path = out_dir / f"{slug}_{ts}_v{idx + 1}{src_f.suffix.lower()}"
                 shutil.move(str(src_f), str(dst_path))
                 self._emit_track_record(dst_path, params, "ace_step", active_backend, seed_val + idx, steps, elapsed, idx, len(produced_files), duration or 30)
 
-            self.stage_changed.emit(5, "Tamamlandı")
-            self.generation_progress.emit(100, f"✓ {len(produced_files)} parça üretildi ({elapsed:.1f} sn)")
-            self.generation_finished.emit(True, f"✓ {len(produced_files)} parça üretildi ({active_backend.upper()} • {elapsed:.1f} sn).")
+            self.stage_changed.emit(5, i18n.tr("logs.music.stage_done"))
+            self.generation_progress.emit(100, i18n.tr("logs.music.done_progress_n", count=len(produced_files), elapsed=f"{elapsed:.1f}"))
+            self.generation_finished.emit(True, i18n.tr("logs.music.done_finished_n", count=len(produced_files), backend=active_backend.upper(), elapsed=f"{elapsed:.1f}"))

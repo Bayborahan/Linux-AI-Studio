@@ -9,6 +9,7 @@ import tempfile
 import subprocess
 from pathlib import Path
 from core.hardware_detector import HardwareDetector
+from core.i18n import i18n
 from core.music.audio_utils import (
     get_music_output_dir,
     eliminate_mid_track_silent_gaps,
@@ -44,8 +45,8 @@ class CortiqRunnerMixin:
             except Exception:
                 pass
 
-        self.stage_changed.emit(1, "Hazırlık")
-        self.generation_progress.emit(8, f"Cortiq Music (.cmf) başlatılıyor ({steps} adım • {eff_dur}s)...")
+        self.stage_changed.emit(1, i18n.tr("logs.music.stage_prep"))
+        self.generation_progress.emit(8, i18n.tr("logs.music.cortiq_start", steps=steps, dur=eff_dur))
 
         with tempfile.TemporaryDirectory(prefix="las_cortiq_music_") as tmp:
             out_wav = Path(tmp) / "cortiq_song.wav"
@@ -64,11 +65,11 @@ class CortiqRunnerMixin:
             self.stage_changed.emit(3, "Cortiq DiT")
             rc, lines = self._run_subprocess_stream(cmd, env, str(tmp), "cortiq-music", 14, 80, "Cortiq Music", detect_vae=True)
             if self._cancel_requested:
-                self.generation_finished.emit(False, "Üretim kullanıcı tarafından durduruldu.")
+                self.generation_finished.emit(False, i18n.tr("logs.music.stopped_by_user"))
                 return
             if rc != 0 or not out_wav.is_file():
-                detail = " | ".join(lines[-3:]) if lines else f"çıkış kodu {rc}"
-                self.generation_finished.emit(False, f"cortiq music hatası (kod {rc}): {detail}")
+                detail = " | ".join(lines[-3:]) if lines else i18n.tr("logs.music.exit_code", code=rc)
+                self.generation_finished.emit(False, i18n.tr("logs.music.err_with_code", tool="cortiq music", code=rc, detail=detail))
                 return
 
             eliminate_mid_track_silent_gaps(str(out_wav), max_silence_sec=2.8, silence_db=-54.0, crossfade_sec=0.30)
@@ -78,6 +79,6 @@ class CortiqRunnerMixin:
             dst = out_dir / f"{slug}_{ts}.wav"
             shutil.move(str(out_wav), str(dst))
             self._emit_track_record(dst, params, "cortiq", backend, seed_val, steps, elapsed, 0, 1, eff_dur)
-            self.stage_changed.emit(5, "Tamamlandı")
-            self.generation_progress.emit(100, f"✓ 1 parça üretildi ({elapsed:.1f} sn)")
-            self.generation_finished.emit(True, f"✓ 1 parça üretildi (CORTIQ CMF • {elapsed:.1f} sn).")
+            self.stage_changed.emit(5, i18n.tr("logs.music.stage_done"))
+            self.generation_progress.emit(100, i18n.tr("logs.music.done_progress_n", count=1, elapsed=f"{elapsed:.1f}"))
+            self.generation_finished.emit(True, i18n.tr("logs.music.done_finished_n", count=1, backend="CORTIQ CMF", elapsed=f"{elapsed:.1f}"))

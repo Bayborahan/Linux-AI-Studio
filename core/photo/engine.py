@@ -16,6 +16,7 @@ from core.config_manager import ConfigManager
 from core.hardware_detector import HardwareDetector
 from core.photo.library import get_photo_output_dir, STYLE_PROMPT_MAP
 from core.logger import get_logger
+from core.i18n import i18n
 
 logger = get_logger("photo.engine")
 
@@ -56,7 +57,7 @@ def prepare_outpaint_canvas(
     Dönen değer: (init_png_path, mask_png_path, out_w, out_h)
     """
     if not src_path or not os.path.isfile(src_path):
-        raise FileNotFoundError("Outpainting için kaynak görsel bulunamadı.")
+        raise FileNotFoundError(i18n.tr("logs.photo.outpaint_no_src"))
     target_dir = Path(out_dir) if out_dir else Path(tempfile.gettempdir())
     target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -69,7 +70,7 @@ def prepare_outpaint_canvas(
     pt = max(0, int(pad_top))
     pb = max(0, int(pad_bottom))
     if (pl + pr + pt + pb) <= 0:
-        raise ValueError("En az bir yönde genişletme miktarı > 0 olmalıdır.")
+        raise ValueError(i18n.tr("logs.photo.outpaint_no_pad"))
 
     tot_w = ow + pl + pr
     tot_h = oh + pt + pb
@@ -291,12 +292,12 @@ class PhotoEngineManager(QObject):
             if any(k in low for k in ("loading", "clip", "t5", "llm", "conditioning", "encode_prompt")):
                 if cur_pct < 24:
                     cur_pct = max(cur_pct, 16)
-                    self.stage_changed.emit(2, "Metin Kodlama")
-                    self.generation_progress.emit(cur_pct, "Model & Metin kodlayıcı çalışıyor...")
+                    self.stage_changed.emit(2, i18n.tr("logs.photo.stage_encode"))
+                    self.generation_progress.emit(cur_pct, i18n.tr("logs.photo.prog_encode"))
             elif any(k in low for k in ("decode_first_stage", "decoding latents", "vae decode", "saving image", "save result")):
                 cur_pct = max(cur_pct, 88)
-                self.stage_changed.emit(4, "VAE Çözümleme")
-                self.generation_progress.emit(cur_pct, "VAE görseli çözümlüyor...")
+                self.stage_changed.emit(4, i18n.tr("logs.photo.stage_vae"))
+                self.generation_progress.emit(cur_pct, i18n.tr("logs.photo.prog_vae"))
 
             m_load = re.search(r"(\d+)\s*/\s*(\d+)\s*-\s*[0-9.]+\s*(?:MB/s|GB/s|KB/s)", s, re.IGNORECASE)
             m_step = re.search(r"(\d+)\s*/\s*(\d+)\s*-\s*[0-9.]+\s*(?:s/it|it/s)", s, re.IGNORECASE) or re.search(r"step\s+(\d+)\s*/\s*(\d+)", s, re.IGNORECASE)
@@ -306,26 +307,26 @@ class PhotoEngineManager(QObject):
                     cl, tl = int(m_load.group(1)), max(1, int(m_load.group(2)))
                     if cur_pct < 24:
                         cur_pct = max(cur_pct, min(23, int(10 + (cl / float(tl)) * 13)))
-                        self.stage_changed.emit(2, "Model Yükleme")
-                        self.generation_progress.emit(cur_pct, f"Ağırlıklar yükleniyor ({cl}/{tl})")
+                        self.stage_changed.emit(2, i18n.tr("logs.photo.stage_load"))
+                        self.generation_progress.emit(cur_pct, i18n.tr("logs.photo.prog_weights", cur=cl, tot=tl))
                 except Exception:
                     pass
             elif m_step:
                 try:
                     cs, ts = int(m_step.group(1)), max(1, int(m_step.group(2)))
                     if cs == 1 or cur_pct < 25:
-                        self.stage_changed.emit(3, "DiT Sentez")
+                        self.stage_changed.emit(3, i18n.tr("logs.photo.stage_dit"))
                     cur_pct = max(cur_pct, min(86, int(25 + (cs / float(ts)) * 61)))
-                    self.generation_progress.emit(cur_pct, f"DiT Sentez • Adım {cs}/{ts}")
+                    self.generation_progress.emit(cur_pct, i18n.tr("logs.photo.prog_step", cur=cs, tot=ts))
                 except Exception:
                     pass
             elif m_pct:
                 try:
                     frac = min(1.0, max(0.0, float(m_pct.group(1)) / 100.0))
                     if cur_pct < 24:
-                        self.stage_changed.emit(3, "DiT Sentez")
+                        self.stage_changed.emit(3, i18n.tr("logs.photo.stage_dit"))
                     cur_pct = max(cur_pct, min(86, int(24 + frac * 62)))
-                    self.generation_progress.emit(cur_pct, f"Sentezleniyor (%{int(frac * 100)})")
+                    self.generation_progress.emit(cur_pct, i18n.tr("logs.photo.prog_pct", pct=int(frac * 100)))
                 except Exception:
                     pass
 
@@ -348,7 +349,7 @@ class PhotoEngineManager(QObject):
 
         model_path = params.get("model_path", "")
         if not model_path or not os.path.isfile(model_path):
-            self.generation_finished.emit(False, "Seçili görsel model dosyası bulunamadı. Sağ panelden bir model seçin.")
+            self.generation_finished.emit(False, i18n.tr("logs.photo.model_missing"))
             return
 
         is_cmf = model_path.lower().endswith(".cmf") or str(params.get("format", "")).upper() == "CMF"
@@ -360,7 +361,7 @@ class PhotoEngineManager(QObject):
 
         bin_path, active_backend = self.resolve_binary(preferred_backend=req_backend, is_cmf=is_cmf)
         if not bin_path.is_file():
-            self.generation_finished.emit(False, f"Görsel motoru kurulu değil ({bin_path}). Ayarlar -> Motor Yönetimi'nden kurun.")
+            self.generation_finished.emit(False, i18n.tr("logs.photo.engine_missing", path=bin_path))
             return
 
         raw_prompt = (params.get("prompt") or "").strip()
@@ -406,8 +407,8 @@ class PhotoEngineManager(QObject):
         env = os.environ.copy()
         env["LD_LIBRARY_PATH"] = f"{bin_path.parent}:{env.get('LD_LIBRARY_PATH', '')}"
 
-        self.stage_changed.emit(1, "Hazırlık")
-        self.generation_progress.emit(5, f"Görsel motoru hazırlanıyor ({active_backend.upper()})...")
+        self.stage_changed.emit(1, i18n.tr("logs.photo.stage_prep"))
+        self.generation_progress.emit(5, i18n.tr("logs.photo.preparing", backend=active_backend.upper()))
 
         # Cortiq CMF tek-dosya akışı (Z-Image / MOSS / Lumina / Qwen-Image CMF)
         if is_cmf:
@@ -460,23 +461,23 @@ class PhotoEngineManager(QObject):
                 if is_qwen_cmf and ("edit" in m_low or "2509" in m_low or "2511" in m_low):
                     for rp in ref_images:
                         cmd.extend(["--image", rp])
-                    self.log_received.emit(f"[+] Cortiq Qwen-Image-Edit Referans ({len(ref_images)} görsel): " + ", ".join(os.path.basename(x) for x in ref_images))
+                    self.log_received.emit(i18n.tr("logs.photo.cmf_ref", count=len(ref_images), names=", ".join(os.path.basename(x) for x in ref_images)))
                 else:
-                    self.generation_finished.emit(
-                        False,
-                        f"⚠ {os.path.basename(model_path)} (Cortiq CMF) yalnızca Metinden Görsel (T2I) destekler; "
-                        "verilen fotoğrafı/yüzü koruyarak düzenleyemez. Fotoğraf düzenleme için Qwen-Image-Edit (GGUF + mmproj), "
-                        "FLUX.1-Kontext veya Maske Inpaint destekli bir GGUF modeli seçin."
-                    )
+                    self.generation_finished.emit(False, i18n.tr("logs.photo.cmf_t2i_only", model=os.path.basename(model_path)))
                     return
 
             self.log_received.emit(
-                f"[+] Cortiq CMF ({env.get('CMF_GPU', 'auto')} • GPU={env.get('CMF_GPU_ADAPTER', 'auto')} • "
-                f"Bütçe={env.get('CMF_GPU_VRAM_MB', 'auto')}MB • {cmf_w}x{cmf_h} • {cmf_steps} adım • Seed={seed_val})"
+                i18n.tr(
+                    "logs.photo.cmf_start",
+                    gpu_flag=env.get("CMF_GPU", "auto"),
+                    adapter=env.get("CMF_GPU_ADAPTER", "auto"),
+                    vram=env.get("CMF_GPU_VRAM_MB", "auto"),
+                    w=cmf_w, h=cmf_h, steps=cmf_steps, seed=seed_val,
+                )
             )
             rc, lines = self._run_process(cmd, env, str(bin_path.parent))
             if self._cancel_requested:
-                self.generation_finished.emit(False, "Üretim kullanıcı tarafından durduruldu.")
+                self.generation_finished.emit(False, i18n.tr("logs.photo.stopped_by_user"))
                 return
 
             produced_cmf = []
@@ -517,20 +518,16 @@ class PhotoEngineManager(QObject):
                         "engine": f"cortiq-{active_backend}",
                     })
                     self._emit_result(dst_p, raw_prompt, neg_prompt, model_path, rw, rh, cmf_steps, cfg_scale, seed_val + idx_c, elapsed, f"cortiq-{active_backend}")
-                self.stage_changed.emit(5, "Tamamlandı")
-                self.generation_progress.emit(100, f"✓ Görsel üretildi ({elapsed:.1f} sn)")
-                self.generation_finished.emit(True, f"✓ Cortiq CMF görsel üretildi ({active_backend.upper()} • {elapsed:.1f} sn).")
+                self.stage_changed.emit(5, i18n.tr("logs.photo.stage_done"))
+                self.generation_progress.emit(100, i18n.tr("logs.photo.cmf_done_prog", elapsed=f"{elapsed:.1f}"))
+                self.generation_finished.emit(True, i18n.tr("logs.photo.cmf_done", backend=active_backend.upper(), elapsed=f"{elapsed:.1f}"))
             else:
                 joined_c = "\n".join(lines).lower()
                 if "context is lost" in joined_c or "cs has been cancelled" in joined_c:
-                    self.generation_finished.emit(
-                        False,
-                        "⚠ Linux amdgpu 2sn zaman aşımı (ring timeout) GPU'yu sıfırladı. "
-                        "Büyük çözünürlüklerde (512px+) GRUB'a 'amdgpu.lockup_timeout=60000' ekleyip yeniden başlatın veya GGUF (sd.cpp) kullanın."
-                    )
+                    self.generation_finished.emit(False, i18n.tr("logs.photo.amdgpu_timeout"))
                 else:
-                    detail = " | ".join(lines[-3:]) if lines else f"çıkış kodu {rc}"
-                    self.generation_finished.emit(False, f"Cortiq hatası: {detail}")
+                    detail = " | ".join(lines[-3:]) if lines else i18n.tr("logs.music.exit_code", code=rc)
+                    self.generation_finished.emit(False, i18n.tr("logs.photo.cortiq_err", detail=detail))
             return
 
         # stable-diffusion.cpp (sd-cli) tam boru hattı
@@ -586,7 +583,7 @@ class PhotoEngineManager(QObject):
                         mm_cands.sort(key=lambda x: ("f16" not in x.name.lower() and "bf16" not in x.name.lower(), x.stat().st_size))
                         llm_vision_path = str(mm_cands[0])
                         cmd.extend(["--llm_vision", llm_vision_path])
-                        self.log_received.emit(f"[+] Vision Projektör (--llm_vision): {mm_cands[0].name}")
+                        self.log_received.emit(i18n.tr("logs.photo.vision_proj", name=mm_cands[0].name))
 
             if lora_stack:
                 unique_dirs = {str(Path(lr["path"]).parent) for lr in lora_stack}
@@ -604,7 +601,7 @@ class PhotoEngineManager(QObject):
                                 shutil.copy2(lr["path"], dst_l)
                     cmd.extend(["--lora-model-dir", str(lora_stage)])
                 lora_summary = ", ".join(f"{Path(lr['path']).stem}:{lr['weight']:.2f}" for lr in lora_stack)
-                self.log_received.emit(f"[+] Aktif LoRA Yığını ({len(lora_stack)}): {lora_summary}")
+                self.log_received.emit(i18n.tr("logs.photo.lora_stack", count=len(lora_stack), summary=lora_summary))
 
             # Dinamik modül-bazlı cihaz ataması (--backend)
             if active_backend == "cpu":
@@ -634,7 +631,7 @@ class PhotoEngineManager(QObject):
                         pass
                 if need_safe_tile:
                     use_tiling = True
-                    self.log_received.emit(f"[i] Yüksek çözünürlük / VRAM koruması ({width}x{height}): --vae-tiling (512x512) otomatik etkinleştirildi.")
+                    self.log_received.emit(i18n.tr("logs.photo.auto_tiling", w=width, h=height))
             if use_tiling:
                 cmd.extend(["--vae-tiling", "--vae-tile-size", "512x512"])
             if params.get("offload_cpu", False):
@@ -683,8 +680,7 @@ class PhotoEngineManager(QObject):
                         eff_str = min(max(strength, 0.58), 0.85)
                     cmd.extend(["-i", ref_images[0], "--mask", mask_path, "--strength", f"{eff_str:.2f}"])
                     self.log_received.emit(
-                        f"[+] Bölgesel Inpaint (--init-img + --mask, güç={eff_str:.2f}): {os.path.basename(ref_images[0])} "
-                        "(maske dışı pikseller %100 korunacak)"
+                        i18n.tr("logs.photo.inpaint_start", strength=f"{eff_str:.2f}", name=os.path.basename(ref_images[0]))
                     )
                 else:
                     use_ref_flag = (ref_mode == "ref_image") or (
@@ -694,17 +690,11 @@ class PhotoEngineManager(QObject):
                         used_ref_flag = True
                         if is_qwen_2511:
                             cmd.extend(["--model-args", "qwen_image_zero_cond_t=true"])
-                            self.log_received.emit("[+] Qwen-Image-Edit 2511 tespit edildi: --model-args qwen_image_zero_cond_t=true eklendi.")
+                            self.log_received.emit(i18n.tr("logs.photo.qwen2511_flag"))
                         if is_qwen_edit and not llm_vision_path:
-                            self.log_received.emit(
-                                "[!] UYARI: Qwen-Image-Edit için Qwen2.5-VL mmproj (--llm_vision) bulunamadı! "
-                                "Yüz ve kimlik tutarlılığı için encoders/ klasörüne uyumlu mmproj GGUF ekleyin."
-                            )
+                            self.log_received.emit(i18n.tr("logs.photo.qwen_no_mmproj"))
                         elif preset_key not in native_ref_models:
-                            self.log_received.emit(
-                                f"[!] Uyarı: Seçili model ({os.path.basename(model_path)}) yerel Edit/Ref modeli değil (T2I). "
-                                "Yüz koruma ve çoklu görsel düzenleme için Qwen-Image-Edit (2509/2511) veya FLUX.1-Kontext önerilir."
-                            )
+                            self.log_received.emit(i18n.tr("logs.photo.non_native_ref_warn", model=os.path.basename(model_path)))
                         for rp in ref_images:
                             cmd.extend(["-r", rp])
                         inc_ref_note = ""
@@ -717,60 +707,49 @@ class PhotoEngineManager(QObject):
                             except Exception:
                                 pass
                         names_s = ", ".join(f"#{i + 1}: {os.path.basename(rp)}" for i, rp in enumerate(ref_images))
-                        self.log_received.emit(f"[+] Yerel Referans Düzenleme ({len(ref_images)} görsel • --ref-image{inc_ref_note}): {names_s}")
+                        self.log_received.emit(i18n.tr("logs.photo.ref_edit_start", count=len(ref_images), extra=inc_ref_note, names=names_s))
                     else:
                         eff_str = min(max(strength, 0.15), 0.90)
                         cmd.extend(["-i", ref_images[0], "--strength", f"{eff_str:.2f}"])
                         if len(ref_images) > 1:
-                            self.log_received.emit(
-                                f"[!] UYARI: Seçili model ({os.path.basename(model_path)}) yalnızca tek görsel Img2Img destekliyor; "
-                                "2. referans görsel kullanılmayacak! Çoklu görsel / yüz aktarma için Qwen-Image-Edit (2509/2511 + mmproj) "
-                                "veya FLUX.2-Klein seçip 'Çoklu Ref (-r)' modunu kullanın."
-                            )
+                            self.log_received.emit(i18n.tr("logs.photo.single_ref_warn", model=os.path.basename(model_path)))
                         else:
-                            self.log_received.emit(
-                                f"[+] Görselden Düzenleme (--init-img, güç={eff_str:.2f}): {os.path.basename(ref_images[0])} "
-                                "(Yüzü %100 korumak için üst bardaki 'Maske' fırçasıyla sadece değişecek yeri boyayabilirsiniz)"
-                            )
+                            self.log_received.emit(i18n.tr("logs.photo.img2img_start", strength=f"{eff_str:.2f}", name=os.path.basename(ref_images[0])))
 
             self.log_received.emit(
-                f"[+] sd-cli ({active_backend.upper()} • {width}x{height} • {steps} adım • CFG={cfg_scale} • "
-                f"Sampler={sampler} • Seed={seed_val} • Batch={batch_count})"
+                i18n.tr(
+                    "logs.photo.sd_start",
+                    backend=active_backend.upper(), w=width, h=height, steps=steps,
+                    cfg=cfg_scale, sampler=sampler, seed=seed_val, batch=batch_count,
+                )
             )
             rc, lines = self._run_process(cmd, env, str(work_dir), preview_file=(prev_file if params.get("live_preview", True) else None))
 
             # Güvenlik Ağı: -r başarısız olursa çoklu referansta 2. görseli sessizce yutma -> net hata ver!
             if rc != 0 and used_ref_flag and ref_images and not self._cancel_requested:
                 if len(ref_images) > 1:
-                    self.generation_finished.emit(
-                        False,
-                        f"⚠ {os.path.basename(model_path)} çoklu referans (--ref-image) modunu desteklemiyor "
-                        "(veya Qwen2.5-VL mmproj eksik). Yüz aktarma / çoklu görsel düzenleme için "
-                        "Qwen-Image-Edit (2509/2511 + mmproj) veya FLUX.2-Klein kullanın."
-                    )
+                    self.generation_finished.emit(False, i18n.tr("logs.photo.multi_ref_unsupported", model=os.path.basename(model_path)))
                     return
                 fb_str = min(max(strength, 0.25), 0.42)
-                self.log_received.emit(
-                    f"[!] Model --ref-image (-r) desteklemedi (kod {rc}) -> Yüzü fazla bozmamak için düşük güçlü Img2Img (--init-img, güç={fb_str:.2f}) deneniyor..."
-                )
+                self.log_received.emit(i18n.tr("logs.photo.ref_fallback_img2img", code=rc, strength=f"{fb_str:.2f}"))
                 fb_cmd = list(base_cmd_no_ref) + ["-i", ref_images[0], "--strength", f"{fb_str:.2f}"]
                 rc, lines = self._run_process(fb_cmd, env, str(work_dir), preview_file=(prev_file if params.get("live_preview", True) else None))
             if self._cancel_requested:
-                self.generation_finished.emit(False, "Üretim kullanıcı tarafından durduruldu.")
+                self.generation_finished.emit(False, i18n.tr("logs.photo.stopped_by_user"))
                 return
             if rc != 0:
                 joined_low = "\n".join(lines).lower()
                 if "vae tensor" in joined_low and ("not in model metadata" in joined_low or "wrong shape" in joined_low):
                     vn = os.path.basename(vae_path) if vae_path else "VAE"
-                    msg_e = f"⚠ Uyumsuz VAE dosyası ({vn}): Bu VAE seçili model mimarisi ({params.get('family_label', preset_key)}) ile uyuşmuyor. Sağ panelden veya Modeller sekmesinden bu modele uygun VAE'yi seçin."
+                    msg_e = i18n.tr("logs.photo.bad_vae", name=vn, family=params.get("family_label", preset_key))
                 elif "metadata validation failed" in joined_low or ("conditioner" in joined_low and "failed" in joined_low):
                     en = os.path.basename(llm_enc) if llm_enc else "Encoder"
-                    msg_e = f"⚠ Uyumsuz Metin Kodlayıcı / Bileşen ({en}): Seçili ek dosya bu model mimarisi ({params.get('family_label', preset_key)}) ile uyuşmuyor."
+                    msg_e = i18n.tr("logs.photo.bad_encoder", name=en, family=params.get("family_label", preset_key))
                 elif any(k in joined_low for k in ("outofdevicememory", "devicelost", "out of memory", "failed to allocate")):
-                    msg_e = "⚠ Bellek / VRAM sınırı aşıldı: Sağ panelden '--offload-to-cpu' ve 'VAE Tiling' seçeneklerini açın veya çözünürlüğü düşürün."
+                    msg_e = i18n.tr("logs.photo.oom")
                 else:
-                    detail = " | ".join(lines[-3:]) if lines else f"çıkış kodu {rc}"
-                    msg_e = f"sd-cli hatası (kod {rc}): {detail}"
+                    detail = " | ".join(lines[-3:]) if lines else i18n.tr("logs.music.exit_code", code=rc)
+                    msg_e = i18n.tr("logs.photo.sd_err", code=rc, detail=detail)
                 self.generation_finished.emit(False, msg_e)
                 return
 
@@ -779,7 +758,7 @@ class PhotoEngineManager(QObject):
                 key=lambda x: x.stat().st_mtime
             )
             if not produced:
-                self.generation_finished.emit(False, "sd-cli tamamlandı fakat çıktı görseli oluşmadı.")
+                self.generation_finished.emit(False, i18n.tr("logs.photo.no_output"))
                 return
 
             elapsed = round(time.monotonic() - t_start, 1)
@@ -790,7 +769,7 @@ class PhotoEngineManager(QObject):
                 if mask_path and ref_images and os.path.isfile(ref_images[0]):
                     feather_val = int(params.get('mask_feather', 10))
                     if _composite_masked_output(ref_images[0], dst, mask_path, feather_px=feather_val):
-                        self.log_received.emit("[✓] Maske dışı orijinal pikseller %100 korundu (yumuşak geçişli birleştirme).")
+                        self.log_received.emit(i18n.tr("logs.photo.mask_preserved"))
                 rw, rh = width, height
                 try:
                     with Image.open(dst) as im:
@@ -812,22 +791,22 @@ class PhotoEngineManager(QObject):
                 })
                 self._emit_result(dst, raw_prompt, neg_prompt, model_path, rw, rh, steps, cfg_scale, seed_val + idx, elapsed, active_backend)
 
-            self.stage_changed.emit(5, "Tamamlandı")
-            self.generation_progress.emit(100, f"✓ {len(produced)} görsel üretildi ({elapsed:.1f} sn)")
-            self.generation_finished.emit(True, f"✓ {len(produced)} görsel üretildi ({active_backend.upper()} • {elapsed:.1f} sn).")
+            self.stage_changed.emit(5, i18n.tr("logs.photo.stage_done"))
+            self.generation_progress.emit(100, i18n.tr("logs.photo.done_prog", count=len(produced), elapsed=f"{elapsed:.1f}"))
+            self.generation_finished.emit(True, i18n.tr("logs.photo.done", count=len(produced), backend=active_backend.upper(), elapsed=f"{elapsed:.1f}"))
 
     def upscale_image(self, src_image: str, upscale_model: str = "", backend: str = "vulkan", dit_gpu: str = "auto", factor: int = 2):
         """ESRGAN modeli varsa sd-cli -M upscale ile, yoksa yüksek kaliteli Lanczos 2x ile büyütür."""
         self._cancel_requested = False
         t_start = time.monotonic()
         if not src_image or not os.path.isfile(src_image):
-            self.generation_finished.emit(False, "Büyütülecek kaynak görsel bulunamadı.")
+            self.generation_finished.emit(False, i18n.tr("logs.photo.upscale_no_src"))
             return
 
         out_dir = get_photo_output_dir()
         dst = out_dir / f"{Path(src_image).stem}_up{factor}x_{int(time.time())}.png"
         self.stage_changed.emit(1, "Upscaler")
-        self.generation_progress.emit(15, "Görsel çözünürlüğü yükseltiliyor...")
+        self.generation_progress.emit(15, i18n.tr("logs.photo.upscale_prog"))
 
         if upscale_model and os.path.isfile(upscale_model):
             bin_path, active_backend = self.resolve_binary(preferred_backend=backend, is_cmf=False)
@@ -838,19 +817,19 @@ class PhotoEngineManager(QObject):
                 cmd = [str(bin_path), "-M", "upscale", "--upscale-model", upscale_model, "-i", src_image, "-o", str(dst)]
                 if dev:
                     cmd.extend(["--backend", dev])
-                self.log_received.emit(f"[+] ESRGAN Upscaler başlatılıyor: {os.path.basename(upscale_model)}")
+                self.log_received.emit(i18n.tr("logs.photo.upscale_esrgan_start", name=os.path.basename(upscale_model)))
                 rc, lines = self._run_process(cmd, env, str(bin_path.parent))
                 if rc == 0 and dst.is_file():
                     elapsed = round(time.monotonic() - t_start, 1)
                     with Image.open(dst) as im:
                         rw, rh = im.size
                     self._emit_result(dst, f"Upscaled ({Path(src_image).stem})", "", upscale_model, rw, rh, 1, 1.0, -1, elapsed, active_backend)
-                    self.stage_changed.emit(5, "Tamamlandı")
-                    self.generation_progress.emit(100, f"✓ Upscale tamamlandı ({rw}x{rh} • {elapsed:.1f} sn)")
-                    self.generation_finished.emit(True, f"✓ ESRGAN Upscale tamamlandı: {rw}x{rh}")
+                    self.stage_changed.emit(5, i18n.tr("logs.photo.stage_done"))
+                    self.generation_progress.emit(100, i18n.tr("logs.photo.upscale_done_prog", w=rw, h=rh, elapsed=f"{elapsed:.1f}"))
+                    self.generation_finished.emit(True, i18n.tr("logs.photo.upscale_esrgan_done", w=rw, h=rh))
                     return
-                detail = " | ".join(lines[-2:]) if lines else f"kod {rc}"
-                self.generation_finished.emit(False, f"Upscale hatası: {detail}")
+                detail = " | ".join(lines[-2:]) if lines else i18n.tr("logs.music.exit_code", code=rc)
+                self.generation_finished.emit(False, i18n.tr("logs.photo.upscale_err", detail=detail))
                 return
 
         # ESRGAN seçili değilse keskinleştirilmiş 2x Lanczos yedek büyütme
@@ -863,11 +842,11 @@ class PhotoEngineManager(QObject):
                 up.save(dst, "PNG")
             elapsed = round(time.monotonic() - t_start, 1)
             self._emit_result(dst, f"Upscaled {factor}x ({Path(src_image).stem})", "", "Lanczos-2x", nw, nh, 1, 1.0, -1, elapsed, "CPU")
-            self.stage_changed.emit(5, "Tamamlandı")
-            self.generation_progress.emit(100, f"✓ {factor}x Büyütüldü ({nw}x{nh})")
-            self.generation_finished.emit(True, f"✓ Görsel {factor}x büyütüldü ({nw}x{nh}). ESRGAN modeli seçerek yapay zeka upscale de yapabilirsiniz.")
+            self.stage_changed.emit(5, i18n.tr("logs.photo.stage_done"))
+            self.generation_progress.emit(100, i18n.tr("logs.photo.upscale_lanczos_prog", factor=factor, w=nw, h=nh))
+            self.generation_finished.emit(True, i18n.tr("logs.photo.upscale_lanczos_done", factor=factor, w=nw, h=nh))
         except Exception as e:
-            self.generation_finished.emit(False, f"Upscale hatası: {e}")
+            self.generation_finished.emit(False, i18n.tr("logs.photo.upscale_err", detail=e))
 
     def _emit_result(self, dst: Path, prompt: str, neg: str, model_path: str, w: int, h: int, steps: int, cfg: float, seed: int, elapsed: float, backend: str):
         self.image_generated.emit({

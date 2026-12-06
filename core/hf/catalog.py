@@ -379,7 +379,9 @@ def _build_api_queries(category: str, subtab: str, user_query: str, sort_by: str
     return queries
 
 
-def resolve_download_target_dir(category: str, repo_id: str, file_format: str = "", quant_subdir: str = "") -> Path:
+def resolve_download_target_dir(
+    category: str, repo_id: str, file_format: str = "", quant_subdir: str = "", create: bool = False
+) -> Path:
     """LM Studio / HF standart dizin düzeni: <category_root>/<publisher>/<model_repo>[/<quant_subdir>]"""
     paths = ConfigManager().get("paths", {})
     if file_format.upper() == "CMF" and category == "llm":
@@ -390,5 +392,5 @@ def resolve_download_target_dir(category: str, repo_id: str, file_format: str = 
         pub, repo = repo_id.split("/", 1)
     else:
         pub, repo = "huggingface", repo_id
-    return build_model_target_dir(root, pub, repo, quant_subdir=quant_subdir)
+    return build_model_target_dir(root, pub, repo, quant_subdir=quant_subdir, create=create)
 

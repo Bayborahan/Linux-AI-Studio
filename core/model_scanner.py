@@ -13,11 +13,12 @@ IGNORE_SUFFIXES = (".part", ".tmp", ".incomplete", ".download", ".bak")
 METADATA_CACHE_PATH = Path(os.path.expanduser("~/.config/linux_ai_studio/metadata_cache.json"))
 
 
-def build_model_target_dir(category_root: str, publisher: str, model_repo: str, quant_subdir: str = "") -> Path:
+def build_model_target_dir(category_root: str, publisher: str, model_repo: str, quant_subdir: str = "", create: bool = False) -> Path:
     """
     LM Studio / Hugging Face standart klasör düzeni:
       <category_root>/<publisher>/<model_repo>[/<quant_subdir>]
-    Hugging Face indiricisi modelleri tüm kategorilerde (LLM, Müzik, Görsel, Video) bu kurala göre indirir.
+    Not: Sadece indirme gerçekten başlatıldığında create=True verilmelidir;
+    HF kartında quantlar arasında gezinirken boş klasör oluşturmamalıdır!
     """
     def _clean(part: str) -> str:
         return re.sub(r"[^\w.\-+]+", "_", (part or "").strip()).strip("_") or "unknown"
@@ -25,7 +26,8 @@ def build_model_target_dir(category_root: str, publisher: str, model_repo: str, 
     base = Path(category_root) / _clean(publisher) / _clean(model_repo)
     if quant_subdir:
         base = base / _clean(quant_subdir)
-    base.mkdir(parents=True, exist_ok=True)
+    if create:
+        base.mkdir(parents=True, exist_ok=True)
     return base
 
 

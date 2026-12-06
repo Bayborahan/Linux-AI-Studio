@@ -43,7 +43,7 @@ class _EngineInstallWorker(QThread):
         total = len(self.engine_ids)
         for idx, eng_id in enumerate(self.engine_ids, 1):
             if self._cancel:
-                self.log_line.emit("[!] Kurulum kullanıcı tarafından durduruldu.")
+                self.log_line.emit(i18n.tr("logs.installer.ui_stopped_by_user"))
                 break
             self.engine_started.emit(eng_id, idx, total)
             ok, msg = install_engine(

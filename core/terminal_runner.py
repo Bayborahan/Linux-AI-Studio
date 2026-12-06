@@ -5,6 +5,7 @@ import tempfile
 import subprocess
 from PyQt6.QtCore import QObject, pyqtSignal
 from core.logger import get_logger
+from core.i18n import i18n
 
 logger = get_logger("terminal_runner")
 
@@ -73,7 +74,7 @@ class TerminalRunner(QObject):
 
             ret = self._process.wait()
             if self._cancelled:
-                self.output_received.emit("\n[!] İşlem kullanıcı tarafından durduruldu.\n")
+                self.output_received.emit(i18n.tr("logs.safety.term_stopped"))
                 ret = 130
 
             if pwd_tmp and os.path.isfile(pwd_tmp):

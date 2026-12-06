@@ -3,6 +3,7 @@ import subprocess
 from pathlib import Path
 from core.engine_installer import get_engines_root
 from PyQt6.QtCore import QObject, pyqtSignal
+from core.i18n import i18n
 
 class CortiqEngineManager(QObject):
     inference_progress = pyqtSignal(int, str)
@@ -26,7 +27,7 @@ class CortiqEngineManager(QObject):
     def run_inference(self, cmf_path: str, task: str, prompt: str, output_dir: str, backend: str = "vulkan"):
         bin_path = self.get_cortiq_binary()
         if not self.is_installed():
-            self.inference_finished.emit(False, "Cortiq motoru kurulu değil. Ayarlar -> Motor Yönetimi'nden kurun.")
+            self.inference_finished.emit(False, i18n.tr("logs.safety.cortiq_missing"))
             return
 
         os.makedirs(output_dir, exist_ok=True)
@@ -40,7 +41,7 @@ class CortiqEngineManager(QObject):
         else:
             cmd = [str(bin_path), "run", cmf_path, "--prompt", prompt]
 
-        self.inference_progress.emit(15, "Cortiq CMF yürütülüyor...")
+        self.inference_progress.emit(15, i18n.tr("logs.safety.cortiq_running"))
         try:
             self.process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
             for line in self.process.stdout:
@@ -49,8 +50,8 @@ class CortiqEngineManager(QObject):
             if self.process.returncode == 0:
                 if task == "image_gen" and os.path.exists(out_img):
                     self.media_generated.emit("image", out_img)
-                self.inference_finished.emit(True, "Cortiq işlemi tamamlandı.")
+                self.inference_finished.emit(True, i18n.tr("logs.safety.cortiq_done"))
             else:
-                self.inference_finished.emit(False, "Cortiq motoru hata ile sonlandı.")
+                self.inference_finished.emit(False, i18n.tr("logs.safety.cortiq_failed"))
         except Exception as e:
             self.inference_finished.emit(False, str(e))

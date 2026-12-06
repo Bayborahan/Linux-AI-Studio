@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import requests
 from PyQt6.QtCore import QObject, pyqtSignal
 from core.logger import get_logger
+from core.i18n import i18n
 
 logger = get_logger("api_gateway")
 
@@ -105,7 +106,7 @@ class APIGatewayServer(QObject):
                     if verify_bearer_token(self.headers.get("Authorization", ""), gateway.api_key):
                         return True
                     self._send_json(401, {"error": {"message": "Unauthorized: invalid API key"}})
-                    gateway.log_received.emit(f"[401] {self._client_ip()} {self.command} {self.path} -> Yetkisiz API anahtarı")
+                    gateway.log_received.emit(i18n.tr("logs.server.unauthorized", ip=self._client_ip(), method=self.command, path=self.path))
                     return False
 
                 def _send_json(self, code: int, payload: dict):
@@ -139,7 +140,8 @@ class APIGatewayServer(QObject):
                     if path in ("", "/health"):
                         running = gateway.llm_engine.is_running()
                         self._send_json(200, {"status": "ok", "model_loaded": running, "model": gateway.llm_engine.current_model_name if running else None})
-                        gateway.log_received.emit(f"[200] {ip} GET /health (model={'hazır' if running else 'yok'})")
+                        state_s = i18n.tr("logs.server.model_state_ready") if running else i18n.tr("logs.server.model_state_none")
+                        gateway.log_received.emit(i18n.tr("logs.server.health_ok", ip=ip, state=state_s))
                         return
 
                     if not self._check_auth():
@@ -155,7 +157,7 @@ class APIGatewayServer(QObject):
                             mid = gateway.llm_engine.current_model_name
                             data.append({"id": mid, "object": "model", "owned_by": "linux-ai-studio"})
                         self._send_json(200, {"object": "list", "data": data})
-                        gateway.log_received.emit(f"[200] {ip} GET /v1/models ({len(data)} aktif model)")
+                        gateway.log_received.emit(i18n.tr("logs.server.models_list", ip=ip, count=len(data)))
                         return
 
                     if path in ("/api/tags", "/tags"):
@@ -170,7 +172,7 @@ class APIGatewayServer(QObject):
                                 "details": {"format": "gguf", "family": "llama"}
                             })
                         self._send_json(200, {"models": models})
-                        gateway.log_received.emit(f"[200] {ip} GET /api/tags ({len(models)} model)")
+                        gateway.log_received.emit(i18n.tr("logs.server.tags_list", ip=ip, count=len(models)))
                         return
 
                     self._proxy_upstream("GET", b"")
@@ -188,7 +190,7 @@ class APIGatewayServer(QObject):
                         return
                     if content_len > gateway.max_body_bytes:
                         self._send_json(413, {"error": {"message": f"Payload too large (max {gateway.max_body_bytes} bytes)"}})
-                        gateway.log_received.emit(f"[413] {self._client_ip()} POST {self.path} -> Gövde boyutu sınırı aşıldı ({content_len} B)")
+                        gateway.log_received.emit(i18n.tr("logs.server.payload_too_large", ip=self._client_ip(), path=self.path, size=content_len))
                         return
                     body = self.rfile.read(content_len) if content_len > 0 else b""
                     path = urlparse(self.path).path.rstrip("/").lower()
@@ -209,7 +211,7 @@ class APIGatewayServer(QObject):
 
                 def _handle_ollama_post(self, path: str, body: bytes):
                     if not gateway.llm_engine.is_running():
-                        self._send_json(503, {"error": "Bellekte yüklü dil modeli yok."})
+                        self._send_json(503, {"error": i18n.tr("logs.server.no_model_err")})
                         return
                     try:
                         pl = json.loads(body.decode("utf-8")) if body else {}
@@ -277,18 +279,18 @@ class APIGatewayServer(QObject):
                     path = self.path
 
                     if not gateway.llm_engine.is_running():
-                        self._send_json(503, {"error": {"message": "Bellekte yüklü dil modeli yok. Modeller sekmesinden yükleyin."}})
-                        gateway.log_received.emit(f"[503] {ip} {method} {path} -> Model yüklü değil")
+                        self._send_json(503, {"error": {"message": i18n.tr("logs.server.no_model_err")}})
+                        gateway.log_received.emit(i18n.tr("logs.server.no_model_log", ip=ip, method=method, path=path))
                         return
 
                     backend_url = f"http://127.0.0.1:{gateway.llm_engine.internal_port}{path}"
                     fwd_headers = {"Content-Type": self.headers.get("Content-Type", "application/json")}
 
                     is_remote = ip not in ("127.0.0.1", "::1")
-                    client_label = f"{ip} (Ağ)" if is_remote else "Sohbet / Yerel"
+                    client_label = i18n.tr("logs.server.client_lan", ip=ip) if is_remote else i18n.tr("logs.server.client_local")
                     gateway.log_received.emit(f"[REQ] {client_label} -> {method} {path}")
                     if is_remote:
-                        gateway.llm_engine.update_metrics(client_status=f"{ip} işleniyor...")
+                        gateway.llm_engine.update_metrics(client_status=i18n.tr("logs.server.client_processing", ip=ip))
                         gateway.llm_engine.state_changed.emit("active")
 
                     try:
@@ -345,22 +347,22 @@ class APIGatewayServer(QObject):
                                     self.wfile.write(content)
                                     self.wfile.flush()
                                     if upstream.status_code >= 400:
-                                        gateway.log_received.emit(f"[HATA {upstream.status_code}] {content.decode('utf-8', errors='ignore')[:220]}")
+                                        gateway.log_received.emit(i18n.tr("logs.server.upstream_err", code=upstream.status_code, detail=content.decode("utf-8", errors="ignore")[:220]))
 
                                 dt = time.monotonic() - t0
                                 gateway.log_received.emit(f"[{upstream.status_code}] {client_label} {method} {path} ({dt:.2f}s)")
                     except (BrokenPipeError, ConnectionResetError):
-                        gateway.log_received.emit(f"[i] {client_label} bağlantıyı kapattı.")
+                        gateway.log_received.emit(i18n.tr("logs.server.client_closed", client=client_label))
                     except Exception as e:
                         logger.warning("API proxy hatası (%s %s): %s", method, path, e)
-                        gateway.log_received.emit(f"[HATA] {client_label} {method} {path} -> {e}")
+                        gateway.log_received.emit(i18n.tr("logs.server.proxy_err", client=client_label, method=method, path=path, err=e))
                         try:
                             self._send_json(502, {"error": {"message": str(e)}})
                         except Exception as send_err:
                             logger.debug("502 yanıtı gönderilemedi: %s", send_err)
                     finally:
                         if is_remote and gateway.llm_engine.is_running():
-                            gateway.llm_engine.update_metrics(client_status="İstek Bekleniyor...")
+                            gateway.llm_engine.update_metrics(client_status=i18n.tr("logs.llama.client_waiting"))
                             gateway.llm_engine.state_changed.emit("loaded")
 
             try:
@@ -372,12 +374,12 @@ class APIGatewayServer(QObject):
                 self._thread.start()
                 lan_ip = self.llm_engine.get_local_ip()
                 shown = f"{lan_ip}:{bound_port}" if self.expose_lan else f"127.0.0.1:{bound_port}"
-                self.log_received.emit(f"[✓] Hibrit API Sunucusu (OpenAI + Ollama) aktif -> http://{shown}/v1")
+                self.log_received.emit(i18n.tr("logs.server.gateway_active", addr=shown))
                 self.status_changed.emit(True, host, bound_port)
             except Exception as e:
                 logger.error("API Sunucusu %s:%s başlatılamadı: %s", host, self.port, e)
                 self._httpd = None
-                self.log_received.emit(f"[HATA] API Sunucusu {host}:{self.port} başlatılamadı: {e}")
+                self.log_received.emit(i18n.tr("logs.server.gateway_start_err", host=host, port=self.port, err=e))
                 self.status_changed.emit(False, host, self.port)
 
     def _stop_locked(self):

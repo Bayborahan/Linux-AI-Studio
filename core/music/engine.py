@@ -12,6 +12,7 @@ from core.engine_installer import get_engines_root
 from PyQt6.QtCore import QObject, pyqtSignal
 from core.config_manager import ConfigManager
 from core.hardware_detector import HardwareDetector
+from core.i18n import i18n
 from core.music.audio_utils import (
     WAVEFORM_BARS,
     get_music_output_dir,
@@ -129,10 +130,10 @@ class MusicEngineManager(
         engine_key = params.get("engine_type", "ace_step")
 
         if not model_path or not os.path.isfile(model_path):
-            self.preload_state_changed.emit(False, "Ön-yükleme için geçerli bir müzik modeli seçin.")
+            self.preload_state_changed.emit(False, i18n.tr("logs.music.preload_invalid"))
             return
 
-        self.log_received.emit(f"[⚡] Seçili quant dosyaları OS önbelleğine (mmap) ısıtılıyor: {Path(model_path).name}")
+        self.log_received.emit(i18n.tr("logs.music.preload_warming", name=Path(model_path).name))
         warmed_mb = 0.0
         for fp in (model_path, lm_path, codec_path):
             if fp and os.path.isfile(fp):
@@ -144,7 +145,7 @@ class MusicEngineManager(
                     warmed_mb += sz / (1024 * 1024)
                 except Exception:
                     pass
-        self.preload_state_changed.emit(True, f"✓ Paket bellekte hazır ({warmed_mb / 1024:.2f} GB ön-yüklendi • {engine_key.upper()})")
+        self.preload_state_changed.emit(True, i18n.tr("logs.music.preload_ready", gb=f"{warmed_mb / 1024:.2f}", engine=engine_key.upper()))
 
     @staticmethod
     def _resolve_device_arg(backend: str, gpu_key: str, fallback_gpu_key: str = "auto") -> str:
@@ -225,7 +226,7 @@ class MusicEngineManager(
 
     def _emit_track_record(self, dst_path: Path, params: dict, engine_key: str, active_backend: str, seed_now: int, steps: int, elapsed: float, idx: int, total_cnt: int, fallback_dur: float):
         peaks, real_dur = extract_waveform_and_duration(str(dst_path), num_bars=WAVEFORM_BARS)
-        title_seed = (params.get("prompt") or "").strip().split(",")[0][:42].strip() or f"{engine_key.upper()} Parça"
+        title_seed = (params.get("prompt") or "").strip().split(",")[0][:42].strip() or i18n.tr("logs.music.default_title", engine=engine_key.upper())
         self.track_generated.emit({
             "id": f"trk_{int(time.time() * 1000)}_{idx}",
             "title": f"{title_seed}" + (f" #{idx + 1}" if total_cnt > 1 else ""),
@@ -274,14 +275,14 @@ class MusicEngineManager(
                 if m_fr:
                     frac = min(1.0, int(m_fr.group(1)) / max(1.0, float(m_fr.group(2))))
                     cur_pct = max(cur_pct, int(12 + frac * 34))
-                    self.generation_progress.emit(cur_pct, f"MiniMax LM • Kare {m_fr.group(1)}/{m_fr.group(2)}")
+                    self.generation_progress.emit(cur_pct, i18n.tr("logs.music.prog_mm_frame", cur=m_fr.group(1), tot=m_fr.group(2)))
                     continue
                 if m_wn:
                     cw, tw = int(m_wn.group(1)), max(1, int(m_wn.group(2)))
                     if cw == 1:
                         self.stage_changed.emit(3, "MiniMax DiT")
                     cur_pct = max(cur_pct, int(48 + (cw / float(tw)) * 38))
-                    self.generation_progress.emit(cur_pct, f"MiniMax DiT • Pencere {cw}/{tw}")
+                    self.generation_progress.emit(cur_pct, i18n.tr("logs.music.prog_mm_win", cur=cw, tot=tw))
                     continue
 
             if tag == "yue-synth":
@@ -291,19 +292,19 @@ class MusicEngineManager(
                 if m_sc:
                     frac = min(1.0, int(m_sc.group(1)) / max(1.0, float(m_sc.group(2))))
                     cur_pct = max(cur_pct, int(12 + frac * 16))
-                    self.generation_progress.emit(cur_pct, f"Nota (Score) {m_sc.group(1)}/{m_sc.group(2)}")
+                    self.generation_progress.emit(cur_pct, i18n.tr("logs.music.prog_yue_score", cur=m_sc.group(1), tot=m_sc.group(2)))
                     continue
                 if m_sm:
                     frac = min(1.0, int(m_sm.group(1)) / max(1.0, float(m_sm.group(2))))
                     cur_pct = max(cur_pct, int(28 + frac * 28))
-                    self.generation_progress.emit(cur_pct, f"Semantik Kodlar {m_sm.group(1)}/{m_sm.group(2)}")
+                    self.generation_progress.emit(cur_pct, i18n.tr("logs.music.prog_yue_sem", cur=m_sm.group(1), tot=m_sm.group(2)))
                     continue
                 if m_nr:
                     cs, ts = int(m_nr.group(1)), max(1, int(m_nr.group(2)))
                     if cs == 1:
-                        self.stage_changed.emit(3, "DiT / NAR Sentez")
+                        self.stage_changed.emit(3, "DiT / NAR")
                     cur_pct = max(cur_pct, int(56 + (cs / float(ts)) * 34))
-                    self.generation_progress.emit(cur_pct, f"NAR Sentez • Adım {cs}/{ts}")
+                    self.generation_progress.emit(cur_pct, i18n.tr("logs.music.prog_nar_step", cur=cs, tot=ts))
                     continue
 
             if tag in ("heartmula", "mulacover"):
@@ -312,21 +313,21 @@ class MusicEngineManager(
                     try:
                         pct_u = int(12 + min(1.0, float(m_up.group(1))) * 20)
                         cur_pct = max(cur_pct, pct_u)
-                        self.generation_progress.emit(cur_pct, f"Ağırlıklar yükleniyor (%{int(float(m_up.group(1)) * 100)})")
+                        self.generation_progress.emit(cur_pct, i18n.tr("logs.music.prog_weights_pct", pct=int(float(m_up.group(1)) * 100)))
                         continue
                     except Exception:
                         pass
                 if "heartcodec.flow" in low:
-                    self.stage_changed.emit(4, "HeartCodec Ses")
+                    self.stage_changed.emit(4, "HeartCodec")
                     cur_pct = max(cur_pct, 80)
-                    self.generation_progress.emit(cur_pct, "HeartCodec ses dalgasını çözümlüyor...")
+                    self.generation_progress.emit(cur_pct, i18n.tr("logs.music.prog_heartcodec"))
                     continue
 
             if detect_vae and (not vae_notified) and any(k in low for k in ("vae", "decode", "decoding", "tile", "waveform", "writing wav", "writing mp3")):
                 vae_notified = True
                 cur_pct = max(cur_pct, 82)
-                self.stage_changed.emit(4, "VAE Ses Çözümleme")
-                self.generation_progress.emit(cur_pct, "VAE ses dalgasını çözümlüyor...")
+                self.stage_changed.emit(4, i18n.tr("logs.music.stage_vae"))
+                self.generation_progress.emit(cur_pct, i18n.tr("logs.music.prog_vae_decode"))
 
             m_pct = re.search(r"(\d{1,3}(?:\.\d+)?)\s*%", s)
             m_step = re.search(r"(?:step|iter|denoise|euler|generating)[^\d]{0,6}(\d+)\s*/\s*(\d+)", s, re.IGNORECASE)
@@ -336,8 +337,8 @@ class MusicEngineManager(
                 try:
                     frac = min(1.0, max(0.0, float(m_pct.group(1)) / 100.0))
                     cur_pct = max(cur_pct, min(97, int(base_pct + frac * span_pct)))
-                    lbl_now = "VAE Ses Çözümleme" if vae_notified else stage_lbl
-                    self.generation_progress.emit(cur_pct, f"{lbl_now} (%{int(frac * 100)})")
+                    lbl_now = i18n.tr("logs.music.stage_vae") if vae_notified else stage_lbl
+                    self.generation_progress.emit(cur_pct, f"{lbl_now} ({int(frac * 100)}%)")
                 except Exception:
                     pass
             elif m_step:
@@ -345,15 +346,15 @@ class MusicEngineManager(
                     cs, ts = int(m_step.group(1)), max(1, int(m_step.group(2)))
                     frac = min(1.0, cs / float(ts))
                     cur_pct = max(cur_pct, min(95, int(base_pct + frac * span_pct)))
-                    self.generation_progress.emit(cur_pct, f"{stage_lbl} • Adım {cs}/{ts}")
+                    self.generation_progress.emit(cur_pct, i18n.tr("logs.music.prog_step", stage=stage_lbl, cur=cs, tot=ts))
                 except Exception:
                     pass
             elif m_tok and tag == "ace-lm":
                 cur_pct = min(base_pct + span_pct - 2, cur_pct + 2)
-                self.generation_progress.emit(cur_pct, f"{stage_lbl} • {m_tok.group(1)} kod üretildi")
+                self.generation_progress.emit(cur_pct, i18n.tr("logs.music.prog_codes", stage=stage_lbl, count=m_tok.group(1)))
             elif any(k in low for k in ("loaded", "loading", "encoding", "text encoder")):
                 cur_pct = min(base_pct + max(5, span_pct // 5), cur_pct + 3)
-                self.generation_progress.emit(cur_pct, f"{stage_lbl} • Ağırlıklar yükleniyor...")
+                self.generation_progress.emit(cur_pct, i18n.tr("logs.music.prog_weights", stage=stage_lbl))
 
         rc = self.process.wait()
         self.process = None
@@ -377,14 +378,14 @@ class MusicEngineManager(
 
         bin_path, active_backend = self.resolve_binary(engine_key, preferred_backend=req_backend)
         if not bin_path.is_file():
-            msg = f"{engine_key} yerel müzik motoru kurulu değil ({bin_path}). Ayarlar -> Motor Yönetimi'nden kurun."
-            self.log_received.emit(f"[HATA] {msg}")
+            msg = i18n.tr("logs.music.engine_missing", engine=engine_key, path=bin_path)
+            self.log_received.emit(f"[!] {msg}")
             self.generation_finished.emit(False, msg)
             return
 
         if not model_path or not os.path.isfile(model_path):
-            msg = "Seçili müzik model dosyası bulunamadı. Sağdaki Model Paneli'nden bir model seçin."
-            self.log_received.emit(f"[HATA] {msg}")
+            msg = i18n.tr("logs.music.model_missing")
+            self.log_received.emit(f"[!] {msg}")
             self.generation_finished.emit(False, msg)
             return
 
@@ -401,8 +402,8 @@ class MusicEngineManager(
                 fn(bin_path, active_backend, params, t_start)
             except Exception as e:
                 self.process = None
-                self.log_received.emit(f"[HATA] {engine_key} boru hattı hatası: {e}")
-                self.generation_finished.emit(False, f"{engine_key} hatası: {e}")
+                self.log_received.emit(i18n.tr("logs.music.pipeline_err_log", engine=engine_key, err=e))
+                self.generation_finished.emit(False, i18n.tr("logs.music.pipeline_err", engine=engine_key, err=e))
             return
 
         if engine_key == "cortiq":
@@ -410,8 +411,8 @@ class MusicEngineManager(
                 self._run_cortiq_music_pipeline(bin_path, params, t_start)
             except Exception as e:
                 self.process = None
-                self.log_received.emit(f"[HATA] cortiq boru hattı hatası: {e}")
-                self.generation_finished.emit(False, f"cortiq hatası: {e}")
+                self.log_received.emit(i18n.tr("logs.music.pipeline_err_log", engine="cortiq", err=e))
+                self.generation_finished.emit(False, i18n.tr("logs.music.pipeline_err", engine="cortiq", err=e))
             return
 
         # Cortiq CMF yedeği
@@ -421,13 +422,13 @@ class MusicEngineManager(
         comp = compile_prompt_for_engine("cortiq", params)
         cmd = [str(bin_path), "run", model_path, "--prompt", comp["prompt"], "--output", out_wav]
         env = self._build_env_for_gpu(active_backend, params.get("dit_gpu", "auto"), bin_path.parent)
-        rc, lines = self._run_subprocess_stream(cmd, env, str(bin_path.parent), "cortiq", 10, 85, "Cortiq Sentez", detect_vae=True)
+        rc, lines = self._run_subprocess_stream(cmd, env, str(bin_path.parent), "cortiq", 10, 85, "Cortiq", detect_vae=True)
         if rc == 0 and os.path.isfile(out_wav):
             elapsed = round(time.monotonic() - t_start, 1)
             self._emit_track_record(Path(out_wav), params, "cortiq", active_backend, -1, 16, elapsed, 0, 1, 60)
-            self.stage_changed.emit(5, "Tamamlandı")
-            self.generation_progress.emit(100, f"✓ Parça üretildi ({elapsed:.1f} sn)")
-            self.generation_finished.emit(True, f"✓ Parça üretildi ({elapsed:.1f} sn).")
+            self.stage_changed.emit(5, i18n.tr("logs.music.stage_done"))
+            self.generation_progress.emit(100, i18n.tr("logs.music.done_progress_one", elapsed=f"{elapsed:.1f}"))
+            self.generation_finished.emit(True, i18n.tr("logs.music.done_finished_n", count=1, backend="CORTIQ", elapsed=f"{elapsed:.1f}"))
         else:
-            detail = " | ".join(lines[-2:]) if lines else f"çıkış kodu {rc}"
-            self.generation_finished.emit(False, f"Cortiq hatası (kod {rc}): {detail}")
+            detail = " | ".join(lines[-2:]) if lines else i18n.tr("logs.music.exit_code", code=rc)
+            self.generation_finished.emit(False, i18n.tr("logs.music.err_with_code", tool="Cortiq", code=rc, detail=detail))

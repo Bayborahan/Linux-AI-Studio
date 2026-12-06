@@ -97,10 +97,12 @@ class HFFileRow(QFrame):
         vram_gb, ram_gb = hw_budget
         size_gb = (f_info.get("size_bytes") or 0) / (1024 ** 3)
 
-        # Zaten yerel diskte indirilmiş mi?
-        t_dir = resolve_download_target_dir(category, repo_id, f_info.get("format", ""), quant_subdir=f_info.get("subdir") or "")
+        # Zaten yerel diskte indirilmiş mi? (salt-okunur kontrol — klasör OLUŞTURMA!)
+        t_dir = resolve_download_target_dir(
+            category, repo_id, f_info.get("format", ""), quant_subdir=f_info.get("subdir") or "", create=False
+        )
         parts = f_info.get("parts") or []
-        already_local = bool(parts) and all((t_dir / os.path.basename(p["rpath"])).is_file() for p in parts)
+        already_local = t_dir.is_dir() and bool(parts) and all((t_dir / os.path.basename(p["rpath"])).is_file() for p in parts)
 
         row = QHBoxLayout(self)
         row.setContentsMargins(8, 6, 8, 6)

@@ -16,6 +16,7 @@ import requests
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 from core.hardware_detector import HardwareDetector, read_drm_vram_used_gb
 from core.gguf_metadata import analyze_model_file, estimate_llm_memory
+from core.i18n import i18n
 
 ENGINE_PID_FILE = Path(os.path.expanduser("~/.config/linux_ai_studio/active_engine.pid"))
 
@@ -27,6 +28,25 @@ def _set_pdeathsig():
         libc.prctl(1, 9)
     except Exception:
         pass
+
+
+def diagnose_llama_error(log_lines: list) -> str:
+    """llama-server / cortiq çıkış günlüklerinden anlaşılır ve aksiyon alınabilir hata teşhisi üretir."""
+    blob = "\n".join(str(x) for x in (log_lines or []))
+    low = blob.lower()
+    m_pre = re.search(r"unknown pre-tokenizer type:\s*['\"]?([a-zA-Z0-9_\-\.]+)['\"]?", blob, re.IGNORECASE)
+    if m_pre:
+        tok = m_pre.group(1)
+        return i18n.tr("logs.llama.unknown_pretokenizer", tok=tok)
+    m_arch = re.search(r"unknown model architecture:\s*['\"]?([a-zA-Z0-9_\-\.]+)['\"]?", blob, re.IGNORECASE)
+    if m_arch:
+        arch = m_arch.group(1)
+        return i18n.tr("logs.llama.unknown_arch", arch=arch)
+    if any(k in low for k in ("missing split", "failed to open", "no such file")) and "of-" in low:
+        return i18n.tr("logs.llama.missing_split")
+    if any(k in low for k in ("out of memory", "vk_error_out_of_device_memory", "failed to allocate", "cuda_error_out_of_memory")):
+        return i18n.tr("logs.llama.oom")
+    return ""
 
 
 class SlotsTelemetryPoller(QThread):
@@ -169,7 +189,7 @@ class LlamaEngineManager(QObject):
             "tokens": 0,
             "ctx_used": 0,
             "ctx_total": 0,
-            "client_status": "İstek Bekleniyor...",
+            "client_status": i18n.tr("logs.llama.client_waiting"),
             "model_name": "",
             "backend": "",
             "phase": "idle"
@@ -218,7 +238,7 @@ class LlamaEngineManager(QObject):
             raise res_box["err"]
         proc = res_box.get("proc")
         if proc is None:
-            raise RuntimeError("Süreç başlatılamadı (spawner zaman aşımı).")
+            raise RuntimeError(i18n.tr("logs.llama.spawner_timeout"))
         try:
             ENGINE_PID_FILE.parent.mkdir(parents=True, exist_ok=True)
             ENGINE_PID_FILE.write_text(str(proc.pid), encoding="utf-8")
@@ -390,7 +410,7 @@ class LlamaEngineManager(QObject):
                     speed_tps=round(pp, 1) if pp > 0 else self._metrics.get("speed_tps", 0.0),
                     ctx_used=n_past,
                     ctx_total=n_ctx,
-                    client_status=f"Prompt okunuyor (%{info.get('prompt_pct', 0)})..."
+                    client_status=i18n.tr("logs.llama.client_prompt", pct=info.get("prompt_pct", 0))
                 )
             else:
                 self.update_metrics(
@@ -400,23 +420,23 @@ class LlamaEngineManager(QObject):
                     speed_tps=round(tg, 1) if tg > 0 else self._metrics.get("speed_tps", 0.0),
                     ctx_used=n_past,
                     ctx_total=n_ctx,
-                    client_status="Yanıt üretiliyor..."
+                    client_status=i18n.tr("logs.llama.client_eval")
                 )
             if info.get("is_tool_call"):
                 self.set_tool_active(True, "tool")
         else:
             if self._metrics.get("phase") != "idle":
-                self.update_metrics(phase="idle", ctx_used=n_past, ctx_total=n_ctx, client_status="İstek Bekleniyor...")
+                self.update_metrics(phase="idle", ctx_used=n_past, ctx_total=n_ctx, client_status=i18n.tr("logs.llama.client_waiting"))
 
     def _mark_model_ready(self, backend_code: str, target_gb: float, enable_slots: bool = True):
         self._is_loading = False
         self._is_loaded = True
-        self._emit_load_progress(100, f"✓ Hazır ({target_gb:.2f} GB)")
+        self._emit_load_progress(100, i18n.tr("logs.llama.ready_badge", gb=f"{target_gb:.2f}"))
         self.slots_poller.set_active(enable_slots)
-        msg = f"Model bellekte hazır ({backend_code.upper()}): {self.current_model_name}"
+        msg = i18n.tr("logs.llama.model_ready", backend=backend_code.upper(), model=self.current_model_name)
         self.server_log.emit(f"[✓] {msg}")
         self.update_metrics(
-            client_status="İstek Bekleniyor...",
+            client_status=i18n.tr("logs.llama.client_waiting"),
             model_name=self.current_model_name,
             ctx_total=self.ctx_size,
             backend=backend_code.upper(),
@@ -428,8 +448,8 @@ class LlamaEngineManager(QObject):
     def _start_cmf_model(self, model_path: str, cfg: dict, hw_profile: dict, meta: dict) -> bool:
         cortiq_bin = self.get_cortiq_binary()
         if not (cortiq_bin.is_file() and os.access(cortiq_bin, os.X_OK)):
-            msg = "Cortiq motoru kurulu değil! Ayarlar -> Motor Yönetimi'nden Cortiq CMF Runtime'ı kurun."
-            self.server_log.emit(f"[HATA] {msg}")
+            msg = i18n.tr("logs.llama.cortiq_missing")
+            self.server_log.emit(f"[!] {msg}")
             self.server_ready.emit(False, msg)
             self.state_changed.emit("idle")
             return False
@@ -485,13 +505,13 @@ class LlamaEngineManager(QObject):
         vram_start_map = {g["index"]: read_drm_vram_used_gb(g["drm_card"], is_igpu=g["is_igpu"]) for g in all_gpus}
 
         self.state_changed.emit("loading")
-        self._emit_load_progress(8, f"Cortiq CMF açılıyor ({target_gb:.1f} GB mmap)...")
+        self._emit_load_progress(8, i18n.tr("logs.llama.cmf_opening", gb=f"{target_gb:.1f}"))
         self.update_metrics(
             speed_tps=0.0, prompt_pct=0, tokens=0, ctx_used=0, ctx_total=self.ctx_size,
-            client_status="Cortiq CMF belleğe eşleniyor...",
+            client_status=i18n.tr("logs.llama.client_cmf_mapping"),
             model_name=self.current_model_name, backend=self.current_backend.upper(), phase="loading"
         )
-        self.server_log.emit(f"[+] Cortiq CMF yükleniyor ({req_backend.upper()} • {primary['name']}): {self.current_model_name}")
+        self.server_log.emit(i18n.tr("logs.llama.cmf_loading", backend=req_backend.upper(), gpu=primary["name"], model=self.current_model_name))
         self.server_log.emit(f"    Env: CMF_GPU={env.get('CMF_GPU')} WGPU_BACKEND={env.get('WGPU_BACKEND', '-')} CMF_GPU_ADAPTER={env.get('CMF_GPU_ADAPTER', '-')} CMF_GPU_VRAM_MB={env.get('CMF_GPU_VRAM_MB', 'auto')} CMF_MAX_SEQ={env.get('CMF_MAX_SEQ')}")
         self.server_log.emit(f"$ {' '.join(cmd)}")
 
@@ -499,7 +519,7 @@ class LlamaEngineManager(QObject):
             self.process = self._spawn_managed_process(cmd, env, str(cortiq_bin.parent))
         except Exception as e:
             self._is_loading = False
-            self.server_log.emit(f"[HATA] cortiq serve başlatılamadı: {e}")
+            self.server_log.emit(i18n.tr("logs.llama.cmf_spawn_err", err=e))
             self.server_ready.emit(False, str(e))
             self.state_changed.emit("idle")
             return False
@@ -521,11 +541,11 @@ class LlamaEngineManager(QObject):
             if self.process is None or self.process.poll() is not None:
                 self._is_loading = False
                 code = self.process.returncode if self.process else -1
-                msg = f"cortiq serve başlatılırken sonlandı (kod: {code}). Ayrıntılar Sunucu Konsolu'nda."
-                self.server_log.emit(f"[HATA] {msg}")
+                msg = i18n.tr("logs.llama.cmf_exited", code=code)
+                self.server_log.emit(f"[!] {msg}")
                 self.server_ready.emit(False, msg)
                 self.state_changed.emit("idle")
-                self.update_metrics(client_status="Hata oluştu", model_name="", ctx_total=0, phase="idle")
+                self.update_metrics(client_status=i18n.tr("logs.llama.client_error"), model_name="", ctx_total=0, phase="idle")
                 return False
 
             try:
@@ -537,7 +557,7 @@ class LlamaEngineManager(QObject):
                 )
                 used_now = max(rss_gb, vram_delta_gb)
                 pct = min(88, max(12, int(12 + min(tick, 75))))
-                self._emit_load_progress(pct, f"{glyphs[tick % 4]} CMF hazırlanıyor ({used_now:.1f} GB bellek)...")
+                self._emit_load_progress(pct, i18n.tr("logs.llama.cmf_preparing", glyph=glyphs[tick % 4], gb=f"{used_now:.1f}"))
             except Exception:
                 pass
 
@@ -555,7 +575,7 @@ class LlamaEngineManager(QObject):
 
             time.sleep(0.3)
 
-        msg = "Cortiq CMF yükleme 10 dakikalık zaman aşımını geçti."
+        msg = i18n.tr("logs.llama.cmf_timeout")
         self.server_log.emit(f"[!] {msg}")
         self.stop_server()
         self.server_ready.emit(False, msg)
@@ -567,8 +587,8 @@ class LlamaEngineManager(QObject):
 
         if model_path and model_path.lower().endswith(".cmf"):
             if not os.path.isfile(model_path):
-                msg = f"CMF model dosyası bulunamadı: {model_path}"
-                self.server_log.emit(f"[HATA] {msg}")
+                msg = i18n.tr("logs.llama.cmf_not_found", path=model_path)
+                self.server_log.emit(f"[!] {msg}")
                 self.server_ready.emit(False, msg)
                 self.state_changed.emit("idle")
                 return False
@@ -578,15 +598,15 @@ class LlamaEngineManager(QObject):
 
         available = self.get_available_backends()
         if not available:
-            msg = "Kurulu llama.cpp motoru bulunamadı! Ayarlar -> Motor Yönetimi'nden kurun."
-            self.server_log.emit(f"[HATA] {msg}")
+            msg = i18n.tr("logs.llama.llama_missing")
+            self.server_log.emit(f"[!] {msg}")
             self.server_ready.emit(False, msg)
             self.state_changed.emit("idle")
             return False
 
         if not model_path or not os.path.isfile(model_path):
-            msg = f"Model dosyası bulunamadı: {model_path}"
-            self.server_log.emit(f"[HATA] {msg}")
+            msg = i18n.tr("logs.llama.model_not_found", path=model_path)
+            self.server_log.emit(f"[!] {msg}")
             self.server_ready.emit(False, msg)
             self.state_changed.emit("idle")
             return False
@@ -830,25 +850,25 @@ class LlamaEngineManager(QObject):
         vram_start_map = {g["index"]: read_drm_vram_used_gb(g["drm_card"], is_igpu=g["is_igpu"]) for g in all_gpus}
 
         self.state_changed.emit("loading")
-        self._emit_load_progress(5, f"Model okunuyor: 0.00 / {target_gb:.2f} GB")
+        self._emit_load_progress(5, i18n.tr("logs.llama.model_reading", gb=f"{target_gb:.2f}"))
         self.update_metrics(
             speed_tps=0.0, prompt_pct=0, tokens=0, ctx_used=0, ctx_total=self.ctx_size,
-            client_status="Model belleğe yükleniyor...",
+            client_status=i18n.tr("logs.llama.client_loading"),
             model_name=self.current_model_name, backend=b.upper(), phase="loading"
         )
         if est.get("spillover_active"):
+            kv_note = i18n.tr("logs.llama.ram_spillover_kv") if auto_kv_ram else ""
             self.server_log.emit(
-                f"[RAM Taşma] VRAM aşımı önlendi -> GPU Katmanı: {gpu_layers}/{est['total_layers']}"
-                + (" + KV Cache RAM'de (-nkvo)" if auto_kv_ram else "")
+                i18n.tr("logs.llama.ram_spillover", gpu_layers=gpu_layers, total_layers=est["total_layers"], kv_note=kv_note)
             )
-        self.server_log.emit(f"[+] Model yükleniyor ({b.upper()} • {hw_profile['resolved']['primary']['name']}): {self.current_model_name}")
+        self.server_log.emit(i18n.tr("logs.llama.model_loading", backend=b.upper(), gpu=hw_profile["resolved"]["primary"]["name"], model=self.current_model_name))
         self.server_log.emit(f"$ {' '.join(cmd)}")
 
         try:
             self.process = self._spawn_managed_process(cmd, env, str(backend_dir))
         except Exception as e:
             self._is_loading = False
-            self.server_log.emit(f"[HATA] llama-server başlatılamadı: {e}")
+            self.server_log.emit(i18n.tr("logs.llama.llama_spawn_err", err=e))
             self.server_ready.emit(False, str(e))
             self.state_changed.emit("idle")
             return False
@@ -873,11 +893,11 @@ class LlamaEngineManager(QObject):
             if self.process is None or self.process.poll() is not None:
                 self._is_loading = False
                 code = self.process.returncode if self.process else -1
-                msg = f"Model yüklenirken motor sonlandı (kod: {code}). Ayrıntılar Sunucu Konsolu'nda."
-                self.server_log.emit(f"[HATA] {msg}")
+                msg = i18n.tr("logs.llama.load_exited", code=code)
+                self.server_log.emit(f"[!] {msg}")
                 self.server_ready.emit(False, msg)
                 self.state_changed.emit("idle")
-                self.update_metrics(client_status="Hata oluştu", model_name="", ctx_total=0, phase="idle")
+                self.update_metrics(client_status=i18n.tr("logs.llama.client_error"), model_name="", ctx_total=0, phase="idle")
                 return False
 
             try:
@@ -924,13 +944,14 @@ class LlamaEngineManager(QObject):
 
             time.sleep(0.25)
 
-        msg = "Model yükleme 10 dakikalık zaman aşımını geçti, süreç temizleniyor."
+        msg = i18n.tr("logs.llama.load_timeout")
         self.server_log.emit(f"[!] {msg}")
         self.stop_server()
         self.server_ready.emit(False, msg)
         return False
 
     def _read_process_logs(self, proc: subprocess.Popen):
+        recent_lines = []
         try:
             if not proc.stdout:
                 return
@@ -938,16 +959,19 @@ class LlamaEngineManager(QObject):
                 line = raw_line.rstrip("\r\n")
                 if not line:
                     continue
+                recent_lines.append(line)
+                if len(recent_lines) > 60:
+                    recent_lines.pop(0)
                 tag_p = "cortiq" if self.current_backend.startswith("cortiq") else "llama"
                 self.server_log.emit(f"[{tag_p}] {line}")
                 low = line.lower()
                 if self._is_loading:
                     if "initializing, n_slots" in low or "n_ctx_slot" in low or "kv self size" in low:
-                        self._emit_load_progress(92, "Bağlam (KV Cache) ayrılıyor...")
+                        self._emit_load_progress(92, i18n.tr("logs.llama.stage_kv_alloc"))
                     elif "loaded multimodal model" in low or "mmproj" in low:
-                        self._emit_load_progress(90, "Multimodal (Vision) adaptörü bağlandı...")
+                        self._emit_load_progress(90, i18n.tr("logs.llama.stage_mmproj"))
                     elif any(k in low for k in ("listening on", "listening at", "server is listening", "starting the main loop", "127.0.0.1:18080")):
-                        self._emit_load_progress(98, "API bağlantısı açılıyor...")
+                        self._emit_load_progress(98, i18n.tr("logs.llama.stage_api_open"))
                         self._log_ready_at = time.monotonic()
                         self._log_ready_event.set()
                 if any(t in low for t in ("tool_calls", "<tool_call>", "function_call")):
@@ -969,14 +993,18 @@ class LlamaEngineManager(QObject):
                 sig_info = ""
                 if isinstance(ret_code, int) and ret_code < 0:
                     try:
-                        sig_info = f" / Sinyal: {signal.Signals(-ret_code).name}"
+                        sig_info = i18n.tr("logs.llama.signal_suffix", sig=signal.Signals(-ret_code).name)
                     except Exception:
                         pass
                 eng_lbl = "cortiq" if self.current_backend.startswith("cortiq") else "llama-server"
-                self.server_log.emit(f"[HATA] {eng_lbl} süreci beklenmedik şekilde sonlandı (çıkış kodu: {ret_code}{sig_info}).")
+                diag = diagnose_llama_error(recent_lines)
+                if diag:
+                    self.server_log.emit(i18n.tr("logs.llama.diag_prefix", diag=diag))
+                self.server_log.emit(i18n.tr("logs.llama.proc_unexpected_exit", engine=eng_lbl, code=ret_code, sig=sig_info))
                 self.state_changed.emit("idle")
-                self.update_metrics(client_status="Model Boşta", model_name="", speed_tps=0.0, prompt_pct=0, ctx_used=0, ctx_total=0, phase="idle")
-                self.server_stopped.emit(f"Model süreci sonlandı (kod: {ret_code}{sig_info}).")
+                self.update_metrics(client_status=i18n.tr("logs.llama.client_idle"), model_name="", speed_tps=0.0, prompt_pct=0, ctx_used=0, ctx_total=0, phase="idle")
+                stop_msg = diag or i18n.tr("logs.llama.proc_stopped_code", code=ret_code, sig=sig_info)
+                self.server_stopped.emit(stop_msg)
 
     def stop_server(self):
         self._stopping = True
@@ -984,7 +1012,7 @@ class LlamaEngineManager(QObject):
         self._log_ready_event.clear()
         self.slots_poller.set_active(False)
         if self.process and self.process.poll() is None:
-            self.server_log.emit("[-] Yüklü model bellekten boşaltılıyor...")
+            self.server_log.emit(i18n.tr("logs.llama.unloading"))
             try:
                 os.killpg(os.getpgid(self.process.pid), signal.SIGTERM)
                 self.process.wait(timeout=3)
@@ -1009,10 +1037,11 @@ class LlamaEngineManager(QObject):
         self.state_changed.emit("idle")
         self.update_metrics(
             speed_tps=0.0, prompt_pct=0, tokens=0, ctx_used=0, ctx_total=0,
-            client_status="İstek Bekleniyor...", model_name="", backend="", phase="idle"
+            client_status=i18n.tr("logs.llama.client_waiting"), model_name="", backend="", phase="idle"
         )
-        self.server_log.emit("[-] Model bellekten boşaltıldı.")
-        self.server_stopped.emit("Model bellekten boşaltıldı.")
+        unloaded_msg = i18n.tr("logs.llama.unloaded")
+        self.server_log.emit(f"[-] {unloaded_msg}")
+        self.server_stopped.emit(unloaded_msg)
 
     @classmethod
     def drop_system_caches(cls, sudo_password: str) -> tuple:
@@ -1031,11 +1060,17 @@ class LlamaEngineManager(QObject):
             )
             _, err = proc.communicate(input=sudo_password + "\n", timeout=15)
             if proc.returncode != 0:
-                return False, f"Yetki veya komut hatası: {err.strip() or 'Parola hatalı olabilir.'}"
+                return False, i18n.tr("logs.llama.drop_auth_err", err=err.strip() or i18n.tr("logs.llama.drop_bad_pwd"))
             time.sleep(0.35)
             after_used = psutil.virtual_memory().used / (1024 ** 3)
             freed_gb = max(0.0, before_used - after_used)
-            orphan_note = f" ({killed} yetim model süreci sonlandırıldı)" if killed > 0 else ""
-            return True, f"RAM temizlendi{orphan_note}: {before_used:.1f} GB -> {after_used:.1f} GB (+{freed_gb:.2f} GB kazanıldı)."
+            orphan_note = i18n.tr("logs.llama.drop_orphans", count=killed) if killed > 0 else ""
+            return True, i18n.tr(
+                "logs.llama.drop_ok",
+                orphans=orphan_note,
+                before=f"{before_used:.1f}",
+                after=f"{after_used:.1f}",
+                freed=f"{freed_gb:.2f}",
+            )
         except Exception as e:
             return False, str(e)

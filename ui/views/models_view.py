@@ -421,18 +421,54 @@ class ModelsView(QWidget):
 
     @staticmethod
     def _collect_split_siblings(file_path: Path) -> list:
-        """Bir GGUF/CMF parçalı (split) modelinin tüm -00001-of-0000N parçalarını toplar."""
-        m = re.search(r"-(\d{5})-of-(\d{5})(\.[^.]+)$", file_path.name, re.IGNORECASE)
+        """Bir GGUF/CMF/SafeTensors parçalı (split) modelinin tüm -00001-of-0000N parçalarını toplar."""
+        m = re.search(r"-(\d{4,5})-of-(\d{4,5})(\.[^.]+)$", file_path.name, re.IGNORECASE)
         if not m or not file_path.parent.is_dir():
             return [file_path]
         prefix = file_path.name[:m.start()]
         ext = m.group(3).lower()
+        pat = re.compile(r"^(.*)-(\d{4,5})-of-(\d{4,5})" + re.escape(ext) + r"$", re.IGNORECASE)
         siblings = []
         for f in sorted(file_path.parent.iterdir()):
-            if f.is_file() and f.name.startswith(prefix) and f.name.lower().endswith(ext):
-                if re.search(r"-\d{5}-of-\d{5}" + re.escape(ext) + r"$", f.name, re.IGNORECASE):
-                    siblings.append(f)
+            if not f.is_file():
+                continue
+            m2 = pat.match(f.name)
+            if m2 and m2.group(1) == prefix:
+                siblings.append(f)
         return siblings or [file_path]
+
+    @staticmethod
+    def _find_other_models_in_dir(folder: Path, exclude_files: list) -> list:
+        """
+        Verilen klasörde (ve alt klasörlerinde) seçili model/quant dışında başka ağırlık dosyaları
+        (.gguf, .cmf, .safetensors, .onnx vb.) olup olmadığını denetler.
+        Diğer quantların yanlışlıkla klasörle birlikte silinmesini engeller.
+        """
+        if not folder or not folder.is_dir():
+            return []
+        excl = set()
+        for ef in (exclude_files or []):
+            try:
+                excl.add(Path(ef).resolve())
+            except Exception:
+                excl.add(Path(ef))
+        weight_exts = (".gguf", ".cmf", ".safetensors", ".onnx", ".pt", ".pth", ".bin")
+        others = []
+        for root, _dirs, files in os.walk(folder):
+            for fn in files:
+                low = fn.lower()
+                if "mmproj" in low:
+                    continue
+                if not low.endswith(weight_exts):
+                    continue
+                fp = Path(root) / fn
+                try:
+                    rp = fp.resolve()
+                except Exception:
+                    rp = fp
+                if rp not in excl:
+                    others.append(fp)
+        return others
 
     def _cleanup_empty_parents(self, start_dir: Path):
         """Model klasörü silindikten sonra boş kalan yayıncı alt klasörünü (kök dizine dokunmadan) temizler."""
@@ -459,10 +495,15 @@ class ModelsView(QWidget):
         is_single_root = bool(model_info.get("is_single_root_file"))
 
         folder_cand = Path(model_info.get("folder_path") or file_path.parent)
-        can_delete_folder = (not is_single_root) and self._is_safe_deletable_dir(folder_cand)
-
         # Klasör ve tekil dosya (split dahil) boyut hesapları
         split_files = self._collect_split_siblings(file_path) if file_path.is_file() else []
+        other_models = self._find_other_models_in_dir(folder_cand, split_files) if (not is_bundle) else []
+        # Aynı klasörde başka quantlar/modeller varsa klasörü topluca silmeyi KESİNLİKLE engelle!
+        can_delete_folder = (
+            (not is_single_root)
+            and (not other_models)
+            and self._is_safe_deletable_dir(folder_cand)
+        )
         file_bytes = sum((f.stat().st_size if f.exists() else 0) for f in split_files)
         dir_count, dir_bytes = self._calc_path_stats(folder_cand) if can_delete_folder else (0, 0)
 
@@ -534,18 +575,28 @@ class ModelsView(QWidget):
             btn_cancel = box.addButton(i18n.pick("İptal", "Cancel"), QMessageBox.ButtonRole.RejectRole)
             box.setDefaultButton(btn_cancel)
         else:
-            # Kök dizinde tek başına duran dosya -> yalnızca dosyayı sil, kök dizine dokunma
+            # Kök dizinde veya başka quantlarla paylaşılan klasörde -> yalnızca seçili quantı sil, diğerlerini koru!
+            shared_note_tr = (
+                f"<span style='color:#38bdf8;'>(Bu klasörde {len(other_models)} başka quant/model dosyası var — yalnızca bu quant silinir, diğerleri korunur.)</span>"
+                if other_models
+                else "<span style='color:#94a3b8;'>(Ana model klasörü korunur.)</span>"
+            )
+            shared_note_en = (
+                f"<span style='color:#38bdf8;'>(This folder contains {len(other_models)} other quant/model file(s) — only this quant will be deleted; siblings are preserved.)</span>"
+                if other_models
+                else "<span style='color:#94a3b8;'>(Root model directory is protected.)</span>"
+            )
             msg_tr = (
                 f"<b>{model_name}</b> kalıcı olarak diskten silinecek (Çöp Kutusu'na gitmez).<br><br>"
                 f"<b>Dosya:</b> <code>{file_path}</code><br>"
                 f"<b>Boyut:</b> {self._fmt_bytes(file_bytes)} ({len(split_files) or 1} dosya)<br>"
-                f"<span style='color:#94a3b8;'>(Ana model klasörü korunur.)</span>"
+                f"{shared_note_tr}"
             )
             msg_en = (
                 f"<b>{model_name}</b> will be permanently deleted from disk (bypasses Trash).<br><br>"
                 f"<b>File:</b> <code>{file_path}</code><br>"
                 f"<b>Size:</b> {self._fmt_bytes(file_bytes)} ({len(split_files) or 1} file(s))<br>"
-                f"<span style='color:#94a3b8;'>(Root model directory is protected.)</span>"
+                f"{shared_note_en}"
             )
             if warn_active:
                 msg_tr += f"<br><span style='color:#f59e0b;'>{warn_active}</span>"

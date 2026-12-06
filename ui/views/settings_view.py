@@ -551,28 +551,28 @@ class SettingsView(QWidget):
 
     def _check_versions(self):
         self.check_all_btn.setEnabled(False)
-        self.engine_log.append("[+] GitHub API kontrol ediliyor...")
+        self.engine_log.append(i18n.tr("logs.installer.ui_checking_api"))
         threading.Thread(target=self.engine_updater.fetch_all_versions, daemon=True).start()
 
     def _install_core_all(self):
         self.install_core_btn.setEnabled(False)
-        self.engine_log.append("[+] Temel motorlar (llama.cpp + sd.cpp + Cortiq) kuruluyor...")
+        self.engine_log.append(i18n.tr("logs.installer.ui_installing_core"))
         threading.Thread(target=self.engine_updater.install_core_engines, daemon=True).start()
 
     def _install_video_all(self):
         self.install_video_btn.setEnabled(False)
-        self.engine_log.append("[+] Video motorları (sd_video + ltx_cpp) kuruluyor...")
+        self.engine_log.append(i18n.tr("logs.installer.ui_installing_video"))
         threading.Thread(target=self.engine_updater.install_video_engines, daemon=True).start()
 
     def _install_music_all(self):
         self.install_music_btn.setEnabled(False)
-        self.engine_log.append("[+] Müzik motorları (ACE-Step, YuE2, LeVo2, HeartMuLa, MiniMax 3) kuruluyor...")
+        self.engine_log.append(i18n.tr("logs.installer.ui_installing_music"))
         threading.Thread(target=self.engine_updater.install_music_engines, daemon=True).start()
 
     def _update_engine_requested(self, eng_id: str):
         if eng_id in self.engine_cards:
             self.engine_cards[eng_id].action_btn.setEnabled(False)
-        self.engine_log.append(f"[+] Başlatıldı: {eng_id}")
+        self.engine_log.append(i18n.tr("logs.installer.ui_started", eng_id=eng_id))
         threading.Thread(target=self.engine_updater.update_single_engine, args=(eng_id,), daemon=True).start()
 
     @pyqtSlot(dict)
@@ -584,7 +584,7 @@ class SettingsView(QWidget):
         for eng_id, vinfo in data.items():
             if eng_id in self.engine_cards:
                 self.engine_cards[eng_id].set_versions(vinfo)
-        self.engine_log.append("[✓] Sürüm denetimi tamamlandı.")
+        self.engine_log.append(i18n.tr("logs.installer.ui_check_done"))
 
     @pyqtSlot(str, str)
     def _on_update_progress(self, eng_id: str, msg: str):
@@ -592,7 +592,7 @@ class SettingsView(QWidget):
 
     @pyqtSlot(str, bool, str)
     def _on_update_finished(self, eng_id: str, success: bool, msg: str):
-        self.engine_log.append(f"{'[✓]' if success else '[!]'} {msg}")
+        self.engine_log.append(translate_log_text(f"{'[✓]' if success else '[!]'} {msg}"))
         threading.Thread(target=self.engine_updater.fetch_all_versions, daemon=True).start()
 
     def _create_paths_tab(self) -> QWidget:

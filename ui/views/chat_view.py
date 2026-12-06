@@ -656,7 +656,7 @@ class ChatView(QWidget):
         cs_l.setContentsMargins(8, 4, 8, 4)
         cs_l.setSpacing(6)
         self.chat_search_input = QLineEdit()
-        self.chat_search_input.setPlaceholderText("Bu sohbette ara (Enter: Sonraki • Esc: Kapat)...")
+        self.chat_search_input.setPlaceholderText(i18n.tr("chat.search_placeholder", "Sohbette ara (Ctrl+F)..."))
         self.chat_search_input.textChanged.connect(self._run_chat_search)
         self.chat_search_input.returnPressed.connect(lambda: self._step_chat_search(1))
         self.chat_search_count_lbl = QLabel("0/0")
@@ -724,7 +724,7 @@ class ChatView(QWidget):
         self.screen_btn.setIcon(load_svg_icon("photo.svg", "#38bdf8", 18))
         self.screen_btn.setIconSize(QSize(18, 18))
         self.screen_btn.setFixedSize(40, 68)
-        self.screen_btn.setToolTip("Masaüstü Ekran Görüntüsü Yakala → Vision LLM'e Ekle")
+        self.screen_btn.setToolTip(i18n.tr("chat.screen_capture_tip", "Masaüstü Ekran Görüntüsü Yakala → Vision LLM'e Ekle"))
         self.screen_btn.clicked.connect(self._capture_screen_to_chat)
 
         self.input_field = ChatInputEdit()
@@ -866,8 +866,8 @@ class ChatView(QWidget):
         else:
             QMessageBox.information(
                 self,
-                "Ekran Görüntüsü Alınamadı",
-                "Wayland oturumunda ekran yakalama için 'grim', 'gnome-screenshot' veya 'spectacle' araçlarından birinin kurulu olması gerekir."
+                i18n.tr("chat.screen_capture_err_title", "Ekran Görüntüsü Alınamadı"),
+                i18n.tr("chat.screen_capture_err_msg", "Masaüstü ekran görüntüsü alınamadı (grim / gnome-screenshot / scrot / Qt)."),
             )
 
     def _open_chat_search(self):
@@ -1115,6 +1115,10 @@ class ChatView(QWidget):
         self.b_rd.setText(i18n.tr("chat.add_folder", "Klasör"))
         self.b_rc.setText(i18n.tr("chat.clear", "Temizle"))
         self.export_btn.setText(i18n.tr("chat.export_md", "Sohbeti .md Dışa Aktar"))
+        if hasattr(self, "chat_search_input"):
+            self.chat_search_input.setPlaceholderText(i18n.tr("chat.search_placeholder", "Sohbette ara (Ctrl+F)..."))
+        if hasattr(self, "screen_btn"):
+            self.screen_btn.setToolTip(i18n.tr("chat.screen_capture_tip", "Masaüstü Ekran Görüntüsü Yakala → Vision LLM'e Ekle"))
         st_now = "loaded" if self.llm_engine.is_running() else ("loading" if self.llm_engine.is_loading() else "idle")
         self._on_engine_state(st_now)
 

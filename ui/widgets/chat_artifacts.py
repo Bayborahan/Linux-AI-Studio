@@ -1135,7 +1135,7 @@ class InlineMermaidCard(QFrame):
 
     def _toggle_code(self, checked: bool):
         self.code_edit.setVisible(checked)
-        self.code_toggle_btn.setText("Kodu Gizle" if checked else "Kodu Düzenle")
+        self.code_toggle_btn.setText(i18n.tr("chat.btn_hide_code", "Kodu Gizle") if checked else i18n.tr("chat.btn_edit_code", "Kodu Düzenle"))
 
     def _on_code_edited(self):
         self.mermaid_code = self.code_edit.toPlainText().strip()
@@ -1162,7 +1162,7 @@ class InlineMermaidCard(QFrame):
         self.preview_lbl.setPixmap(QPixmap.fromImage(img))
 
     def _save_svg(self):
-        fp, _ = QFileDialog.getSaveFileName(self, "Diyagramı Kaydet", os.path.expanduser("~/diyagram.svg"), "SVG (*.svg);;PNG (*.png)")
+        fp, _ = QFileDialog.getSaveFileName(self, i18n.pick("Diyagramı Kaydet", "Save Diagram"), os.path.expanduser("~/diagram.svg"), "SVG (*.svg);;PNG (*.png)")
         if not fp:
             return
         if fp.lower().endswith(".png"):
@@ -1174,8 +1174,8 @@ class InlineMermaidCard(QFrame):
 
     def _copy(self):
         QApplication.clipboard().setText(self.mermaid_code)
-        self.copy_btn.setText("Kopyalandı ✓")
-        QTimer.singleShot(1400, lambda: self.copy_btn.setText("Kopyala"))
+        self.copy_btn.setText(i18n.tr("chat.btn_copied", "Kopyalandı ✓"))
+        QTimer.singleShot(1400, lambda: self.copy_btn.setText(i18n.tr("chat.btn_copy", "Kopyala")))
 
 
 class InlineTableCard(QFrame):
@@ -1196,24 +1196,29 @@ class InlineTableCard(QFrame):
 
         hdr = QHBoxLayout()
         hdr.setSpacing(6)
-        b_lbl = QLabel(f"📋 TABLO ({len(self.rows)} satır × {len(self.headers)} sütun)")
+        b_lbl = QLabel(
+            i18n.pick(
+                f"📋 TABLO ({len(self.rows)} satır × {len(self.headers)} sütun)",
+                f"📋 TABLE ({len(self.rows)} rows × {len(self.headers)} cols)",
+            )
+        )
         b_lbl.setProperty("class", "badge")
         hdr.addWidget(b_lbl)
 
         self.filter_input = QLineEdit()
-        self.filter_input.setPlaceholderText("Tabloda filtrele...")
+        self.filter_input.setPlaceholderText(i18n.pick("Tabloda filtrele...", "Filter table..."))
         self.filter_input.setFixedWidth(160)
         self.filter_input.textChanged.connect(self._filter_rows)
         hdr.addWidget(self.filter_input)
         hdr.addStretch()
 
-        self.raw_btn = QPushButton("Ham Kod")
+        self.raw_btn = QPushButton(i18n.pick("Ham Kod", "Raw Code"))
         self.raw_btn.setProperty("class", "mini-btn")
         self.raw_btn.setCheckable(True)
         self.raw_btn.toggled.connect(self._toggle_raw)
         hdr.addWidget(self.raw_btn)
 
-        exp_btn = QPushButton("CSV Kaydet")
+        exp_btn = QPushButton(i18n.tr("chat.btn_export_csv", "CSV İndir"))
         exp_btn.setProperty("class", "primary-btn")
         exp_btn.clicked.connect(self._export_csv)
         hdr.addWidget(exp_btn)
@@ -1256,10 +1261,10 @@ class InlineTableCard(QFrame):
     def _toggle_raw(self, checked: bool):
         self.table.setVisible(not checked)
         self.raw_box.setVisible(checked)
-        self.raw_btn.setText("Tabloyu Gör" if checked else "Ham Kod")
+        self.raw_btn.setText(i18n.pick("Tabloyu Gör", "View Table") if checked else i18n.pick("Ham Kod", "Raw Code"))
 
     def _export_csv(self):
-        fp, _ = QFileDialog.getSaveFileName(self, "Tabloyu CSV Olarak Kaydet", os.path.expanduser("~/tablo.csv"), "CSV (*.csv)")
+        fp, _ = QFileDialog.getSaveFileName(self, i18n.pick("Tabloyu CSV Olarak Kaydet", "Save Table as CSV"), os.path.expanduser("~/table.csv"), "CSV (*.csv)")
         if not fp:
             return
         with open(fp, "w", encoding="utf-8", newline="") as f:
@@ -1290,12 +1295,12 @@ class InlineDiffCard(QFrame):
         hdr.addWidget(b_lbl)
         hdr.addStretch()
 
-        save_btn = QPushButton(".patch Kaydet")
+        save_btn = QPushButton(i18n.pick(".patch Kaydet", "Save .patch"))
         save_btn.setProperty("class", "mini-btn")
         save_btn.clicked.connect(self._save_patch)
         hdr.addWidget(save_btn)
 
-        self.copy_btn = QPushButton("Kopyala")
+        self.copy_btn = QPushButton(i18n.tr("chat.btn_copy", "Kopyala"))
         self.copy_btn.setProperty("class", "mini-btn")
         self.copy_btn.clicked.connect(self._copy)
         hdr.addWidget(self.copy_btn)
@@ -1327,14 +1332,14 @@ class InlineDiffCard(QFrame):
         layout.addWidget(view)
 
     def _save_patch(self):
-        fp, _ = QFileDialog.getSaveFileName(self, "Yamayı Kaydet", os.path.expanduser("~/degisiklik.patch"), "Patch (*.patch *.diff)")
+        fp, _ = QFileDialog.getSaveFileName(self, i18n.pick("Yamayı Kaydet", "Save Patch"), os.path.expanduser("~/changes.patch"), "Patch (*.patch *.diff)")
         if fp:
             Path(fp).write_text(self.diff_code + "\n", encoding="utf-8")
 
     def _copy(self):
         QApplication.clipboard().setText(self.diff_code)
-        self.copy_btn.setText("Kopyalandı ✓")
-        QTimer.singleShot(1400, lambda: self.copy_btn.setText("Kopyala"))
+        self.copy_btn.setText(i18n.tr("chat.btn_copied", "Kopyalandı ✓"))
+        QTimer.singleShot(1400, lambda: self.copy_btn.setText(i18n.tr("chat.btn_copy", "Kopyala")))
 
 
 class InlineMathCard(QFrame):
@@ -1351,11 +1356,11 @@ class InlineMathCard(QFrame):
         layout.setSpacing(4)
 
         hdr = QHBoxLayout()
-        lbl = QLabel("∑ MATEMATİK (LaTeX)")
+        lbl = QLabel(i18n.tr("chat.card_latex_title", "∑ MATEMATİK / LATEX FORMÜL"))
         lbl.setProperty("class", "badge")
         hdr.addWidget(lbl)
         hdr.addStretch()
-        self.copy_btn = QPushButton("LaTeX Kopyala")
+        self.copy_btn = QPushButton(i18n.pick("LaTeX Kopyala", "Copy LaTeX"))
         self.copy_btn.setProperty("class", "mini-btn")
         self.copy_btn.clicked.connect(self._copy)
         hdr.addWidget(self.copy_btn)
@@ -1380,8 +1385,8 @@ class InlineMathCard(QFrame):
 
     def _copy(self):
         QApplication.clipboard().setText(self.raw_latex)
-        self.copy_btn.setText("Kopyalandı ✓")
-        QTimer.singleShot(1400, lambda: self.copy_btn.setText("LaTeX Kopyala"))
+        self.copy_btn.setText(i18n.tr("chat.btn_copied", "Kopyalandı ✓"))
+        QTimer.singleShot(1400, lambda: self.copy_btn.setText(i18n.pick("LaTeX Kopyala", "Copy LaTeX")))
 
 
 class StudioBridgeCard(QFrame):
@@ -1394,11 +1399,20 @@ class StudioBridgeCard(QFrame):
         self.prompt_text = prompt_text.strip()
 
         meta = {
-            "photo": ("🎨 Görsel Studio Köprüsü", "Görsel Studio'da Aç & Doldur →"),
-            "music": ("🎵 Müzik Studio Köprüsü", "Müzik Studio'da Aç & Doldur →"),
-            "video": ("🎬 Video Studio Köprüsü", "Video Studio'da Aç & Doldur →"),
+            "photo": (
+                i18n.pick("🎨 Görsel Studio Köprüsü", "🎨 Photo Studio Bridge"),
+                i18n.pick("Görsel Studio'da Aç & Doldur →", "Open & Fill in Photo Studio →"),
+            ),
+            "music": (
+                i18n.pick("🎵 Müzik Studio Köprüsü", "🎵 Music Studio Bridge"),
+                i18n.pick("Müzik Studio'da Aç & Doldur →", "Open & Fill in Music Studio →"),
+            ),
+            "video": (
+                i18n.pick("🎬 Video Studio Köprüsü", "🎬 Video Studio Bridge"),
+                i18n.pick("Video Studio'da Aç & Doldur →", "Open & Fill in Video Studio →"),
+            ),
         }
-        title, btn_txt = meta.get(category, ("Studio Köprüsü", "Stüdyoda Aç →"))
+        title, btn_txt = meta.get(category, (i18n.pick("Studio Köprüsü", "Studio Bridge"), i18n.pick("Stüdyoda Aç →", "Open in Studio →")))
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 9, 12, 9)
@@ -1785,11 +1799,11 @@ class AssistantTurnWidget(QWidget):
 
         self.tts_btn = QPushButton("🔊")
         self.tts_btn.setProperty("class", "msg-action-btn")
-        self.tts_btn.setToolTip("Yanıtı yerel TTS ile sesli oku / durdur")
+        self.tts_btn.setToolTip(i18n.tr("chat.tts_speak_tip", "Yanıtı yerel TTS ile sesli oku / durdur"))
         self.tts_btn.clicked.connect(self._toggle_tts)
         self._is_speaking_here = False
 
-        self.copy_btn = QPushButton("Kopyala"); self.copy_btn.setProperty("class", "mini-btn"); self.copy_btn.clicked.connect(self._copy)
+        self.copy_btn = QPushButton(i18n.tr("chat.btn_copy", "Kopyala")); self.copy_btn.setProperty("class", "mini-btn"); self.copy_btn.clicked.connect(self._copy)
         self.regen_btn = QPushButton("↻"); self.regen_btn.setProperty("class", "msg-action-btn"); self.regen_btn.setToolTip("Bu yanıtı yeniden üret"); self.regen_btn.clicked.connect(lambda: self.regenerate_requested.emit(self.msg_id))
         self.fork_btn = QPushButton("⑂"); self.fork_btn.setProperty("class", "msg-action-btn"); self.fork_btn.setToolTip("Bu yanıttan yeni sohbet dallandır (Fork)"); self.fork_btn.clicked.connect(lambda: self.fork_requested.emit(self.msg_id))
         self.del_btn = QPushButton("🗑"); self.del_btn.setProperty("class", "msg-action-btn"); self.del_btn.setToolTip("Bu yanıtı sil"); self.del_btn.clicked.connect(lambda: self.delete_requested.emit(self.msg_id))
@@ -2018,5 +2032,5 @@ class AssistantTurnWidget(QWidget):
 
     def _copy(self):
         QApplication.clipboard().setText(self._answer_text or "")
-        self.copy_btn.setText("Kopyalandı ✓")
-        QTimer.singleShot(1500, lambda: self.copy_btn.setText("Kopyala"))
+        self.copy_btn.setText(i18n.tr("chat.btn_copied", "Kopyalandı ✓"))
+        QTimer.singleShot(1500, lambda: self.copy_btn.setText(i18n.tr("chat.btn_copy", "Kopyala")))

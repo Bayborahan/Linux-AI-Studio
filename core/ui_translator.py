@@ -73,6 +73,31 @@ TR_TO_EN_EXACT = {
     "Sohbet içine manuel Linux Terminal kartı ekle": "Insert a manual Linux Terminal card into chat",
     "Sohbet içi Paint / Eskiz Kanvası aç": "Open inline Paint / Sketch Canvas",
     "Görsel, Kod veya Belge ekle (Sürükle-bırak destekli)": "Attach Image, Code, or Document (Drag & Drop supported)",
+    "Masaüstü Ekran Görüntüsü Yakala → Vision LLM'e Ekle": "Capture Desktop Screenshot → Attach to Vision LLM",
+    "Yanıtı yerel TTS ile sesli oku / durdur": "Read response aloud with local TTS / stop",
+    "Bu sohbette ara (Enter: Sonraki • Esc: Kapat)...": "Search in this chat (Enter: Next • Esc: Close)...",
+    "Sohbette ara (Ctrl+F)...": "Search in chat (Ctrl+F)...",
+    "Tabloda filtrele...": "Filter table...",
+    "Ham Kod": "Raw Code",
+    "Tabloyu Gör": "View Table",
+    "CSV Kaydet": "Save CSV",
+    ".patch Kaydet": "Save .patch",
+    "LaTeX Kopyala": "Copy LaTeX",
+    "Kodu Düzenle": "Edit Code",
+    "Kodu Gizle": "Hide Code",
+    "Kodu Göster": "Show Code",
+    "Onayla ve Çalıştır ▶": "Approve & Run ▶",
+    "Reddet ✖": "Reject ✖",
+    "Durdur ■": "Stop ■",
+    "Çıktıyı Modele Gönder →": "Send Output to Model →",
+    "Çıktıyı Göster": "Show Output",
+    "Çıktıyı Gizle": "Hide Output",
+    "Modele İletildi ✓": "Sent to Model ✓",
+    "İletildi ✓": "Sent ✓",
+    "🧠 Düşünce Süreci (Reasoning)": "🧠 Reasoning Process",
+    "Gizle ▲": "Hide ▲",
+    "Göster ▼": "Show ▼",
+    "Düşünüyor...": "Thinking...",
     "Sohbeti yeniden adlandır": "Rename chat",
     "Bu sohbeti sil": "Delete this chat",
     "Mesajı düzenle ve buradan yeniden gönder": "Edit message and resend from here",
@@ -382,6 +407,26 @@ def translate_ui_text(text: str) -> str:
     return out
 
 
+_CACHED_JSON_LOG_PHRASES = None
+
+
+def _get_log_phrase_pairs() -> list:
+    """lang/en.json içindeki logs.phrases sözlüğünü (uzundan kısaya) yerleşik LOG_TR_TO_EN ile birleştirir."""
+    global _CACHED_JSON_LOG_PHRASES
+    if _CACHED_JSON_LOG_PHRASES is None:
+        merged = {}
+        try:
+            sec = i18n.get_section("logs.phrases", "en")
+            if isinstance(sec, dict):
+                merged.update({str(k): str(v) for k, v in sec.items() if k and v})
+        except Exception:
+            pass
+        for tr_p, en_p in LOG_TR_TO_EN:
+            merged.setdefault(tr_p, en_p)
+        _CACHED_JSON_LOG_PHRASES = sorted(merged.items(), key=lambda kv: len(kv[0]), reverse=True)
+    return _CACHED_JSON_LOG_PHRASES
+
+
 def translate_log_text(line: str) -> str:
     """Konsol/log satırlarındaki Türkçe uygulama mesajlarını aktif dil EN ise İngilizceye çevirir."""
     if not line or i18n.current_lang != "en":
@@ -390,7 +435,7 @@ def translate_log_text(line: str) -> str:
     if line.startswith("$ ") or line.startswith("[sd-cli]") or line.startswith("[llama]"):
         return line
     out = line
-    for tr_p, en_p in LOG_TR_TO_EN:
+    for tr_p, en_p in _get_log_phrase_pairs():
         if tr_p in out:
             out = out.replace(tr_p, en_p)
     return out

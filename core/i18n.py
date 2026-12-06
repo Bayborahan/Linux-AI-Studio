@@ -47,15 +47,31 @@ class I18nManager(QObject):
     def pick(self, tr_text: str, en_text: str) -> str:
         return en_text if self.current_lang == "en" else tr_text
 
-    def tr(self, keypath: str, default=None):
-        keys = keypath.split(".")
-        val = self.translations.get(self.current_lang, {})
-        for k in keys:
+    def _lookup(self, lang_code: str, keypath: str):
+        val = self.translations.get(lang_code, {})
+        for k in keypath.split("."):
             if isinstance(val, dict) and k in val:
                 val = val[k]
             else:
-                return default if default is not None else keypath
+                return None
         return val
+
+    def tr(self, keypath: str, default=None, **kwargs):
+        val = self._lookup(self.current_lang, keypath)
+        if val is None:
+            fallback_lang = "tr" if self.current_lang == "en" else "en"
+            val = self._lookup(fallback_lang, keypath)
+        if val is None:
+            val = default if default is not None else keypath
+        if kwargs and isinstance(val, str):
+            try:
+                return val.format(**kwargs)
+            except Exception:
+                return val
+        return val
+
+    def get_section(self, keypath: str, lang_code: str = None):
+        return self._lookup(lang_code or self.current_lang, keypath)
 
 class _I18nProxy:
     def __init__(self):

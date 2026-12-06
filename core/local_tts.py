@@ -10,6 +10,7 @@ import signal
 import threading
 import subprocess
 from core.logger import get_logger
+from core.i18n import i18n
 
 logger = get_logger("local_tts")
 
@@ -18,8 +19,8 @@ def strip_markdown_for_speech(text: str) -> str:
     """Markdown, kod blokları, <think> blokları ve URL'leri temizleyerek doğal okuma metni üretir."""
     s = text or ""
     s = re.sub(r"<think>.*?</think>", " ", s, flags=re.DOTALL | re.IGNORECASE)
-    s = re.sub(r"```.*?```", " kod bloğu ", s, flags=re.DOTALL)
-    s = re.sub(r"<svg\b[^>]*>.*?</svg>", " çizim ", s, flags=re.DOTALL | re.IGNORECASE)
+    s = re.sub(r"```.*?```", i18n.tr("logs.safety.tts_code_block"), s, flags=re.DOTALL)
+    s = re.sub(r"<svg\b[^>]*>.*?</svg>", i18n.tr("logs.safety.tts_drawing"), s, flags=re.DOTALL | re.IGNORECASE)
     s = re.sub(r"\[(?:GEN_PHOTO|GEN_MUSIC|GEN_VIDEO|RUN_CMD|PAINT_DRAW)\].*?\[/(?:GEN_PHOTO|GEN_MUSIC|GEN_VIDEO|RUN_CMD|PAINT_DRAW)\]", " ", s, flags=re.DOTALL | re.IGNORECASE)
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
     s = re.sub(r"https?://\S+", " ", s)
@@ -66,11 +67,11 @@ class LocalTTSSpeaker:
         cls.stop()
         kind, bin_path = detect_local_tts_backend()
         if not bin_path:
-            return False, "Yerel sesli okuma için sistemde 'espeak-ng' veya 'spd-say' kurulu olmalıdır (sudo apt install espeak-ng)."
+            return False, i18n.tr("logs.safety.tts_missing")
 
         clean = strip_markdown_for_speech(raw_text)
         if not clean:
-            return False, "Okunacak metin bulunamadı."
+            return False, i18n.tr("logs.safety.tts_empty")
 
         voice = "tr" if (lang or "tr").lower().startswith("tr") else "en"
         if kind in ("espeak-ng", "espeak"):

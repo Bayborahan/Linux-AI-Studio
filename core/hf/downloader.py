@@ -10,6 +10,7 @@ from requests.adapters import HTTPAdapter
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 from core.hf.catalog import HF_BASE, HF_DOWNLOADS_DB, get_hf_headers, resolve_download_target_dir
 from core.logger import get_logger
+from core.i18n import i18n
 
 logger = get_logger("hf.downloader")
 
@@ -65,9 +66,10 @@ class _MultiSegmentDownloadWorker(QThread):
     RECYCLE_AFTER_CHUNKS = 14          # Uzun süreli CDN throttle'a karşı periyodik taze TCP bağlantısı
     PROBE_CACHE_TTL = 300.0            # 5 dk içinde Devam Et'te ek HEAD/0-0 gecikmesini atla
 
-    def __init__(self, task: dict, parent=None):
+    def __init__(self, task: dict, protected_part_paths: set = None, parent=None):
         super().__init__(parent)
         self.task = dict(task)
+        self._protected_part_paths = set(protected_part_paths or ())
         self._pause_flag = False
         self._cancel_flag = False
         self._stop_event = threading.Event()
@@ -167,7 +169,7 @@ class _MultiSegmentDownloadWorker(QThread):
         try:
             for p_idx, part in enumerate(parts):
                 if self._cancel_flag:
-                    self._cleanup_partials(target_dir, parts)
+                    self._cleanup_partials(target_dir, parts, protected_paths=self._protected_part_paths)
                     self.finished_task.emit(self.task["task_id"], False, "cancelled")
                     return
                 if self._pause_flag:
@@ -179,7 +181,7 @@ class _MultiSegmentDownloadWorker(QThread):
                 final_path = target_dir / fname
                 part_path = target_dir / f"{fname}.part"
                 meta_path = target_dir / f"{fname}.part.meta.json"
-                part_note = f"Parça {p_idx + 1}/{len(parts)}" if len(parts) > 1 else ""
+                part_note = i18n.tr("logs.hf.part_label", idx=p_idx + 1, total=len(parts)) if len(parts) > 1 else ""
 
                 expected_sz = int(part.get("size") or 0)
                 if final_path.is_file() and (expected_sz == 0 or final_path.stat().st_size == expected_sz):
@@ -194,7 +196,7 @@ class _MultiSegmentDownloadWorker(QThread):
                 )
                 if not ok:
                     if reason == "cancelled":
-                        self._cleanup_partials(target_dir, parts)
+                        self._cleanup_partials(target_dir, parts, protected_paths=self._protected_part_paths)
                     self.finished_task.emit(self.task["task_id"], False, reason)
                     return
                 done_prev_parts += real_sz
@@ -203,7 +205,7 @@ class _MultiSegmentDownloadWorker(QThread):
             self.finished_task.emit(self.task["task_id"], True, "completed")
         except Exception as e:
             if self._cancel_flag:
-                self._cleanup_partials(target_dir, parts)
+                self._cleanup_partials(target_dir, parts, protected_paths=self._protected_part_paths)
                 self.finished_task.emit(self.task["task_id"], False, "cancelled")
             elif self._pause_flag:
                 self.finished_task.emit(self.task["task_id"], False, "paused")
@@ -212,16 +214,36 @@ class _MultiSegmentDownloadWorker(QThread):
                 self.finished_task.emit(self.task["task_id"], False, f"Hata: {e}")
 
     @staticmethod
-    def _cleanup_partials(target_dir: Path, parts: list):
+    def _cleanup_partials(target_dir: Path, parts: list, protected_paths: set = None):
+        """
+        Yalnızca iptal edilen göreve ait .part/.meta.json dosyalarını siler:
+        - Tamamlanmış başka quant dosyalarına ASLA dokunmaz.
+        - Başka aktif/kuyruktaki görevin kullandığı (protected_paths) .part dosyalarını korur.
+        - Silme sonrası tamamen boş kalan quant/repo alt klasörünü (boşsa) temizler.
+        """
+        prot = {os.path.normpath(str(x)) for x in (protected_paths or ())}
         for p in parts:
             fn = os.path.basename(p["rpath"])
             for suf in (".part", ".part.meta.json"):
                 fp = target_dir / f"{fn}{suf}"
+                if os.path.normpath(str(fp)) in prot:
+                    continue
                 if fp.exists():
                     try:
                         fp.unlink()
                     except Exception:
                         pass
+        # Yalnızca tamamen boşsa quant alt klasörünü (ve gerekirse boş repo klasörünü) kaldır
+        cur = Path(target_dir)
+        for _ in range(2):
+            try:
+                if cur.is_dir() and not any(cur.iterdir()):
+                    cur.rmdir()
+                    cur = cur.parent
+                else:
+                    break
+            except OSError:
+                break
 
     @staticmethod
     def _migrate_legacy_sparse_part(part_path: Path, meta_path: Path) -> int:
@@ -281,7 +303,7 @@ class _MultiSegmentDownloadWorker(QThread):
             r = sess.get(orig_url, headers=probe_headers, stream=True, allow_redirects=True, timeout=(self.CONNECT_TIMEOUT, 15))
             self._register_resp(r)
             if r.status_code in (401, 403):
-                return False, orig_url, 0, False, "Erişim reddedildi (HTTP 401/403). Kapılı (Gated) model için üstten HF Token ekleyin."
+                return False, orig_url, 0, False, i18n.tr("logs.hf.gated_err")
             r.raise_for_status()
             real_url = r.url
             if r.status_code == 206:
@@ -759,7 +781,7 @@ class _MultiSegmentDownloadWorker(QThread):
             os.replace(part_path, final_path)
             return True, file_size, "ok"
 
-        return False, 0, "İndirme tamamlanamadı, Devam Et ile sürdürebilirsiniz."
+        return False, 0, i18n.tr("logs.hf.incomplete_err")
 
 
 class HFDownloadManager(QObject):
@@ -788,7 +810,7 @@ class HFDownloadManager(QObject):
                             if t.get("status") in ("downloading", "queued", "pausing"):
                                 t["status"] = "paused"
                                 t["speed_mbps"] = 0.0
-                                t["eta"] = "Duraklatıldı"
+                                t["eta"] = i18n.tr("logs.hf.eta_paused")
                             self.tasks[tid] = t
             except Exception:
                 pass
@@ -813,13 +835,46 @@ class HFDownloadManager(QObject):
     def total_speed_mbps(self) -> float:
         return round(sum(float(t.get("speed_mbps") or 0.0) for t in self.tasks.values() if t.get("status") == "downloading"), 2)
 
+    def _protected_part_paths_excluding(self, exclude_tid: str) -> set:
+        """Diğer aktif/kuyruktaki/duraklatılmış görevlerin kullandığı .part yollarını döndürür."""
+        prot = set()
+        for tid, t in self.tasks.items():
+            if tid == exclude_tid:
+                continue
+            if t.get("status") not in ("downloading", "queued", "paused"):
+                continue
+            tdir = Path(t.get("target_dir") or "")
+            for p in (t.get("parts") or []):
+                fn = os.path.basename(p.get("rpath") or "")
+                if fn:
+                    prot.add(os.path.normpath(str(tdir / f"{fn}.part")))
+                    prot.add(os.path.normpath(str(tdir / f"{fn}.part.meta.json")))
+        return prot
+
     def enqueue_download(self, repo_id: str, category: str, file_info: dict, custom_target_dir: str = "") -> str:
         if custom_target_dir:
             target_dir = Path(custom_target_dir)
-            target_dir.mkdir(parents=True, exist_ok=True)
         else:
             quant_sub = file_info.get("subdir") or ""
-            target_dir = resolve_download_target_dir(category, repo_id, file_info.get("format", ""), quant_subdir=quant_sub)
+            target_dir = resolve_download_target_dir(
+                category, repo_id, file_info.get("format", ""), quant_subdir=quant_sub, create=False
+            )
+
+        # Aynı hedef klasör + aynı parça listesi için çakışan ikinci görev açma (dosya bozulmasını önler!)
+        req_parts = file_info.get("parts") or []
+        req_sig = (os.path.normpath(str(target_dir)), tuple(sorted(os.path.basename(p.get("rpath") or "") for p in req_parts)))
+        for existing_tid, et in self.tasks.items():
+            if et.get("status") not in ("downloading", "queued", "paused"):
+                continue
+            e_sig = (
+                os.path.normpath(str(et.get("target_dir") or "")),
+                tuple(sorted(os.path.basename(p.get("rpath") or "") for p in (et.get("parts") or []))),
+            )
+            if e_sig == req_sig and req_parts:
+                if et.get("status") == "paused":
+                    self.resume_task(existing_tid)
+                return existing_tid
+
         tid = f"dl_{int(time.time() * 1000)}_{len(self.tasks)}"
         task = {
             "task_id": tid,
@@ -828,7 +883,7 @@ class HFDownloadManager(QObject):
             "display_name": file_info["display_name"],
             "format": file_info.get("format", ""),
             "quant": file_info.get("quant", ""),
-            "parts": file_info.get("parts") or [],
+            "parts": req_parts,
             "parts_count": int(file_info.get("parts_count", 1)),
             "target_dir": str(target_dir),
             "total_bytes": int(file_info.get("size_bytes") or 0),
@@ -865,7 +920,7 @@ class HFDownloadManager(QObject):
             return
         task["status"] = "downloading"
         task["error"] = ""
-        task["eta"] = "Bağlanıyor..."
+        task["eta"] = i18n.tr("logs.hf.eta_connecting")
         self.task_updated.emit(tid, dict(task))
 
         w = _MultiSegmentDownloadWorker(task, parent=self)
@@ -882,13 +937,13 @@ class HFDownloadManager(QObject):
         if tid in self._workers:
             t["status"] = "paused"
             t["speed_mbps"] = 0.0
-            t["eta"] = "Duraklatıldı"
+            t["eta"] = i18n.tr("logs.hf.eta_paused")
             self.task_updated.emit(tid, dict(t))
             self._workers[tid].request_pause()
             self.active_count_changed.emit(self.active_count())
         elif t.get("status") == "queued":
             t["status"] = "paused"
-            t["eta"] = "Duraklatıldı"
+            t["eta"] = i18n.tr("logs.hf.eta_paused")
             self._save_db()
             self.task_updated.emit(tid, dict(t))
             self.active_count_changed.emit(self.active_count())
@@ -911,7 +966,7 @@ class HFDownloadManager(QObject):
                 old_w.deleteLater()
             t["status"] = "queued"
             t["error"] = ""
-            t["eta"] = "Bağlanıyor..."
+            t["eta"] = i18n.tr("logs.hf.eta_connecting")
             self._save_db()
             self.task_updated.emit(tid, dict(t))
             self._pump_queue()
@@ -920,14 +975,18 @@ class HFDownloadManager(QObject):
         t = self.tasks.get(tid)
         if not t:
             return
+        prot = self._protected_part_paths_excluding(tid)
         if tid in self._workers:
+            self._workers[tid]._protected_part_paths = prot
             t["status"] = "cancelled"
             t["speed_mbps"] = 0.0
-            t["eta"] = "İptal ediliyor..."
+            t["eta"] = i18n.tr("logs.hf.eta_cancelling")
             self.task_updated.emit(tid, dict(t))
             self._workers[tid].request_cancel()
         else:
-            _MultiSegmentDownloadWorker._cleanup_partials(Path(t["target_dir"]), t.get("parts") or [])
+            _MultiSegmentDownloadWorker._cleanup_partials(
+                Path(t["target_dir"]), t.get("parts") or [], protected_paths=prot
+            )
             t["status"] = "cancelled"
             t["speed_mbps"] = 0.0
             self._save_db()
@@ -980,24 +1039,24 @@ class HFDownloadManager(QObject):
             if ok:
                 t["status"] = "completed"
                 t["pct"] = 100
-                t["eta"] = "Tamamlandı ✓"
+                t["eta"] = i18n.tr("logs.hf.eta_done")
                 self._save_db()
                 self.task_updated.emit(tid, dict(t))
                 self.download_completed.emit(dict(t))
             elif reason == "paused":
                 t["status"] = "paused"
-                t["eta"] = "Duraklatıldı"
+                t["eta"] = i18n.tr("logs.hf.eta_paused")
                 self._save_db()
                 self.task_updated.emit(tid, dict(t))
             elif reason == "cancelled":
                 t["status"] = "cancelled"
-                t["eta"] = "İptal edildi"
+                t["eta"] = i18n.tr("logs.hf.eta_cancelled")
                 self._save_db()
                 self.task_updated.emit(tid, dict(t))
             else:
                 t["status"] = "error"
                 t["error"] = reason
-                t["eta"] = "Hata"
+                t["eta"] = i18n.pick("Hata", "Error")
                 self._save_db()
                 self.task_updated.emit(tid, dict(t))
         self._pump_queue()

@@ -9,6 +9,7 @@ import tempfile
 import subprocess
 from pathlib import Path
 from core.hardware_detector import HardwareDetector
+from core.i18n import i18n
 from core.music.audio_utils import (
     get_music_output_dir,
     eliminate_mid_track_silent_gaps,
@@ -39,7 +40,7 @@ class LeVo2RunnerMixin:
     def _run_levo2_pipeline(self, cli_bin: Path, active_backend: str, params: dict, t_start: float):
         render_bin = cli_bin.parent / "levo-render"
         if not (render_bin.is_file() and os.access(render_bin, os.X_OK)):
-            self.generation_finished.emit(False, f"levo-render ikilisi bulunamadı: {render_bin}")
+            self.generation_finished.emit(False, i18n.tr("logs.music.levo_render_missing", path=render_bin))
             return
 
         comp = compile_prompt_for_engine("levo2", params)
@@ -66,7 +67,7 @@ class LeVo2RunnerMixin:
                 flow_path = str(flow_cands[-1] if vram_prof == "high" else flow_cands[0])
 
         if not flow_path or not vae_path:
-            self.generation_finished.emit(False, f"LeVo 2 flow/vae eksik (flow={flow_path or 'YOK'}, vae={vae_path or 'YOK'}).")
+            self.generation_finished.emit(False, i18n.tr("logs.music.levo_missing_parts", flow=flow_path or "NONE", vae=vae_path or "NONE"))
             return
 
         batch_count = max(1, min(4, int(params.get("batch_count", 1))))
@@ -85,11 +86,11 @@ class LeVo2RunnerMixin:
         env = os.environ.copy()
         env["LD_LIBRARY_PATH"] = f"{cli_bin.parent}:{env.get('LD_LIBRARY_PATH', '')}"
 
-        self.stage_changed.emit(1, "Hazırlık")
-        self.generation_progress.emit(5, f"LeVo 2 hazırlanıyor ({active_backend.upper()})...")
+        self.stage_changed.emit(1, i18n.tr("logs.music.stage_prep"))
+        self.generation_progress.emit(5, i18n.tr("logs.music.preparing", engine="LeVo 2", backend=active_backend.upper()))
         self.log_received.emit(
             f"[+] LeVo 2: LM={os.path.basename(model_path)}, Flow={os.path.basename(flow_path)}, "
-            f"VAE={os.path.basename(vae_path)} (Süre={eff_duration}s, Adım={steps}, CFG={cfg_val}) • prompt=[{comp['prompt']}]"
+            f"VAE={os.path.basename(vae_path)} (Dur={eff_duration}s, Steps={steps}, CFG={cfg_val}) • prompt=[{comp['prompt']}]"
         )
 
         produced = 0
@@ -100,7 +101,7 @@ class LeVo2RunnerMixin:
 
             for idx in range(batch_count):
                 if self._cancel_requested:
-                    self.generation_finished.emit(False, "Üretim durduruldu.")
+                    self.generation_finished.emit(False, i18n.tr("logs.music.stopped"))
                     return
 
                 s_now = seed_val + idx
@@ -124,14 +125,14 @@ class LeVo2RunnerMixin:
                     cli_cmd.append("--greedy")
 
                 self.stage_changed.emit(2, f"LeVo LM{take_lbl}")
-                self.generation_progress.emit(10, f"Aşama 1/2: LeVo 2 tokenları üretiyor{take_lbl}...")
+                self.generation_progress.emit(10, i18n.tr("logs.music.levo_stage1", take=take_lbl))
                 rc1, l1 = self._run_subprocess_stream(cli_cmd, env, str(work_dir), "levo-cli", 10, 42, f"LeVo LM{take_lbl}")
                 if self._cancel_requested:
-                    self.generation_finished.emit(False, "Üretim durduruldu.")
+                    self.generation_finished.emit(False, i18n.tr("logs.music.stopped"))
                     return
                 if rc1 != 0 or not tok_file.is_file():
-                    detail = " | ".join(l1[-3:]) if l1 else f"çıkış kodu {rc1}"
-                    self.generation_finished.emit(False, f"levo-cli hatası (kod {rc1}): {detail}")
+                    detail = " | ".join(l1[-3:]) if l1 else i18n.tr("logs.music.exit_code", code=rc1)
+                    self.generation_finished.emit(False, i18n.tr("logs.music.err_with_code", tool="levo-cli", code=rc1, detail=detail))
                     return
 
                 ren_cmd = [
@@ -148,19 +149,17 @@ class LeVo2RunnerMixin:
                     *ren_hw_args,
                 ]
                 self.stage_changed.emit(3, f"LeVo Flow/VAE{take_lbl}")
-                self.generation_progress.emit(54, f"Aşama 2/2: LeVo 2 Flow & VAE sentezliyor{take_lbl}...")
+                self.generation_progress.emit(54, i18n.tr("logs.music.levo_stage2", take=take_lbl))
                 rc2, l2 = self._run_subprocess_stream(ren_cmd, env, str(work_dir), "levo-render", 54, 42, f"LeVo Render{take_lbl}", detect_vae=True)
                 if self._cancel_requested:
-                    self.generation_finished.emit(False, "Üretim durduruldu.")
+                    self.generation_finished.emit(False, i18n.tr("logs.music.stopped"))
                     return
 
                 err_blob = " ".join(l2).lower()
                 if (rc2 != 0 or not out_wav.is_file()) and active_backend != "cpu" and any(
                     k in err_blob for k in ("outofdevicememory", "cannot allocate vae", "exceeds device buffer", "failed to allocate")
                 ):
-                    self.log_received.emit(
-                        "[!] GPU sürücüsü tek-buffer limitine takıldı. Üretilen tokenlar korunarak CPU kurtarma ile tamamlanıyor..."
-                    )
+                    self.log_received.emit(i18n.tr("logs.music.levo_cpu_fallback"))
                     cpu_ren_bin = cli_bin.parent.parent / "cpu" / "levo-render"
                     use_ren = cpu_ren_bin if (cpu_ren_bin.is_file() and os.access(cpu_ren_bin, os.X_OK)) else render_bin
                     cpu_env = dict(env)
@@ -172,15 +171,15 @@ class LeVo2RunnerMixin:
                         "--cfg", str(cfg_val), "--seed", str(s_now),
                         "--progress", "plain", "--progress-interval", "1", "--backend", "cpu",
                     ]
-                    self.stage_changed.emit(4, f"LeVo VAE (CPU Kurtarma){take_lbl}")
+                    self.stage_changed.emit(4, f"LeVo VAE (CPU){take_lbl}")
                     rc2, l2 = self._run_subprocess_stream(ren_cmd_cpu, cpu_env, str(work_dir), "levo-render-cpu", 72, 24, f"LeVo Render CPU{take_lbl}", detect_vae=True)
                     if self._cancel_requested:
-                        self.generation_finished.emit(False, "Üretim durduruldu.")
+                        self.generation_finished.emit(False, i18n.tr("logs.music.stopped"))
                         return
 
                 if rc2 != 0 or not out_wav.is_file():
-                    detail = " | ".join(l2[-3:]) if l2 else f"çıkış kodu {rc2}"
-                    self.generation_finished.emit(False, f"levo-render hatası (kod {rc2}): {detail}")
+                    detail = " | ".join(l2[-3:]) if l2 else i18n.tr("logs.music.exit_code", code=rc2)
+                    self.generation_finished.emit(False, i18n.tr("logs.music.err_with_code", tool="levo-render", code=rc2, detail=detail))
                     return
 
                 elapsed = round(time.monotonic() - t_start, 1)
@@ -192,6 +191,6 @@ class LeVo2RunnerMixin:
                 self._emit_track_record(dst, params, "levo2", active_backend, s_now, steps, elapsed, idx, batch_count, eff_duration)
 
         elapsed = round(time.monotonic() - t_start, 1)
-        self.stage_changed.emit(5, "Tamamlandı")
-        self.generation_progress.emit(100, f"✓ {produced} LeVo 2 parçası üretildi ({elapsed:.1f} sn)")
-        self.generation_finished.emit(True, f"✓ {produced} parça üretildi ({active_backend.upper()} • {elapsed:.1f} sn).")
+        self.stage_changed.emit(5, i18n.tr("logs.music.stage_done"))
+        self.generation_progress.emit(100, i18n.tr("logs.music.done_progress_n", count=produced, elapsed=f"{elapsed:.1f}"))
+        self.generation_finished.emit(True, i18n.tr("logs.music.done_finished_n", count=produced, backend=active_backend.upper(), elapsed=f"{elapsed:.1f}"))

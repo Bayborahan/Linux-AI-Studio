@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 from core.hardware_detector import HardwareDetector
 from core.engine_installer import ensure_heartmula_model_specs
+from core.i18n import i18n
 from core.music.audio_utils import (
     get_music_output_dir,
     eliminate_mid_track_silent_gaps,
@@ -29,10 +30,7 @@ class HeartMuLaRunnerMixin:
         family = "mulacover" if is_cover else "heartmula"
 
         if is_cover and (not ref_audio or not os.path.isfile(ref_audio)):
-            self.generation_finished.emit(
-                False,
-                "MuLaCover modeli referans ses gerektirir. Sol panelden 'Referans Ses / Cover' seçin veya heartmula-*.gguf quantını kullanın."
-            )
+            self.generation_finished.emit(False, i18n.tr("logs.music.mulacover_need_ref"))
             return
 
         batch_count = max(1, min(4, int(params.get("batch_count", 1))))
@@ -46,18 +44,20 @@ class HeartMuLaRunnerMixin:
         backend_arg = active_backend if active_backend in ("vulkan", "cuda", "cpu") else "vulkan"
         spec_dir = ensure_heartmula_model_specs(bin_path, family=family, log_cb=self.log_received.emit)
 
-        self.stage_changed.emit(1, "Hazırlık")
-        self.generation_progress.emit(6, f"{family.upper()} hazırlanıyor ({backend_arg.upper()})...")
+        self.stage_changed.emit(1, i18n.tr("logs.music.stage_prep"))
+        self.generation_progress.emit(6, i18n.tr("logs.music.preparing", engine=family.upper(), backend=backend_arg.upper()))
         self.log_received.emit(
-            f"[+] audio.cpp ({family}): model={os.path.basename(model_path)}, backend={backend_arg}, "
-            f"süre={eff_duration}s, CFG={comp['cfg_lm']}, Temp={comp['temperature']}, TopK={comp['top_k']}, "
-            f"etiketler=[{comp['prompt']}]"
+            i18n.tr(
+                "logs.music.hm_start",
+                family=family, model=os.path.basename(model_path), backend=backend_arg,
+                dur=eff_duration, cfg=comp["cfg_lm"], temp=comp["temperature"], topk=comp["top_k"], tags=comp["prompt"],
+            )
         )
 
         produced = 0
         for idx in range(batch_count):
             if self._cancel_requested:
-                self.generation_finished.emit(False, "Üretim durduruldu.")
+                self.generation_finished.emit(False, i18n.tr("logs.music.stopped"))
                 return
             s_now = seed_val + idx
             ts = int(time.time())
@@ -110,13 +110,13 @@ class HeartMuLaRunnerMixin:
             if eff_duration > 240 and not is_cover:
                 cmd.extend(["--request-option", "infinite_mode=true"])
 
-            self.stage_changed.emit(3, f"{family.upper()} Sentez{take_lbl}")
-            self.generation_progress.emit(12, f"{family.upper()} sentezleniyor{take_lbl} ({backend_arg.upper()})...")
+            self.stage_changed.emit(3, f"{family.upper()}{take_lbl}")
+            self.generation_progress.emit(12, i18n.tr("logs.music.hm_synth", family=family.upper(), take=take_lbl, backend=backend_arg.upper()))
             rc, lines = self._run_subprocess_stream(
                 cmd, env, str(bin_path.parent), family, 12, 82, f"{family.upper()}{take_lbl}", detect_vae=True
             )
             if self._cancel_requested:
-                self.generation_finished.emit(False, "Üretim durduruldu.")
+                self.generation_finished.emit(False, i18n.tr("logs.music.stopped"))
                 return
             if rc != 0 or not os.path.isfile(out_wav):
                 joined_hm = "\n".join(lines).lower()
@@ -124,48 +124,50 @@ class HeartMuLaRunnerMixin:
                     f16_cand = Path(model_path).parent / f"{family}-f16.gguf"
                     if f16_cand.is_file() and str(f16_cand) != model_path:
                         self.log_received.emit(
-                            f"[!] {os.path.basename(model_path)} bu audio.cpp sürümünde NaN/Inf (no finite logits) üretti -> "
-                            f"otomatik olarak {f16_cand.name} (FP16) ile yeniden deneniyor..."
+                            i18n.tr("logs.music.hm_nan_fallback", model=os.path.basename(model_path), f16=f16_cand.name)
                         )
                         model_path = str(f16_cand)
                         cmd = [model_path if (i > 0 and cmd[i - 1] == "--model") else a for i, a in enumerate(cmd)]
-                        self.generation_progress.emit(14, f"{family.upper()} FP16 yedeği ile sentezleniyor{take_lbl}...")
+                        self.generation_progress.emit(14, i18n.tr("logs.music.hm_fp16_synth", family=family.upper(), take=take_lbl))
                         rc, lines = self._run_subprocess_stream(
                             cmd, env, str(bin_path.parent), family, 14, 82, f"{family.upper()} FP16{take_lbl}", detect_vae=True
                         )
                         if self._cancel_requested:
-                            self.generation_finished.emit(False, "Üretim durduruldu.")
+                            self.generation_finished.emit(False, i18n.tr("logs.music.stopped"))
                             return
                 if rc != 0 or not os.path.isfile(out_wav):
                     joined_hm2 = "\n".join(lines).lower()
                     if "model spec not found" in joined_hm2 or "model contract spec not found" in joined_hm2:
-                        self.generation_finished.emit(
-                            False,
-                            f"{family} hatası: audio.cpp için 'model_specs/{family}.json' sözleşme dosyası bulunamadı. "
-                            "Ayarlar -> Motor Yönetimi'nden HeartMuLa motorunu güncelleyin veya internet bağlantısıyla tekrar deneyin."
-                        )
+                        self.generation_finished.emit(False, i18n.tr("logs.music.hm_missing_spec", family=family))
                         return
                     if "no finite logits" in joined_hm2:
-                        self.generation_finished.emit(
-                            False,
-                            f"{family} hatası: {os.path.basename(model_path)} sayısal taşma (no finite logits) üretti. "
-                            f"Bu audio.cpp sürümünde {family}-f16.gguf (FP16) dosyasını kullanın."
-                        )
+                        self.generation_finished.emit(False, i18n.tr("logs.music.hm_nan_err", family=family, model=os.path.basename(model_path)))
                         return
-                    detail = " | ".join(lines[-3:]) if lines else f"çıkış kodu {rc}"
-                    self.generation_finished.emit(False, f"{family} hatası (kod {rc}): {detail}")
+                    detail = " | ".join(lines[-3:]) if lines else i18n.tr("logs.music.exit_code", code=rc)
+                    self.generation_finished.emit(False, i18n.tr("logs.music.err_with_code", tool=family, code=rc, detail=detail))
                     return
 
             qa = inspect_audio_quality(out_wav)
             if not qa["ok"]:
-                self.log_received.emit(f"[!] {family.upper()} Ses QA Uyarısı: {qa['issue']} (RMS={qa['rms']:.4f}, Peak={qa['peak']:.3f})")
+                self.log_received.emit(
+                    i18n.tr(
+                        "logs.music.qa_warn",
+                        name=family.upper(), issue=qa["issue"],
+                        rms=f"{qa['rms']:.4f}", peak=f"{qa['peak']:.3f}", clip=f"{qa['clip_ratio']*100:.1f}",
+                    )
+                )
             else:
-                self.log_received.emit(f"[✓] {family.upper()} Ses QA: RMS={qa['rms']:.3f} • Peak={qa['peak']:.3f} • Süre={qa['duration_sec']}s")
+                self.log_received.emit(
+                    i18n.tr(
+                        "logs.music.qa_ok",
+                        name=family.upper(), rms=f"{qa['rms']:.3f}", peak=f"{qa['peak']:.3f}", dur=qa["duration_sec"],
+                    )
+                )
             elapsed = round(time.monotonic() - t_start, 1)
             produced += 1
             self._emit_track_record(Path(out_wav), params, "heartmula", backend_arg, s_now, steps, elapsed, idx, batch_count, eff_duration)
 
         elapsed = round(time.monotonic() - t_start, 1)
-        self.stage_changed.emit(5, "Tamamlandı")
-        self.generation_progress.emit(100, f"✓ {produced} parça üretildi ({elapsed:.1f} sn)")
-        self.generation_finished.emit(True, f"✓ {produced} parça üretildi ({backend_arg.upper()} • {elapsed:.1f} sn).")
+        self.stage_changed.emit(5, i18n.tr("logs.music.stage_done"))
+        self.generation_progress.emit(100, i18n.tr("logs.music.done_progress_n", count=produced, elapsed=f"{elapsed:.1f}"))
+        self.generation_finished.emit(True, i18n.tr("logs.music.done_finished_n", count=produced, backend=backend_arg.upper(), elapsed=f"{elapsed:.1f}"))

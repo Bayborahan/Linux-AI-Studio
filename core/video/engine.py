@@ -11,6 +11,7 @@ from core.engine_installer import get_engines_root
 from PyQt6.QtCore import QObject, pyqtSignal
 from core.config_manager import ConfigManager
 from core.hardware_detector import HardwareDetector
+from core.i18n import i18n
 from core.video.library import (
     get_video_output_dir,
     VIDEO_STYLE_PROMPT_MAP,
@@ -166,12 +167,12 @@ class VideoEngineManager(QObject):
             if any(k in low for k in ("loading", "t5", "umt5", "clip", "conditioner", "encode_prompt")):
                 if cur_pct < 24:
                     cur_pct = max(cur_pct, 16)
-                    self.stage_changed.emit(2, "Metin Kodlama")
-                    self.generation_progress.emit(cur_pct, "Model & Metin kodlayıcı çalışıyor...")
+                    self.stage_changed.emit(2, i18n.tr("logs.video.stage_encode"))
+                    self.generation_progress.emit(cur_pct, i18n.tr("logs.video.prog_encode"))
             elif any(k in low for k in ("decode_first_stage", "vae decode", "decoding", "writing video", "muxing")):
                 cur_pct = max(cur_pct, 88)
-                self.stage_changed.emit(4, "VAE & MP4")
-                self.generation_progress.emit(cur_pct, "Video VAE kareleri çözümlüyor...")
+                self.stage_changed.emit(4, i18n.tr("logs.video.stage_vae"))
+                self.generation_progress.emit(cur_pct, i18n.tr("logs.video.prog_vae"))
 
             m_load = re.search(r"(\d+)\s*/\s*(\d+)\s*-\s*[0-9.]+\s*(?:MB/s|GB/s|KB/s)", s, re.IGNORECASE)
             m_step = re.search(r"(\d+)\s*/\s*(\d+)\s*-\s*[0-9.]+\s*(?:s/it|it/s)", s, re.IGNORECASE) or re.search(r"step\s+(\d+)\s*/\s*(\d+)", s, re.IGNORECASE)
@@ -182,26 +183,26 @@ class VideoEngineManager(QObject):
                     cl, tl = int(m_load.group(1)), max(1, int(m_load.group(2)))
                     if cur_pct < 24:
                         cur_pct = max(cur_pct, min(23, int(10 + (cl / float(tl)) * 13)))
-                        self.stage_changed.emit(2, "Model Yükleme")
-                        self.generation_progress.emit(cur_pct, f"Ağırlıklar yükleniyor ({cl}/{tl})")
+                        self.stage_changed.emit(2, i18n.tr("logs.video.stage_load"))
+                        self.generation_progress.emit(cur_pct, i18n.tr("logs.video.prog_weights", cur=cl, tot=tl))
                 except Exception:
                     pass
             elif m_step:
                 try:
                     cs, ts = int(m_step.group(1)), max(1, int(m_step.group(2)))
                     if cs == 1 or cur_pct < 25:
-                        self.stage_changed.emit(3, "Video DiT")
+                        self.stage_changed.emit(3, i18n.tr("logs.video.stage_dit"))
                     cur_pct = max(cur_pct, min(86, int(25 + (cs / float(ts)) * 61)))
-                    self.generation_progress.emit(cur_pct, f"Video DiT • Adım {cs}/{ts}")
+                    self.generation_progress.emit(cur_pct, i18n.tr("logs.video.prog_step", cur=cs, tot=ts))
                 except Exception:
                     pass
             elif m_pct:
                 try:
                     frac = min(1.0, max(0.0, float(m_pct.group(1)) / 100.0))
                     if cur_pct < 25:
-                        self.stage_changed.emit(3, "Video DiT")
+                        self.stage_changed.emit(3, i18n.tr("logs.video.stage_dit"))
                     cur_pct = max(cur_pct, min(86, int(25 + frac * 61)))
-                    self.generation_progress.emit(cur_pct, f"Video sentezleniyor (%{int(frac * 100)})")
+                    self.generation_progress.emit(cur_pct, i18n.tr("logs.video.prog_pct", pct=int(frac * 100)))
                 except Exception:
                     pass
 
@@ -215,7 +216,7 @@ class VideoEngineManager(QObject):
 
         model_path = params.get("model_path", "")
         if not model_path or not os.path.isfile(model_path):
-            self.generation_finished.emit(False, "Seçili video model dosyası bulunamadı. Sağ panelden bir model paketi seçin.")
+            self.generation_finished.emit(False, i18n.tr("logs.video.model_missing"))
             return
 
         engine_key = str(params.get("engine_type") or "video_sd")
@@ -230,7 +231,7 @@ class VideoEngineManager(QObject):
 
         bin_path, active_backend = self.resolve_binary(engine_key, preferred_backend=req_backend)
         if not bin_path.is_file():
-            self.generation_finished.emit(False, f"{engine_key} video motoru kurulu değil ({bin_path}). Ayarlar -> Motor Yönetimi'nden kurun.")
+            self.generation_finished.emit(False, i18n.tr("logs.video.engine_missing", engine=engine_key, path=bin_path))
             return
 
         raw_prompt = (params.get("prompt") or "").strip()
@@ -265,8 +266,8 @@ class VideoEngineManager(QObject):
         env = os.environ.copy()
         env["LD_LIBRARY_PATH"] = f"{bin_path.parent}:{env.get('LD_LIBRARY_PATH', '')}"
 
-        self.stage_changed.emit(1, "Hazırlık")
-        self.generation_progress.emit(5, f"Video motoru hazırlanıyor ({engine_key} • {active_backend.upper()})...")
+        self.stage_changed.emit(1, i18n.tr("logs.video.stage_prep"))
+        self.generation_progress.emit(5, i18n.tr("logs.video.preparing", engine=engine_key, backend=active_backend.upper()))
 
         with tempfile.TemporaryDirectory(prefix="las_video_") as tmp:
             work_dir = Path(tmp)
@@ -283,19 +284,19 @@ class VideoEngineManager(QObject):
                 cmd = [str(bin_path), "animate", model_path, "--prompt", full_prompt, "--width", str(width), "--height", str(height), "--frames", str(frames), "--steps", str(steps), "--seed", str(seed_val), "--out", str(raw_out)]
                 rc, lines = self._run_process(cmd, env, str(work_dir), "cortiq")
                 if self._cancel_requested:
-                    self.generation_finished.emit(False, "Üretim kullanıcı tarafından durduruldu.")
+                    self.generation_finished.emit(False, i18n.tr("logs.video.stopped_by_user"))
                     return
                 if rc == 0 and raw_out.is_file():
                     raw_produced = raw_out
                 else:
-                    self.generation_finished.emit(False, f"Cortiq hatası: {' | '.join(lines[-3:])}")
+                    self.generation_finished.emit(False, i18n.tr("logs.video.cortiq_err", detail=" | ".join(lines[-3:])))
                     return
 
             elif engine_key == "video_ltx":
                 vae_path = (params.get("vae_path") or "").strip()
                 t5_path = (params.get("text_enc_path") or "").strip()
                 if not vae_path or not t5_path:
-                    self.generation_finished.emit(False, "ltx.cpp için sağ panelden VAE ve T5 Metin Kodlayıcı dosyalarını seçmelisiniz.")
+                    self.generation_finished.emit(False, i18n.tr("logs.video.ltx_missing_parts"))
                     return
                 # ltx-generate: boyut 32'nin katı, frames 8*n+1
                 lw = max(256, (width // 32) * 32)
@@ -339,10 +340,10 @@ class VideoEngineManager(QObject):
 
                 rc, lines = self._run_process(cmd, env, str(work_dir), "ltx-generate")
                 if self._cancel_requested:
-                    self.generation_finished.emit(False, "Üretim kullanıcı tarafından durduruldu.")
+                    self.generation_finished.emit(False, i18n.tr("logs.video.stopped_by_user"))
                     return
                 if rc != 0:
-                    self.generation_finished.emit(False, f"ltx-generate hatası (kod {rc}): {' | '.join(lines[-3:])}")
+                    self.generation_finished.emit(False, i18n.tr("logs.video.ltx_err", code=rc, detail=" | ".join(lines[-3:])))
                     return
 
                 # Tek video dosyası mı, yoksa kare dizisi (frame_*.png) mi oluştu?
@@ -353,8 +354,8 @@ class VideoEngineManager(QObject):
                     pngs = sorted(work_dir.glob("frame*.png"))
                     if pngs and shutil.which("ffmpeg"):
                         mux_mp4 = work_dir / "ltx_muxed.mp4"
-                        self.stage_changed.emit(4, "MP4 Birleştirme")
-                        self.generation_progress.emit(92, f"ffmpeg {len(pngs)} kareyi MP4 yapıyor...")
+                        self.stage_changed.emit(4, i18n.tr("logs.video.stage_mux"))
+                        self.generation_progress.emit(92, i18n.tr("logs.video.ffmpeg_muxing", count=len(pngs)))
                         # Esnek glob ile kareleri birleştir
                         subprocess.run(
                             ["ffmpeg", "-y", "-v", "error", "-framerate", str(fps), "-pattern_type", "glob",
@@ -364,7 +365,7 @@ class VideoEngineManager(QObject):
                         if mux_mp4.is_file():
                             raw_produced = mux_mp4
                 if raw_produced is None:
-                    self.generation_finished.emit(False, "ltx-generate tamamlandı fakat video/kare çıktısı oluşmadı.")
+                    self.generation_finished.emit(False, i18n.tr("logs.video.ltx_no_output"))
                     return
 
             else:
@@ -447,21 +448,21 @@ class VideoEngineManager(QObject):
                     cmd.extend(["--audio", audio_ref])
 
                 self.log_received.emit(
-                    f"[+] sd.cpp Video ({active_backend.upper()} • {width}x{height} • {frames} kare @ {fps} FPS • {steps} adım • CFG={cfg_scale})"
+                    i18n.tr("logs.video.sd_start", backend=active_backend.upper(), w=width, h=height, frames=frames, fps=fps, steps=steps, cfg=cfg_scale)
                 )
                 rc, lines = self._run_process(cmd, env, str(work_dir), "sd-video")
                 if self._cancel_requested:
-                    self.generation_finished.emit(False, "Üretim kullanıcı tarafından durduruldu.")
+                    self.generation_finished.emit(False, i18n.tr("logs.video.stopped_by_user"))
                     return
                 if rc != 0 or not raw_out.is_file():
-                    detail = " | ".join(lines[-3:]) if lines else f"çıkış kodu {rc}"
-                    self.generation_finished.emit(False, f"sd-video hatası (kod {rc}): {detail}")
+                    detail = " | ".join(lines[-3:]) if lines else i18n.tr("logs.music.exit_code", code=rc)
+                    self.generation_finished.emit(False, i18n.tr("logs.video.sd_err", code=rc, detail=detail))
                     return
                 raw_produced = raw_out
 
             # Hedef formata dönüştür / taşı (MP4 H.264 / WebM / GIF / WebP)
-            self.stage_changed.emit(4, "Paketleme")
-            self.generation_progress.emit(94, f"Video {out_fmt.upper()} olarak kaydediliyor...")
+            self.stage_changed.emit(4, i18n.tr("logs.video.stage_pack"))
+            self.generation_progress.emit(94, i18n.tr("logs.video.packing", fmt=out_fmt.upper()))
             ok_exp, msg_exp = export_video_format(str(raw_produced), str(final_dst), out_fmt)
             if not ok_exp:
                 # ffmpeg yoksa ham dosyayı koru
@@ -490,6 +491,6 @@ class VideoEngineManager(QObject):
                 "seed": seed_val,
                 "created": int(time.time()),
             })
-            self.stage_changed.emit(5, "Tamamlandı")
-            self.generation_progress.emit(100, f"✓ Video üretildi ({elapsed:.1f} sn)")
-            self.generation_finished.emit(True, f"✓ Video üretildi ({active_backend.upper()} • {elapsed:.1f} sn): {final_dst.name}")
+            self.stage_changed.emit(5, i18n.tr("logs.video.stage_done"))
+            self.generation_progress.emit(100, i18n.tr("logs.video.done_prog", elapsed=f"{elapsed:.1f}"))
+            self.generation_finished.emit(True, i18n.tr("logs.video.done", backend=active_backend.upper(), elapsed=f"{elapsed:.1f}", name=final_dst.name))

@@ -5,7 +5,10 @@ import tempfile
 import unittest
 from pathlib import Path
 from core.logger import setup_logging, get_logger
-from core.ui_translator import TR_TO_EN_EXACT
+from core.i18n import i18n
+from core.ui_translator import TR_TO_EN_EXACT, translate_log_text
+from core.llama_engine import diagnose_llama_error
+from core.command_safety import assess_command_safety
 
 
 def _flatten_json(obj, prefix=""):
@@ -58,6 +61,50 @@ class TestLoggerAndI18n(unittest.TestCase):
         for tr_k, en_v in TR_TO_EN_EXACT.items():
             self.assertTrue(tr_k.strip(), "Boş TR anahtarı bulundu")
             self.assertTrue(en_v.strip(), f"Boş EN çevirisi bulundu: {tr_k}")
+
+    def test_en_lang_values_contain_no_turkish_diacritics(self):
+        root = Path(__file__).resolve().parent.parent
+        en_data = json.loads((root / "lang" / "en.json").read_text(encoding="utf-8"))
+        en_flat = _flatten_json(en_data)
+        tr_re = re.compile(r"[çğıöşüÇĞİÖŞÜ]")
+        for k, v in en_flat.items():
+            if k == "settings.lang_tr":
+                continue
+            if isinstance(v, str):
+                self.assertIsNone(tr_re.search(v), f"en.json içinde Türkçe karakter kaldı: {k} = {v!r}")
+            elif isinstance(v, list):
+                for item in v:
+                    if isinstance(item, str):
+                        self.assertIsNone(tr_re.search(item), f"en.json liste öğesinde Türkçe karakter kaldı: {k} = {item!r}")
+
+    def test_bilingual_logs_and_diagnostics(self):
+        prev_lang = i18n.current_lang
+        try:
+            i18n.set_language("tr")
+            tr_diag = diagnose_llama_error(["unknown pre-tokenizer type: 'qwen4'"])
+            self.assertIn("qwen4", tr_diag)
+            self.assertIn("güncelleyin", tr_diag.lower())
+            tr_safe = assess_command_safety("rm -rf /tmp/test")
+            self.assertTrue(any("sistem" in r.lower() or "değiştiren" in r.lower() for r in tr_safe.reasons))
+
+            i18n.set_language("en")
+            en_diag = diagnose_llama_error(["unknown pre-tokenizer type: 'qwen4'"])
+            self.assertIn("qwen4", en_diag)
+            self.assertIn("update llama.cpp", en_diag.lower())
+            self.assertNotRegex(en_diag, r"[çğıöşüÇĞİÖŞÜ]")
+
+            en_safe = assess_command_safety("rm -rf /tmp/test")
+            self.assertTrue(any("modifying" in r.lower() or "destructive" in r.lower() for r in en_safe.reasons))
+            self.assertNotRegex(" ".join(en_safe.reasons), r"[çğıöşüÇĞİÖŞÜ]")
+
+            tr_line = translate_log_text("[+] Temel motorlar kuruluyor...")
+            self.assertIn("Core engines", tr_line)
+            self.assertIn("installing...", tr_line)
+            # Ham llama/sd-cli satırları bozulmamalı
+            raw_llama = "[llama] llama_model_load: error"
+            self.assertEqual(translate_log_text(raw_llama), raw_llama)
+        finally:
+            i18n.set_language(prev_lang)
 
 
 if __name__ == "__main__":

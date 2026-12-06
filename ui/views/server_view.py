@@ -199,8 +199,9 @@ class ServerView(QWidget):
     @pyqtSlot(str)
     def _refresh_active_model_badge(self, state: str):
         if state in ("loaded", "active") and self.llm_engine.current_model_name:
+            lbl = i18n.pick("● Model Yüklü:", "● Model Loaded:")
             self.active_model_badge.setText(
-                f"● Model Yüklü: {self.llm_engine.current_model_name} [{self.llm_engine.current_backend.upper()}]"
+                f"{lbl} {self.llm_engine.current_model_name} [{self.llm_engine.current_backend.upper()}]"
             )
             self.active_model_badge.setProperty("class", "badge-live")
         elif state == "loading":
@@ -224,34 +225,36 @@ class ServerView(QWidget):
                 r = s.get(f"http://127.0.0.1:{port}/v1/models", headers=headers, timeout=3)
                 if r.status_code == 200:
                     models = [m.get("id", "?") for m in r.json().get("data", [])]
-                    info = ", ".join(models) if models else "Sunucu aktif (henüz model yüklü değil)"
+                    info = ", ".join(models) if models else i18n.tr("logs.server.ping_no_model")
                     self.ping_finished.emit(True, f"HTTP 200 OK — {info}")
                 else:
                     self.ping_finished.emit(False, f"HTTP {r.status_code}: {r.text[:140]}")
             except Exception as e:
-                self.ping_finished.emit(False, f"Bağlantı başarısız: {e}")
+                self.ping_finished.emit(False, i18n.tr("logs.server.ping_fail", err=e))
 
         threading.Thread(target=worker, daemon=True).start()
 
     @pyqtSlot(bool, str)
     def _on_ping_finished(self, ok: bool, msg: str):
         self.ping_btn.setEnabled(True)
-        self._append_console_log(f"[TEST {'✓' if ok else 'HATA'}] {msg}")
+        err_lbl = i18n.pick("HATA", "ERR")
+        self._append_console_log(f"[TEST {'✓' if ok else err_lbl}] {msg}")
 
     def _copy_endpoint(self):
         QApplication.clipboard().setText(self.endpoint_lbl.text())
-        self.copy_url_btn.setText("Kopyalandı ✓")
+        self.copy_url_btn.setText(i18n.tr("chat.btn_copied", "Kopyalandı ✓"))
 
     def _copy_curl(self):
         url = self.endpoint_lbl.text()
         key = self.apikey_edit.text().strip()
         auth = f' -H "Authorization: Bearer {key}"' if key else ""
+        hello = i18n.pick("Merhaba!", "Hello!")
         cmd = (
             f'curl -s {url}/chat/completions -H "Content-Type: application/json"{auth} '
-            f'-d \'{{"messages":[{{"role":"user","content":"Merhaba!"}}]}}\''
+            f'-d \'{{"messages":[{{"role":"user","content":"{hello}"}}]}}\''
         )
         QApplication.clipboard().setText(cmd)
-        self.copy_curl_btn.setText("Kopyalandı ✓")
+        self.copy_curl_btn.setText(i18n.tr("chat.btn_copied", "Kopyalandı ✓"))
 
     @pyqtSlot(str)
     def _append_console_log(self, line: str):
