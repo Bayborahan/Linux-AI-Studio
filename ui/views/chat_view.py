@@ -146,13 +146,18 @@ SYSTEM_PROMPTS = {
 
 ATTACHABLE_TEXT_EXTS = {
     ".txt", ".md", ".py", ".c", ".cpp", ".h", ".hpp", ".rs", ".go",
-    ".js", ".ts", ".json", ".yaml", ".yml", ".sh", ".ini", ".cfg", ".csv", ".log", ".svg", ".html", ".css", ".pdf"
+    ".js", ".ts", ".tsx", ".jsx", ".json", ".yaml", ".yml", ".toml", ".xml", ".sql",
+    ".sh", ".bash", ".zsh", ".ini", ".cfg", ".conf", ".csv", ".tsv", ".log", ".svg",
+    ".html", ".css", ".pdf", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp",
+    ".epub", ".fb2", ".rtf", ".torrent",
 }
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
 
 
 class ChatInputEdit(QTextEdit):
     send_requested = pyqtSignal()
+    files_pasted = pyqtSignal(list)
+    image_pasted = pyqtSignal(object)
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
@@ -160,6 +165,20 @@ class ChatInputEdit(QTextEdit):
             event.accept()
             return
         super().keyPressEvent(event)
+
+    def insertFromMimeData(self, source):
+        if source is not None:
+            if source.hasUrls():
+                local_files = [u.toLocalFile() for u in source.urls() if u.isLocalFile() and os.path.isfile(u.toLocalFile())]
+                if local_files:
+                    self.files_pasted.emit(local_files)
+                    return
+            if source.hasImage():
+                img = source.imageData()
+                if img is not None:
+                    self.image_pasted.emit(img)
+                    return
+        super().insertFromMimeData(source)
 
 
 class ChatStreamWorker(QThread):
@@ -545,7 +564,7 @@ class ChatView(QWidget):
         self._is_generating = False
         self._active_turn = None
         self._active_turn_id = ""
-        self._attached_image = None
+        self._attached_images = []
         self._attached_files = []
         self._msg_seq = 0
         self._loop_turn = 0
@@ -817,13 +836,27 @@ class ChatView(QWidget):
         self.scroll_area.viewport().installEventFilter(self)
         chat_col.addWidget(self.scroll_area, 1)
 
-        # Ekli Dosya & Görsel Şeridi
+        # Ekli Dosya & Görsel Şeridi (yatay kaydırılabilir — çoklu eklerde pencereyi taşırmaz)
         self.attach_bar = QFrame()
         self.attach_bar.setProperty("class", "settings-group")
         self.attach_bar.setVisible(False)
-        self.attach_bar_layout = QHBoxLayout(self.attach_bar)
-        self.attach_bar_layout.setContentsMargins(8, 4, 8, 4)
+        self.attach_bar.setMaximumHeight(54)
+        ab_outer = QHBoxLayout(self.attach_bar)
+        ab_outer.setContentsMargins(6, 3, 6, 3)
+        ab_outer.setSpacing(6)
+        self.attach_scroll = QScrollArea()
+        self.attach_scroll.setWidgetResizable(True)
+        self.attach_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.attach_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.attach_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.attach_scroll.setStyleSheet("background: transparent;")
+        self.attach_inner = QWidget()
+        self.attach_inner.setStyleSheet("background: transparent;")
+        self.attach_bar_layout = QHBoxLayout(self.attach_inner)
+        self.attach_bar_layout.setContentsMargins(2, 2, 2, 2)
         self.attach_bar_layout.setSpacing(6)
+        self.attach_scroll.setWidget(self.attach_inner)
+        ab_outer.addWidget(self.attach_scroll, 1)
         chat_col.addWidget(self.attach_bar)
 
         # Alt Giriş Barı
@@ -848,7 +881,10 @@ class ChatView(QWidget):
         self.attach_btn.setIcon(load_svg_icon("ui_attach.svg", "#60a5fa", 18))
         self.attach_btn.setIconSize(QSize(18, 18))
         self.attach_btn.setFixedSize(40, 68)
-        self.attach_btn.setToolTip("Görsel, Kod veya Belge ekle (Sürükle-bırak destekli)")
+        self.attach_btn.setToolTip(i18n.pick(
+            "Birden fazla görsel, kod veya belge ekle (Ctrl/Shift ile çoklu seçim, sürükle-bırak ve Ctrl+V destekli)",
+            "Attach multiple images, code, or documents (multi-select, drag & drop, and Ctrl+V supported)",
+        ))
         self.attach_btn.clicked.connect(self._pick_any_file)
 
         self.screen_btn = QPushButton()
@@ -868,6 +904,8 @@ class ChatView(QWidget):
         self.input_field.setObjectName("ChatInput")
         self.input_field.setFixedHeight(68)
         self.input_field.send_requested.connect(self._handle_send)
+        self.input_field.files_pasted.connect(self._attach_multiple_paths)
+        self.input_field.image_pasted.connect(self._attach_pasted_qimage)
 
         self.send_btn = QPushButton()
         self.send_btn.setProperty("class", "primary-btn")
@@ -926,42 +964,57 @@ class ChatView(QWidget):
         self._attach_image(png_path)
         self.input_field.setFocus()
 
-    # ---- Çoklu Dosya Sürükle-Bırak ----
+    # ---- Çoklu Dosya Sürükle-Bırak & Çoklu Seçim ----
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
             for url in event.mimeData().urls():
-                ext = Path(url.toLocalFile()).suffix.lower()
-                if ext in IMAGE_EXTS or ext in ATTACHABLE_TEXT_EXTS:
+                fp = url.toLocalFile()
+                if fp and os.path.isfile(fp):
                     event.acceptProposedAction()
                     return
         super().dragEnterEvent(event)
 
     def dropEvent(self, event):
         if event.mimeData().hasUrls():
-            accepted = False
-            for url in event.mimeData().urls():
-                fp = url.toLocalFile()
-                ext = Path(fp).suffix.lower()
-                if ext in IMAGE_EXTS:
-                    self._attach_image(fp); accepted = True
-                elif ext in ATTACHABLE_TEXT_EXTS:
-                    self._attach_text_file(fp); accepted = True
-            if accepted:
+            paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile() and os.path.isfile(url.toLocalFile())]
+            if paths:
+                self._attach_multiple_paths(paths)
                 event.acceptProposedAction()
                 return
         super().dropEvent(event)
 
     def _pick_any_file(self):
-        fp, _ = QFileDialog.getOpenFileName(
-            self, "Görsel, Kod veya Belge Seç", os.path.expanduser("~"),
-            "Desteklenenler (*.png *.jpg *.jpeg *.webp *.bmp *.py *.c *.cpp *.h *.sh *.md *.txt *.json *.yaml *.csv *.log *.svg *.pdf);;Tümü (*)"
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            i18n.pick("Görsel, Kod veya Belge Seç (Çoklu Seçim)", "Select Images, Code or Documents (Multi-Select)"),
+            os.path.expanduser("~"),
+            "Desteklenenler (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.py *.c *.cpp *.h *.rs *.go *.js *.ts *.sh *.md *.txt *.json *.yaml *.yml *.csv *.tsv *.log *.svg *.html *.css *.pdf *.docx *.xlsx *.pptx *.odt *.ods *.epub *.torrent);;Görseller (*.png *.jpg *.jpeg *.webp *.bmp *.gif);;Belgeler & Kod (*.pdf *.docx *.xlsx *.pptx *.epub *.txt *.md *.py *.json *.csv);;Tümü (*)",
         )
-        if not fp:
-            return
-        if Path(fp).suffix.lower() in IMAGE_EXTS:
-            self._attach_image(fp)
-        else:
-            self._attach_text_file(fp)
+        if files:
+            self._attach_multiple_paths(files)
+
+    def _attach_multiple_paths(self, paths: list):
+        for fp in (paths or []):
+            if not fp or not os.path.isfile(fp):
+                continue
+            ext = Path(fp).suffix.lower()
+            if ext in IMAGE_EXTS:
+                self._attach_image(fp)
+            else:
+                self._attach_text_file(fp)
+
+    def _attach_pasted_qimage(self, qimg):
+        try:
+            cap_dir = Path(os.path.expanduser("~/.config/linux_ai_studio/tmp_captures"))
+            cap_dir.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            cap_dir = Path(tempfile.gettempdir())
+        dst = cap_dir / f"paste_{int(time.time() * 1000)}.png"
+        try:
+            if hasattr(qimg, "save") and qimg.save(str(dst), "PNG") and dst.is_file():
+                self._attach_image(str(dst))
+        except Exception:
+            pass
 
     def _capture_screen_to_chat(self):
         """Masaüstü ekran görüntüsünü yakalayıp Vision LLM için sohbete ekler (Qt + Wayland/X11 yedekleri)."""
@@ -1071,41 +1124,73 @@ class ChatView(QWidget):
                 w.setStyleSheet("border: 1px solid rgba(56,189,248,0.35); border-radius: 10px;")
         self.chat_search_count_lbl.setText(f"{self._search_idx + 1}/{len(self._search_matches)}")
 
+    @property
+    def _attached_image(self):
+        return self._attached_images[0] if self._attached_images else None
+
+    @_attached_image.setter
+    def _attached_image(self, val):
+        if val is None:
+            self._attached_images = []
+        else:
+            self._attached_images = [val]
+
     def _attach_image(self, fp: str):
         if not os.path.isfile(fp):
             return
         ext = Path(fp).suffix.lower().lstrip(".")
         mime = "image/jpeg" if ext == "jpg" else f"image/{ext or 'png'}"
+        norm_p = os.path.abspath(fp)
         try:
             b64 = base64.b64encode(Path(fp).read_bytes()).decode("utf-8")
-            self._attached_image = {"path": fp, "mime": mime, "b64": b64, "name": Path(fp).name}
+            self._attached_images = [im for im in self._attached_images if os.path.abspath(im["path"]) != norm_p]
+            self._attached_images.append({"path": norm_p, "mime": mime, "b64": b64, "name": Path(fp).name})
             self._rebuild_attach_bar()
         except Exception as e:
             QMessageBox.warning(self, "Görsel Hatası", str(e))
+
+    def _remove_attached_image(self, path_str: str):
+        norm_p = os.path.abspath(path_str)
+        self._attached_images = [im for im in self._attached_images if os.path.abspath(im["path"]) != norm_p]
+        self._rebuild_attach_bar()
 
     def _attach_text_file(self, fp: str):
         if not os.path.isfile(fp):
             return
         p = Path(fp)
+        ext = p.suffix.lower()
+        norm_p = os.path.abspath(fp)
         try:
-            if p.suffix.lower() == ".pdf":
-                content = subprocess.check_output(["pdftotext", fp, "-"], stderr=subprocess.DEVNULL, text=True, timeout=15)
+            if ext in (".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp"):
+                from core.library.parsers import extract_office_text
+                info = extract_office_text(fp, max_chars=36000)
+                content = str(info.get("text") or "")
+            elif ext in (".epub", ".fb2", ".rtf", ".pdf"):
+                from core.library.parsers import extract_ebook_text
+                info = extract_ebook_text(fp, max_chars=36000)
+                content = str(info.get("text") or "")
+                if not content and ext == ".pdf":
+                    content = subprocess.check_output(["pdftotext", fp, "-"], stderr=subprocess.DEVNULL, text=True, timeout=15)
+            elif ext == ".torrent":
+                from core.library.parsers import parse_torrent_file
+                info = parse_torrent_file(fp)
+                content = json.dumps(info, ensure_ascii=False, indent=2)
             else:
                 content = p.read_text(encoding="utf-8", errors="ignore")
             content = content[:36000]
-            self._attached_files = [f for f in self._attached_files if f["name"] != p.name]
-            self._attached_files.append({"name": p.name, "content": content})
+            self._attached_files = [f for f in self._attached_files if f.get("path", f["name"]) != norm_p]
+            self._attached_files.append({"name": p.name, "path": norm_p, "content": content})
             self._rebuild_attach_bar()
         except Exception as e:
             QMessageBox.warning(self, "Dosya Okuma Hatası", str(e))
 
     def _clear_all_attachments(self):
-        self._attached_image = None
+        self._attached_images = []
         self._attached_files = []
         self._rebuild_attach_bar()
 
-    def _remove_attached_file(self, fname: str):
-        self._attached_files = [f for f in self._attached_files if f["name"] != fname]
+    def _remove_attached_file(self, key: str):
+        self._attached_files = [f for f in self._attached_files if f.get("path", f["name"]) != key and f["name"] != key]
         self._rebuild_attach_bar()
 
     def _rebuild_attach_bar(self):
@@ -1113,25 +1198,35 @@ class ChatView(QWidget):
             it = self.attach_bar_layout.takeAt(0)
             if it.widget():
                 it.widget().deleteLater()
-        has_any = bool(self._attached_image or self._attached_files)
-        self.attach_bar.setVisible(has_any)
-        if not has_any:
+        total_cnt = len(self._attached_images) + len(self._attached_files)
+        self.attach_bar.setVisible(total_cnt > 0)
+        if total_cnt == 0:
             return
-        if self._attached_image:
+        if total_cnt >= 2:
+            clr_all = QPushButton(i18n.pick(f"✖ Tümü ({total_cnt})", f"✖ All ({total_cnt})"))
+            clr_all.setProperty("class", "mini-btn")
+            clr_all.setToolTip(i18n.pick("Tüm ekli görsel ve dosyaları kaldır", "Clear all attached images and files"))
+            clr_all.clicked.connect(self._clear_all_attachments)
+            self.attach_bar_layout.addWidget(clr_all)
+        for im in self._attached_images:
+            im_path = im["path"]
             thumb = QLabel()
-            pix = QPixmap(self._attached_image["path"])
+            pix = QPixmap(im_path)
             if not pix.isNull():
-                thumb.setPixmap(pix.scaled(32, 32, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+                thumb.setPixmap(pix.scaled(30, 30, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
             self.attach_bar_layout.addWidget(thumb)
-            chip = QPushButton(f"🖼 {self._attached_image['name']} ✖")
+            chip = QPushButton(f"🖼 {im['name'][:24]} ✖")
             chip.setProperty("class", "mini-btn")
-            chip.clicked.connect(lambda: (setattr(self, "_attached_image", None), self._rebuild_attach_bar()))
+            chip.setToolTip(im_path)
+            chip.clicked.connect(lambda _c=False, p=im_path: self._remove_attached_image(p))
             self.attach_bar_layout.addWidget(chip)
         for af in self._attached_files:
             fn = af["name"]
-            chip = QPushButton(f"📎 {fn} ({len(af['content']) // 1024 or 1} KB) ✖")
+            fk = af.get("path", fn)
+            chip = QPushButton(f"📎 {fn[:26]} ({len(af['content']) // 1024 or 1} KB) ✖")
             chip.setProperty("class", "mini-btn")
-            chip.clicked.connect(lambda _c, name=fn: self._remove_attached_file(name))
+            chip.setToolTip(fk)
+            chip.clicked.connect(lambda _c=False, key=fk: self._remove_attached_file(key))
             self.attach_bar_layout.addWidget(chip)
         self.attach_bar_layout.addStretch()
 
@@ -1411,7 +1506,7 @@ class ChatView(QWidget):
         if self._is_generating:
             return
         raw_text = self.input_field.toPlainText().strip()
-        has_img = self._attached_image is not None
+        has_img = bool(self._attached_images)
         has_files = bool(self._attached_files)
         if not raw_text and not has_img and not has_files:
             return
@@ -1439,8 +1534,12 @@ class ChatView(QWidget):
             self._run_ai_council(raw_text)
             return
 
-        text = raw_text or ("Bu görseli detaylı analiz edip açıkla." if has_img else "Ekli dosyaları inceleyip özetle.")
-        img_path = None
+        text = raw_text or (
+            ("Bu görselleri detaylı analiz edip karşılaştır / açıkla." if len(self._attached_images) > 1 else "Bu görseli detaylı analiz edip açıkla.")
+            if has_img else "Ekli dosyaları inceleyip özetle."
+        )
+        img_paths = [im["path"] for im in self._attached_images]
+        img_path = img_paths[0] if img_paths else None
         attached_names = [f["name"] for f in self._attached_files]
 
         file_prefix = ""
@@ -1449,13 +1548,13 @@ class ChatView(QWidget):
             file_prefix = "\n\n".join(blocks) + "\n\n"
 
         if has_img:
-            img_path = self._attached_image["path"]
-            self._last_user_img_path = img_path
+            self._last_user_img_path = img_paths[-1]
             full_text = file_prefix + text
-            api_content = [
-                {"type": "text", "text": full_text},
-                {"type": "image_url", "image_url": {"url": f"data:{self._attached_image['mime']};base64,{self._attached_image['b64']}"}}
-            ]
+            api_content = [{"type": "text", "text": full_text}]
+            for im in self._attached_images:
+                api_content.append(
+                    {"type": "image_url", "image_url": {"url": f"data:{im['mime']};base64,{im['b64']}"}}
+                )
             display_text = text
         else:
             api_content = file_prefix + text
@@ -1467,14 +1566,23 @@ class ChatView(QWidget):
                     display_text = f"{text}\n\n[RAG: {', '.join(sources)}]"
 
         self._clear_all_attachments()
-        self._dispatch_user_message(display_text=display_text, api_content=api_content, img_path=img_path, attachments=attached_names)
+        self._dispatch_user_message(
+            display_text=display_text,
+            api_content=api_content,
+            img_path=img_path,
+            img_paths=img_paths,
+            attachments=attached_names,
+        )
 
-    def _dispatch_user_message(self, display_text: str, api_content, img_path: str = None, attachments: list = None):
+    def _dispatch_user_message(self, display_text: str, api_content, img_path: str = None, attachments: list = None, img_paths: list = None):
         uid = self._new_msg_id()
         ts = time.strftime("%H:%M")
+        resolved_imgs = list(img_paths or ([img_path] if img_path else []))
         msg_obj = {
             "id": uid, "role": "user", "content": api_content,
-            "display": display_text, "img_path": img_path or "",
+            "display": display_text,
+            "img_path": resolved_imgs[0] if resolved_imgs else "",
+            "img_paths": resolved_imgs,
             "attachments": list(attachments or []), "ts": ts
         }
         self._messages.append(msg_obj)
@@ -2735,6 +2843,7 @@ class ChatView(QWidget):
             msg_id=msg_obj["id"],
             display_text=str(msg_obj.get("display") or msg_obj.get("content") or ""),
             img_path=msg_obj.get("img_path") or None,
+            img_paths=msg_obj.get("img_paths") or [],
             attachments=msg_obj.get("attachments") or [],
             timestamp=msg_obj.get("ts") or "",
             parent=self.messages_widget
@@ -2881,6 +2990,7 @@ class ChatView(QWidget):
                 "content": c,
                 "display": m.get("display", ""),
                 "img_path": m.get("img_path", ""),
+                "img_paths": m.get("img_paths", []),
                 "attachments": m.get("attachments", []),
                 "ts": m.get("ts", ""),
                 "thinking": m.get("thinking", ""),

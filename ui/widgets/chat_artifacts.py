@@ -12,7 +12,7 @@ import threading
 import subprocess
 from pathlib import Path
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
     QFrame, QTextEdit, QApplication, QFileDialog, QInputDialog,
     QLineEdit, QSlider, QColorDialog, QScrollArea, QSizePolicy,
     QTableWidget, QTableWidgetItem, QHeaderView
@@ -1685,7 +1685,7 @@ class UserTurnWidget(QWidget):
     edit_requested = pyqtSignal(str)
     fork_requested = pyqtSignal(str)
 
-    def __init__(self, msg_id: str, display_text: str, img_path: str = None, attachments: list = None, timestamp: str = "", parent=None):
+    def __init__(self, msg_id: str, display_text: str, img_path: str = None, attachments: list = None, timestamp: str = "", img_paths: list = None, parent=None):
         super().__init__(parent)
         self.msg_id = msg_id
 
@@ -1699,22 +1699,42 @@ class UserTurnWidget(QWidget):
         bf.setContentsMargins(12, 9, 12, 9)
         bf.setSpacing(6)
 
-        if img_path and os.path.isfile(img_path):
-            pix = QPixmap(img_path)
+        all_imgs = []
+        for p in (img_paths or []):
+            if p and os.path.isfile(p) and p not in all_imgs:
+                all_imgs.append(p)
+        if img_path and os.path.isfile(img_path) and img_path not in all_imgs:
+            all_imgs.insert(0, img_path)
+
+        if len(all_imgs) == 1:
+            pix = QPixmap(all_imgs[0])
             if not pix.isNull():
                 im_lbl = QLabel()
                 im_lbl.setPixmap(pix.scaledToWidth(220, Qt.TransformationMode.SmoothTransformation))
+                im_lbl.setToolTip(os.path.basename(all_imgs[0]))
                 bf.addWidget(im_lbl)
+        elif len(all_imgs) > 1:
+            img_grid = QGridLayout()
+            img_grid.setContentsMargins(0, 0, 0, 0)
+            img_grid.setSpacing(6)
+            for idx, ip in enumerate(all_imgs):
+                pix = QPixmap(ip)
+                if not pix.isNull():
+                    im_lbl = QLabel()
+                    im_lbl.setPixmap(pix.scaled(140, 140, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+                    im_lbl.setToolTip(os.path.basename(ip))
+                    img_grid.addWidget(im_lbl, idx // 3, idx % 3)
+            bf.addLayout(img_grid)
 
         if attachments:
-            att_row = QHBoxLayout()
-            att_row.setSpacing(4)
-            for fn in attachments:
+            att_grid = QGridLayout()
+            att_grid.setContentsMargins(0, 0, 0, 0)
+            att_grid.setSpacing(4)
+            for idx, fn in enumerate(attachments):
                 c = QLabel(f"📎 {fn}")
                 c.setProperty("class", "file-chip")
-                att_row.addWidget(c)
-            att_row.addStretch()
-            bf.addLayout(att_row)
+                att_grid.addWidget(c, idx // 3, idx % 3)
+            bf.addLayout(att_grid)
 
         txt_lbl = QLabel(display_text)
         txt_lbl.setWordWrap(True)

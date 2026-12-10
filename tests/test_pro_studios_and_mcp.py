@@ -375,6 +375,119 @@ class TestProStudiosAndMCP(unittest.TestCase):
                 d.close()
         app.processEvents()
 
+    def test_chat_multi_image_and_multi_file_attachments(self):
+        from PyQt6.QtCore import QObject, pyqtSignal
+        from PyQt6.QtWidgets import QApplication
+        from ui.views.chat_view import ChatView
+        from ui.widgets.chat_artifacts import UserTurnWidget
+
+        class _FakeLLM(QObject):
+            state_changed = pyqtSignal(str)
+            log_received = pyqtSignal(str)
+            metrics_updated = pyqtSignal(dict)
+            current_model_path = ""
+            current_model_name = "gemma-4"
+            current_backend = "vulkan"
+            ctx_size = 8192
+            internal_port = 18080
+            slots_poller = mock.MagicMock(_active=False)
+
+            def is_running(self):
+                return False
+
+            def is_loading(self):
+                return False
+
+            def get_process_memory_gb(self):
+                return 0.0
+
+            def set_tool_active(self, _a, _b=""):
+                pass
+
+        class _FakeCfg:
+            def get(self, _k, default=None):
+                return default
+
+            def set(self, _k, _v):
+                pass
+
+        class _FakeStore:
+            def get_model_config(self, _p, _m=None):
+                return {}
+
+        class _FakeRAG:
+            def get_summary(self):
+                return ([], 0)
+
+            def get_stats(self):
+                return (0, 0)
+
+            def build_augmented_prompt(self, t, top_k=4):
+                return (t, [])
+
+        from core.library.indexer import LibraryManager
+        from core.chat_memory import UserMemoryStore
+        from core.chat_macros import ChatMacroManager
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            chats_json = Path(td) / "chats.json"
+            fake_cfg = _FakeCfg()
+            with mock.patch("ui.views.chat_view.ConfigManager", return_value=fake_cfg), \
+                 mock.patch("ui.views.chat_view.ModelConfigStore", return_value=_FakeStore()), \
+                 mock.patch("ui.views.chat_view.RAGManager", return_value=_FakeRAG()), \
+                 mock.patch("ui.views.chat_view.CHATS_DB_PATH", chats_json):
+                eng = _FakeLLM()
+                view = ChatView(
+                    eng,
+                    library_manager=LibraryManager(db_path=str(Path(td) / "lib.db"), config=fake_cfg),
+                    memory_store=UserMemoryStore(db_path=str(Path(td) / "mem.json")),
+                    macro_manager=ChatMacroManager(db_path=str(Path(td) / "mac.json")),
+                    mcp_manager=MCPClientManager(MCPConfigStore(str(Path(td) / "mcp.json"))),
+                )
+                try:
+                    i1 = Path(td) / "a.png"
+                    i2 = Path(td) / "b.png"
+                    f1 = Path(td) / "notes.txt"
+                    f2 = Path(td) / "code.py"
+                    Image.new("RGB", (64, 64), (200, 50, 50)).save(i1)
+                    Image.new("RGB", (64, 64), (50, 180, 90)).save(i2)
+                    f1.write_text("Alpha notes content", encoding="utf-8")
+                    f2.write_text("def hello(): return 42", encoding="utf-8")
+
+                    view._attach_multiple_paths([str(i1), str(i2), str(f1), str(f2)])
+                    self.assertEqual(len(view._attached_images), 2)
+                    self.assertEqual(len(view._attached_files), 2)
+
+                    view._remove_attached_image(str(i1))
+                    self.assertEqual(len(view._attached_images), 1)
+                    view._attach_image(str(i1))
+                    self.assertEqual(len(view._attached_images), 2)
+
+                    view.input_field.setPlainText("Compare both images and files")
+                    view._handle_send()
+                    self.assertEqual(len(view._attached_images), 0)
+                    self.assertEqual(len(view._attached_files), 0)
+
+                    user_msgs = [m for m in view._messages if m.get("role") == "user"]
+                    self.assertEqual(len(user_msgs), 1)
+                    um = user_msgs[0]
+                    self.assertEqual(len(um.get("img_paths", [])), 2)
+                    self.assertEqual(len(um.get("attachments", [])), 2)
+                    content = um["content"]
+                    self.assertIsInstance(content, list)
+                    img_blocks = [b for b in content if isinstance(b, dict) and b.get("type") == "image_url"]
+                    txt_blocks = [b for b in content if isinstance(b, dict) and b.get("type") == "text"]
+                    self.assertEqual(len(img_blocks), 2)
+                    self.assertIn("Alpha notes content", txt_blocks[0]["text"])
+                    self.assertIn("def hello(): return 42", txt_blocks[0]["text"])
+
+                    ut = UserTurnWidget("u1", "hi", img_paths=[str(i1), str(i2)], attachments=["notes.txt", "code.py"])
+                    self.assertIsNotNone(ut)
+                    ut.close()
+                finally:
+                    view.close()
+        app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
