@@ -21,9 +21,16 @@ from core.web_tools import _vtt_or_srt_to_timestamped_lines, fetch_youtube_trans
 
 def find_whisper_backend() -> dict:
     """Sistemde kurulu yerel Whisper motorunu (whisper.cpp veya python whisper) ve modelini arar."""
+    from core.engine_installer import get_engines_root
+    eng_root = get_engines_root()
     search_bins = [
+        str(eng_root / "Whisper" / "vulkan" / "whisper-cli"),
+        str(eng_root / "Whisper" / "cuda" / "whisper-cli"),
+        str(eng_root / "Whisper" / "cpu" / "whisper-cli"),
         shutil.which("whisper-cli"),
         shutil.which("whisper-cpp"),
+        os.path.expanduser("~/.local/share/linux_ai_studio/engines/Whisper/vulkan/whisper-cli"),
+        os.path.expanduser("~/.local/share/linux_ai_studio/engines/Whisper/cpu/whisper-cli"),
         os.path.expanduser("~/.local/share/linux_ai_studio/engines/whisper/whisper-cli"),
         os.path.expanduser("~/.local/share/linux_ai_studio/engines/whisper.cpp/build/bin/whisper-cli"),
     ]

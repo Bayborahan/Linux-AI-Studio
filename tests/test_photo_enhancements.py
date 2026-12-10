@@ -101,6 +101,56 @@ class TestPhotoEnhancements(unittest.TestCase):
         self.assertIn("masterpiece", exp.lower())
         self.assertIn("rainy atmosphere", exp.lower())
 
+    def test_flux2_klein_9b_vs_4b_encoder_recommendation_and_preflight(self):
+        from unittest.mock import patch
+        from core.media_bundle_analyzer import (
+            detect_flux_klein_tier,
+            get_recommended_companions_for_repo,
+            validate_companion_compatibility,
+        )
+        from core.photo.engine import preflight_check_photo_components
+
+        # 1) Klein 9B (PornMaster-flux2-klein-9b) -> Qwen3-8B + Uncensored ilk sırada!
+        rec_9b = get_recommended_companions_for_repo("VenerableRolliPolli/PornMaster-flux2-klein-9b", "photo")
+        self.assertTrue(rec_9b["is_uncensored"])
+        keys_9b = [g["key"] for g in rec_9b["groups"]]
+        self.assertIn("qwen3_8b_enc", keys_9b)
+        self.assertNotIn("qwen3_vl_4b_enc", keys_9b)
+        enc_group = next(g for g in rec_9b["groups"] if g["key"] == "qwen3_8b_enc")
+        self.assertTrue(enc_group["variations"][0]["uncensored"])
+
+        # 2) Klein 4B -> Qwen3-4B!
+        rec_4b = get_recommended_companions_for_repo("black-forest-labs/FLUX.2-klein-4B", "photo")
+        self.assertIn("qwen3_vl_4b_enc", [g["key"] for g in rec_4b["groups"]])
+        self.assertEqual(detect_flux_klein_tier("demo", {"txt_in_dim": 12288}), "9b")
+        self.assertEqual(detect_flux_klein_tier("demo", {"txt_in_dim": 7680}), "4b")
+
+        # 3) validate_companion_compatibility Klein 9B'de Qwen3-4B (2560d)'yi REDDETMELI, Qwen3-8B (4096d)'yi KABUL ETMELI!
+        f_4b = {"role_key": "vlm_encoder", "filename": "mlabonne_Qwen3-4B-abliterated-Q8_0.gguf", "header_dna": {"ok": True, "arch": "qwen3", "embed_dim": 2560}}
+        f_8b = {"role_key": "vlm_encoder", "filename": "mlabonne_Qwen3-8B-abliterated-Q8_0.gguf", "header_dna": {"ok": True, "arch": "qwen3", "embed_dim": 4096}}
+        ok_bad, reason_bad = validate_companion_compatibility("flux3_klein", "photo", f_4b, folder_name="PornMaster-flux2-klein-9b", primary_dna={"txt_in_dim": 12288})
+        self.assertFalse(ok_bad)
+        self.assertIn("Qwen3-8B", reason_bad)
+        ok_good, _ = validate_companion_compatibility("flux3_klein", "photo", f_8b, folder_name="PornMaster-flux2-klein-9b", primary_dna={"txt_in_dim": 12288})
+        self.assertTrue(ok_good)
+
+        # 4) preflight_check_photo_components sd-cli çökmeden önce yakalamalı!
+        with tempfile.TemporaryDirectory() as td:
+            m_p = Path(td) / "klein9b.gguf"
+            e_p = Path(td) / "qwen3_4b.gguf"
+            m_p.write_bytes(b"GGUF")
+            e_p.write_bytes(b"GGUF")
+
+            def _fake_hdr(p):
+                if p == str(m_p):
+                    return {"ok": True, "kind": "diffusion", "arch": "flux3_klein", "txt_in_dim": 12288, "img_in_dim": 128}
+                return {"ok": True, "kind": "llm", "arch": "qwen3", "embed_dim": 2560}
+
+            with patch("core.photo.engine.inspect_media_header", side_effect=_fake_hdr):
+                ok_pre, msg_pre = preflight_check_photo_components(str(m_p), llm_enc_path=str(e_p))
+            self.assertFalse(ok_pre)
+            self.assertIn("Qwen3-8B", msg_pre)
+
 
 if __name__ == "__main__":
     unittest.main()

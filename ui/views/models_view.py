@@ -77,6 +77,15 @@ class ModelsView(QWidget):
         self.search_edit.textChanged.connect(self._on_search_changed)
         top_bar.addWidget(self.search_edit)
 
+        self.dedup_btn = QPushButton(i18n.pick("🔗 Ortak Havuz (Dedup)", "🔗 Shared Pool (Dedup)"))
+        self.dedup_btn.setProperty("class", "mini-btn")
+        self.dedup_btn.setToolTip(i18n.pick(
+            "Yinelenen VAE/Dil/Model dosyalarını SHA256 ile bulup 0 MB symlink ile tekilleştirerek GB'larca disk alanı kazan",
+            "Find duplicate VAE/Encoder/Model files via SHA256 and replace with 0 MB symlinks to save GBs of disk space",
+        ))
+        self.dedup_btn.clicked.connect(self._open_shared_pool_dedup)
+        top_bar.addWidget(self.dedup_btn)
+
         self.open_dir_btn = QPushButton("Klasörü Aç")
         self.open_dir_btn.setIcon(load_svg_icon("music_folder.svg", "#60a5fa", 14))
         self.open_dir_btn.clicked.connect(self._open_current_folder)
@@ -104,6 +113,7 @@ class ModelsView(QWidget):
         self.drawer.setVisible(False)
         self.drawer.close_requested.connect(self.close_drawer)
         self.drawer.delete_model_requested.connect(self._request_delete_model)
+        self.drawer.bundle_files_changed.connect(self._hard_refresh_all)
         self.drawer.load_llm_requested.connect(self.load_llm_requested.emit)
         self.drawer.unload_llm_requested.connect(self.unload_llm_requested.emit)
         self.drawer.open_studio_requested.connect(self.open_studio_requested.emit)
@@ -220,11 +230,16 @@ class ModelsView(QWidget):
         dpath = self.config.get("paths", {}).get(cat, "")
         if cat in ("music", "photo", "video"):
             old_fp = (self.drawer.model_info or {}).get("folder_path", "")
+            found_b = None
             for b in ModelScanner.scan_media_bundles(dpath, category=cat):
                 if b["path"] == self._selected_model_path or (old_fp and b.get("folder_path") == old_fp):
-                    self._selected_model_path = b["path"]
-                    self.drawer.load_model(b)
+                    found_b = b
                     break
+            if found_b is not None:
+                self._selected_model_path = found_b["path"]
+                self.drawer.load_model(found_b)
+            else:
+                self.close_drawer()
         elif cat == "llm":
             for m in ModelScanner.scan_directory(dpath, category="llm"):
                 if m["path"] == self._selected_model_path:
@@ -659,4 +674,12 @@ class ModelsView(QWidget):
             except Exception:
                 self.close_drawer()
 
+        self._hard_refresh_all()
+
+    def _open_shared_pool_dedup(self):
+        from ui.widgets.studio_pro_dialogs import SharedPoolDedupDialog
+        mpaths = self.config.get("model_paths", {}) or {}
+        roots = [p for p in mpaths.values() if isinstance(p, str) and p.strip()]
+        dlg = SharedPoolDedupDialog(roots, parent=self)
+        dlg.exec()
         self._hard_refresh_all()

@@ -371,6 +371,16 @@ class VideoStudioView(QWidget):
         folder_btn.clicked.connect(lambda: subprocess.Popen(["xdg-open", str(get_video_output_dir())]))
         top_bar.addWidget(folder_btn)
 
+        self.director_btn = QPushButton(i18n.pick("🎬 Kısa Film Yönetmeni", "🎬 Short-Film Director"))
+        self.director_btn.setProperty("class", "mini-btn")
+        self.director_btn.clicked.connect(self._open_director_dialog)
+        top_bar.addWidget(self.director_btn)
+
+        self.queue_btn = QPushButton(i18n.pick("📋 Kuyruk", "📋 Queue"))
+        self.queue_btn.setProperty("class", "mini-btn")
+        self.queue_btn.clicked.connect(self._open_render_queue_dialog)
+        top_bar.addWidget(self.queue_btn)
+
         self.log_btn = QPushButton("Loglar")
         self.log_btn.setIcon(load_svg_icon("ui_terminal.svg", "#3fb950", 13))
         self.log_btn.setProperty("class", "mini-btn")
@@ -1046,3 +1056,21 @@ class VideoStudioView(QWidget):
             self._update_stage_pills(max(1, self._gen_stage_idx), failed=True)
             self._set_console_visible(True)
         self.progress_bar.style().unpolish(self.progress_bar); self.progress_bar.style().polish(self.progress_bar)
+
+    def _open_director_dialog(self):
+        from ui.widgets.studio_pro_dialogs import DirectorStudioDialog
+        gw, key, mname = "", "", ""
+        if self.llm_engine and self.llm_engine.is_running():
+            port = self.gateway.port if self.gateway else self.llm_engine.internal_port
+            key = self.gateway.api_key if self.gateway else ""
+            gw = f"http://127.0.0.1:{port}"
+            mname = self.llm_engine.current_model_name or "local-model"
+        dlg = DirectorStudioDialog(gateway_url=gw, api_key=key, model_name=mname, parent=self)
+        dlg.exec()
+
+    def _open_render_queue_dialog(self):
+        from ui.widgets.studio_pro_dialogs import RenderQueueDialog
+        cfg = self.model_drawer.collect_config() if hasattr(self, "model_drawer") else {}
+        cfg["prompt"] = self.prompt_text.toPlainText().strip() if hasattr(self, "prompt_text") else ""
+        dlg = RenderQueueDialog(default_kind="video", current_params=cfg, parent=self)
+        dlg.exec()

@@ -4,7 +4,7 @@ import struct
 from pathlib import Path
 
 CACHE_PATH = Path(os.path.expanduser("~/.config/linux_ai_studio/media_header_cache.json"))
-CACHE_SCHEMA_VER = 2
+CACHE_SCHEMA_VER = 4
 
 _MEM_CACHE = None
 _CACHE_DIRTY = False
@@ -239,7 +239,8 @@ def _inspect_gguf(filepath: str) -> dict:
             tensor_names.append(tname)
             tl = tname.lower()
             if any(k in tl for k in (
-                "img_in.weight", "txt_in.weight", "conv_in.weight", "conv1.weight",
+                "img_in.weight", "txt_in.weight", "vector_in.", "y_embedder.",
+                "patch_embedding.weight", "conv_in.weight", "conv1.weight",
                 "token_embd.weight", "token_embedding.weight", "lora_", "cap_embedder",
             )):
                 tensor_shapes[tname] = dims
@@ -268,6 +269,10 @@ def _inspect_gguf(filepath: str) -> dict:
     dna_arch = arch
     vae_channels = 0
     is_3d_vae = False
+    txt_in_dim = 0
+    img_in_dim = 0
+    vector_in_dim = 0
+    is_3d_dit = False
     summary = ""
 
     # 1) LoRA / Adapter
@@ -331,7 +336,25 @@ def _inspect_gguf(filepath: str) -> dict:
         if det_diff or arch in _DIFFUSION_ARCHS or (n_kv <= 12 and n_tensors >= 80 and not has_tokenizer):
             kind = "diffusion"
             dna_arch = det_diff or arch or "diffusion"
-            summary = f"Diffusion DiT/UNet ({dna_arch})"
+            for tk, sh in tensor_shapes.items():
+                tl = tk.lower()
+                if len(sh) >= 2:
+                    if tl.endswith("txt_in.weight") or tl.endswith("cap_embedder.1.weight") or tl.endswith("cap_embedder.0.weight"):
+                        txt_in_dim = int(sh[0])
+                    elif tl.endswith("img_in.weight"):
+                        img_in_dim = int(sh[0])
+                    elif tl.endswith("vector_in.in_layer.weight") or tl.endswith("y_embedder.mlp.0.weight"):
+                        vector_in_dim = int(sh[0])
+                if tl.endswith("patch_embedding.weight") and len(sh) >= 5:
+                    is_3d_dit = True
+            extra = []
+            if txt_in_dim:
+                extra.append(f"txt_in={txt_in_dim}")
+            if img_in_dim:
+                extra.append(f"img_in={img_in_dim}")
+            if vector_in_dim:
+                extra.append(f"vec={vector_in_dim}")
+            summary = f"Diffusion DiT/UNet ({dna_arch}" + (f", {', '.join(extra)}" if extra else "") + ")"
 
     return {
         "ok": True,
@@ -339,6 +362,10 @@ def _inspect_gguf(filepath: str) -> dict:
         "kind": kind,
         "arch": dna_arch,
         "embed_dim": int(emb_dim or 0),
+        "txt_in_dim": int(txt_in_dim or 0),
+        "img_in_dim": int(img_in_dim or 0),
+        "vector_in_dim": int(vector_in_dim or 0),
+        "is_3d_dit": bool(is_3d_dit),
         "vae_channels": int(vae_channels or 0),
         "is_3d_vae": bool(is_3d_vae),
         "is_vl": bool(is_vl),
@@ -373,6 +400,10 @@ def _inspect_safetensors(filepath: str) -> dict:
     kind = "unknown"
     dna_arch = ""
     emb_dim = 0
+    txt_in_dim = 0
+    img_in_dim = 0
+    vector_in_dim = 0
+    is_3d_dit = False
     vae_channels = 0
     is_3d_vae = False
     vocab_size = 0
@@ -430,7 +461,25 @@ def _inspect_safetensors(filepath: str) -> dict:
         det_diff = _detect_diffusion_arch_from_tensors(keys, shapes, is_ggml=False)
         kind = "diffusion"
         dna_arch = det_diff or "diffusion"
-        summary = f"Diffusion DiT/UNet ({dna_arch})"
+        for tk, sh in shapes.items():
+            tl = tk.lower()
+            if len(sh) >= 2:
+                if tl.endswith("txt_in.weight") or tl.endswith("cap_embedder.1.weight") or tl.endswith("cap_embedder.0.weight"):
+                    txt_in_dim = int(sh[1])
+                elif tl.endswith("img_in.weight"):
+                    img_in_dim = int(sh[1])
+                elif tl.endswith("vector_in.in_layer.weight") or tl.endswith("y_embedder.mlp.0.weight"):
+                    vector_in_dim = int(sh[1])
+            if tl.endswith("patch_embedding.weight") and len(sh) >= 5:
+                is_3d_dit = True
+        extra = []
+        if txt_in_dim:
+            extra.append(f"txt_in={txt_in_dim}")
+        if img_in_dim:
+            extra.append(f"img_in={img_in_dim}")
+        if vector_in_dim:
+            extra.append(f"vec={vector_in_dim}")
+        summary = f"Diffusion DiT/UNet ({dna_arch}" + (f", {', '.join(extra)}" if extra else "") + ")"
 
     # 8) VAE (2D: decoder.conv_in.weight | 3D Causal Wan/Qwen: conv1.weight + decoder.conv1.weight)
     elif any(k.endswith("decoder.conv_in.weight") or k.endswith("decoder.conv1.weight") for k in low_keys):
@@ -465,6 +514,10 @@ def _inspect_safetensors(filepath: str) -> dict:
         "kind": kind,
         "arch": dna_arch,
         "embed_dim": int(emb_dim or 0),
+        "txt_in_dim": int(txt_in_dim or 0),
+        "img_in_dim": int(img_in_dim or 0),
+        "vector_in_dim": int(vector_in_dim or 0),
+        "is_3d_dit": bool(is_3d_dit),
         "vae_channels": int(vae_channels or 0),
         "is_3d_vae": bool(is_3d_vae),
         "is_vl": False,

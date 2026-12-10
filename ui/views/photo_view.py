@@ -366,6 +366,17 @@ class PhotoStudioView(QWidget, PhotoControlsMixin, PhotoCanvasGalleryMixin):
         self.restore_meta_btn.clicked.connect(self._on_restore_recipe_clicked)
         top_bar.addWidget(self.restore_meta_btn)
 
+        from PyQt6.QtWidgets import QMenu as _PhotoProMenu
+        self.pro_tools_btn = QPushButton(i18n.pick("✨ Pro Araçlar ▾", "✨ Pro Tools ▾"))
+        self.pro_tools_btn.setProperty("class", "mini-btn")
+        pro_menu = _PhotoProMenu(self.pro_tools_btn)
+        pro_menu.addAction(i18n.pick("📋 Toplu Üretim Kuyruğu (Batch)", "📋 Batch Render Queue")).triggered.connect(self._open_render_queue_dialog)
+        pro_menu.addAction(i18n.pick("📐 X/Y Karşılaştırma Izgarası", "📐 X/Y Comparison Grid")).triggered.connect(self._open_xy_grid_dialog)
+        pro_menu.addAction(i18n.pick("🎨 LoRA Veri Seti & Vision Etiketleyici", "🎨 LoRA Dataset & Auto-Captioner")).triggered.connect(self._open_lora_dataset_dialog)
+        pro_menu.addAction(i18n.pick("🎬 AI Kısa Film Yönetmeni", "🎬 AI Short-Film Director")).triggered.connect(self._open_director_dialog)
+        self.pro_tools_btn.setMenu(pro_menu)
+        top_bar.addWidget(self.pro_tools_btn)
+
         top_bar.addStretch(1)
 
         edit_bar = QHBoxLayout()
@@ -1168,3 +1179,48 @@ class PhotoStudioView(QWidget, PhotoControlsMixin, PhotoCanvasGalleryMixin):
         self._begin_busy_ui("Outpaint")
         self.status_lbl.setText(i18n.pick(f"⤢ Tuval genişletiliyor (Outpaint • {ow}×{oh})...", f"⤢ Outpainting canvas ({ow}×{oh})..."))
         threading.Thread(target=self.engine_mgr.generate_image, args=(cfg,), daemon=True).start()
+
+    def _collect_current_photo_params(self) -> dict:
+        cfg = self.model_drawer.collect_config()
+        cfg.update({
+            "prompt": self.prompt_text.toPlainText().strip(),
+            "negative_prompt": self.neg_edit.text().strip(),
+            "styles": list(self._selected_styles),
+            "ref_image": self._ref_images[0] if self._ref_images else "",
+            "ref_images": list(self._ref_images),
+            "width": self.w_spin.value(),
+            "height": self.h_spin.value(),
+            "output_format": self._out_format,
+            "filename_mode": self._filename_mode,
+        })
+        return cfg
+
+    def _llm_gateway_info(self) -> tuple:
+        if self.llm_engine and self.llm_engine.is_running():
+            port = self.gateway.port if self.gateway else self.llm_engine.internal_port
+            key = self.gateway.api_key if self.gateway else ""
+            return f"http://127.0.0.1:{port}", key, (self.llm_engine.current_model_name or "local-model")
+        return "", "", ""
+
+    def _open_render_queue_dialog(self):
+        from ui.widgets.studio_pro_dialogs import RenderQueueDialog
+        dlg = RenderQueueDialog(default_kind="photo", current_params=self._collect_current_photo_params(), parent=self)
+        dlg.exec()
+
+    def _open_xy_grid_dialog(self):
+        from ui.widgets.studio_pro_dialogs import XYGridDialog
+        dlg = XYGridDialog(base_params=self._collect_current_photo_params(), parent=self)
+        dlg.grid_created.connect(lambda p: self._import_external_image(p) if hasattr(self, "_import_external_image") else None)
+        dlg.exec()
+
+    def _open_lora_dataset_dialog(self):
+        from ui.widgets.studio_pro_dialogs import LoRADatasetDialog
+        gw, key, mname = self._llm_gateway_info()
+        dlg = LoRADatasetDialog(gateway_url=gw, api_key=key, model_name=mname, parent=self)
+        dlg.exec()
+
+    def _open_director_dialog(self):
+        from ui.widgets.studio_pro_dialogs import DirectorStudioDialog
+        gw, key, mname = self._llm_gateway_info()
+        dlg = DirectorStudioDialog(gateway_url=gw, api_key=key, model_name=mname, parent=self)
+        dlg.exec()

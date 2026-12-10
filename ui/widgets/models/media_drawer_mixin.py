@@ -2,12 +2,12 @@
 import os
 import subprocess
 from pathlib import Path
-from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QPushButton
+from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QPushButton, QMessageBox
 from PyQt6.QtCore import Qt, pyqtSlot
 from core.i18n import i18n
 from core.hardware_detector import HardwareDetector
 from core.gguf_metadata import analyze_model_file
-from core.media_bundle_analyzer import HFBundleCompanionWorker
+from core.media_bundle_analyzer import HFBundleCompanionWorker, get_recommended_companions_for_repo
 from ui.widgets.models.cards import _format_ctx, _format_chip_spec
 
 
@@ -194,16 +194,33 @@ class MediaDrawerMixin:
         except Exception:
             pass
 
-        # B) Klasördeki Mevcut Dosyalar (İngilizce Rol & Açıklama)
+        # B) Klasördeki Mevcut Dosyalar (Rol, Uyumluluk & Tek Tıkla Silme)
         files_box = QFrame()
         files_box.setProperty("class", "settings-group")
         fl = QVBoxLayout(files_box)
         fl.setContentsMargins(10, 8, 10, 8)
         fl.setSpacing(6)
 
-        ftitle = QLabel(f"📁 Files in Model Folder ({len(m.get('files') or [])})")
+        f_hdr_row = QHBoxLayout()
+        f_hdr_row.setSpacing(6)
+        ftitle = QLabel(
+            f"📁 {i18n.pick('Klasördeki Dosyalar', 'Files in Model Folder')} ({len(m.get('files') or [])})"
+        )
         ftitle.setProperty("role", "section-title")
-        fl.addWidget(ftitle)
+        f_hdr_row.addWidget(ftitle, 1)
+
+        incompat_files = [fi for fi in (m.get("files") or []) if fi.get("compatible") is False]
+        if incompat_files:
+            clean_inc_btn = QPushButton(
+                i18n.pick(f"🧹 Uyumsuzları Sil ({len(incompat_files)})", f"🧹 Clean Incompatible ({len(incompat_files)})")
+            )
+            clean_inc_btn.setProperty("class", "mini-btn")
+            clean_inc_btn.setToolTip(
+                i18n.pick("Bu modelle uyumsuz işaretlenmiş tüm dosyaları diskten sil", "Delete all incompatible files in this model folder")
+            )
+            clean_inc_btn.clicked.connect(lambda _c, lst=incompat_files: self._delete_bundle_files(lst))
+            f_hdr_row.addWidget(clean_inc_btn)
+        fl.addLayout(f_hdr_row)
 
         for f_item in (m.get("files") or []):
             frow = QFrame()
@@ -251,6 +268,12 @@ class MediaDrawerMixin:
                     lambda _c, c_cat=cat, fp_q=f_item["path"]: self.open_studio_requested.emit(c_cat, fp_q)
                 )
                 role_row.addWidget(use_q_btn)
+
+            del_f_btn = QPushButton(i18n.pick("🗑 Sil", "🗑 Delete"))
+            del_f_btn.setProperty("class", "mini-btn")
+            del_f_btn.setToolTip(i18n.pick(f"Bu dosyayı diskten sil: {f_item['filename']}", f"Delete this file from disk: {f_item['filename']}"))
+            del_f_btn.clicked.connect(lambda _c, fi_del=f_item: self._delete_bundle_files([fi_del]))
+            role_row.addWidget(del_f_btn)
             fv.addLayout(role_row)
 
             if f_item.get("compatible") is False and f_item.get("compat_reason"):
@@ -266,7 +289,110 @@ class MediaDrawerMixin:
 
         il.addWidget(files_box)
 
-        # C) Canlı Hugging Face Deposu Ek Dosya / Varyasyon Tarayıcı
+        # B2) Dosyalar Tam Olsa Bile: Uyumlu Dil Kodlayıcı / VAE / LoRA Varyasyonları (Farklı Quant & Sansürsüz)
+        existing_lower = {str(fi.get("filename") or "").lower() for fi in (m.get("files") or [])}
+        rec_info = get_recommended_companions_for_repo(
+            m.get("guessed_repo") or m.get("name", ""),
+            cat,
+            existing_files=[{"display_name": fi.get("filename", "")} for fi in (m.get("files") or [])],
+        )
+        rec_groups = rec_info.get("groups") or []
+        if rec_groups:
+            alt_box = QFrame()
+            alt_box.setProperty("class", "settings-group")
+            al = QVBoxLayout(alt_box)
+            al.setContentsMargins(10, 8, 10, 8)
+            al.setSpacing(6)
+
+            alt_top = QHBoxLayout()
+            tot_vars = sum(len(g.get("variations") or []) for g in rec_groups)
+            alt_title = QLabel(
+                i18n.pick(
+                    f"🔄 Farklı Dil Kodlayıcı / VAE / LoRA Quant'ları ({tot_vars})",
+                    f"🔄 Alternate Encoder / VAE / LoRA Quants ({tot_vars})",
+                )
+            )
+            alt_title.setProperty("role", "section-title")
+            alt_top.addWidget(alt_title, 1)
+
+            alt_content = QWidget()
+            acl = QVBoxLayout(alt_content)
+            acl.setContentsMargins(0, 4, 0, 0)
+            acl.setSpacing(6)
+            # Dosyalar tamsa düzenli kalması için açılır-kapanır; eksik yoksa tek tıkla açılır!
+            start_expanded = bool(missing_list)
+            alt_content.setVisible(start_expanded)
+
+            toggle_alt_btn = QPushButton(
+                i18n.pick("Gizle ▲", "Hide ▲") if start_expanded else i18n.pick("Seçenekleri Göster ▼", "Show Options ▼")
+            )
+            toggle_alt_btn.setProperty("class", "mini-btn")
+            toggle_alt_btn.setCheckable(True)
+            toggle_alt_btn.setChecked(start_expanded)
+
+            def _on_toggle_alt(ch, w=alt_content, b=toggle_alt_btn):
+                w.setVisible(ch)
+                b.setText(i18n.pick("Gizle ▲", "Hide ▲") if ch else i18n.pick("Seçenekleri Göster ▼", "Show Options ▼"))
+
+            toggle_alt_btn.toggled.connect(_on_toggle_alt)
+            alt_top.addWidget(toggle_alt_btn)
+            al.addLayout(alt_top)
+
+            alt_hint = QLabel(
+                i18n.pick(
+                    "Dosyalarınız tam olsa bile daha yüksek/hafif quant, sansürsüz (abliterated) dil kodlayıcı veya hızlandırma LoRA'sını doğrudan bu klasöre indirebilirsiniz.",
+                    "Even when all required files are present, you can download higher/lighter quants, uncensored (abliterated) encoders, or speed LoRAs directly into this folder.",
+                )
+            )
+            alt_hint.setProperty("role", "model-meta")
+            alt_hint.setWordWrap(True)
+            al.addWidget(alt_hint)
+
+            for grp in rec_groups:
+                g_card = QFrame()
+                g_card.setProperty("class", "bundle-file-row")
+                gl = QVBoxLayout(g_card)
+                gl.setContentsMargins(8, 6, 8, 6)
+                gl.setSpacing(4)
+
+                g_lbl = QLabel(f"• {grp['role_label']}")
+                g_lbl.setProperty("role", "meter-device-name")
+                gl.addWidget(g_lbl)
+
+                for var in (grp.get("variations") or []):
+                    vrow = QHBoxLayout()
+                    vrow.setSpacing(6)
+                    q_chip = QLabel(var.get("quant") or var.get("format", ""))
+                    q_chip.setProperty("class", "cap-chip-tech")
+                    vrow.addWidget(q_chip)
+
+                    vlbl = QLabel(f"{var['label']}  ({var.get('size', '—')})")
+                    vlbl.setProperty("role", "model-meta")
+                    vlbl.setWordWrap(True)
+                    vrow.addWidget(vlbl, 1)
+
+                    v_fname = os.path.basename(var.get("rpath", "")).lower()
+                    if v_fname in existing_lower:
+                        done_b = QPushButton(i18n.pick("✓ Yüklü", "✓ Installed"))
+                        done_b.setProperty("class", "mini-btn")
+                        done_b.setEnabled(False)
+                        done_b.setFixedHeight(24)
+                        vrow.addWidget(done_b)
+                    else:
+                        dl_b = QPushButton(i18n.pick("⬇ İndir", "⬇ Download"))
+                        dl_b.setProperty("class", "primary-btn")
+                        dl_b.setFixedHeight(24)
+                        dl_b.clicked.connect(
+                            lambda _c, v=var, b=dl_b, fdir=folder_p, ccat=cat: self._trigger_companion_download(v, b, fdir, ccat)
+                        )
+                        vrow.addWidget(dl_b)
+                    gl.addLayout(vrow)
+                acl.addWidget(g_card)
+
+            al.addWidget(alt_content)
+            il.addWidget(alt_box)
+
+        # C) Canlı Hugging Face Deposu Ek Dosya / Farklı Model Quant Tarayıcı
         hf_box = QFrame()
         hf_box.setProperty("class", "settings-group")
         hl_hf = QVBoxLayout(hf_box)
@@ -274,17 +400,22 @@ class MediaDrawerMixin:
         hl_hf.setSpacing(6)
 
         hf_top = QHBoxLayout()
-        hf_t = QLabel("🤗 Hugging Face Companion Files")
+        hf_t = QLabel(i18n.pick("🤗 HF Deposundaki Diğer Model Quant'ları & Ek Dosyalar", "🤗 Other Model Quants & Files on Hugging Face"))
         hf_t.setProperty("role", "section-title")
         hf_top.addWidget(hf_t, 1)
 
-        self.scan_hf_btn = QPushButton(i18n.pick("🔍 HF'de Varyasyon Tara", "🔍 Scan HF Variants"))
+        self.scan_hf_btn = QPushButton(i18n.pick("🔍 Diğer Quant'ları Tara", "🔍 Scan Other Quants"))
         self.scan_hf_btn.setProperty("class", "mini-btn")
         self.scan_hf_btn.clicked.connect(lambda: self._scan_hf_companions(m))
         hf_top.addWidget(self.scan_hf_btn)
         hl_hf.addLayout(hf_top)
 
-        self.hf_comp_status = QLabel("Scan the model's Hugging Face repo to find extra quants, VAE, encoders, or codecs.")
+        self.hf_comp_status = QLabel(
+            i18n.pick(
+                "Bu modelin Hugging Face deposundaki diğer ana model quant'larını (Q4/Q5/Q6/Q8/FP8/BF16) ve README'de önerilen dosyaları canlı tarayın.",
+                "Live-scan this model's Hugging Face repo for other main-model quants (Q4/Q5/Q6/Q8/FP8/BF16) and README-linked companion files.",
+            )
+        )
         self.hf_comp_status.setProperty("role", "model-meta")
         self.hf_comp_status.setWordWrap(True)
         hl_hf.addWidget(self.hf_comp_status)
@@ -315,6 +446,63 @@ class MediaDrawerMixin:
         open_btn.clicked.connect(lambda: self.open_studio_requested.emit(cat, m["path"]))
         self.footer_layout.addWidget(open_btn)
         self._loading_ui = False
+
+    def _delete_bundle_files(self, file_items: list, confirm: bool = True) -> int:
+        """Model paketindeki tek bir dosyayı veya uyumsuz dosyaları güvenli onay ile diskten siler."""
+        valid = [fi for fi in (file_items or []) if fi.get("path") and (os.path.lexists(fi["path"]))]
+        if not valid:
+            return 0
+
+        if confirm:
+            if len(valid) == 1:
+                fi = valid[0]
+                is_lnk = os.path.islink(fi["path"])
+                msg = (
+                    i18n.pick(
+                        f"Bu sembolik bağlantı kaldırılacak (hedef dosya korunur):\n\n{fi['filename']}\n{fi['path']}",
+                        f"This symlink will be removed (original target file stays intact):\n\n{fi['filename']}\n{fi['path']}",
+                    )
+                    if is_lnk
+                    else i18n.pick(
+                        f"Bu dosya diskten kalıcı olarak silinecek:\n\n{fi['filename']} ({fi.get('size_str', '')})\n{fi['path']}\n\nOnaylıyor musunuz?",
+                        f"This file will be permanently deleted from disk:\n\n{fi['filename']} ({fi.get('size_str', '')})\n{fi['path']}\n\nAre you sure?",
+                    )
+                )
+            else:
+                names = "\n".join(f"• {fi['filename']} ({fi.get('size_str', '')})" for fi in valid[:12])
+                msg = i18n.pick(
+                    f"Toplam {len(valid)} uyumsuz dosya kalıcı olarak silinecek:\n\n{names}\n\nOnaylıyor musunuz?",
+                    f"{len(valid)} incompatible files will be permanently deleted:\n\n{names}\n\nAre you sure?",
+                )
+            ans = QMessageBox.question(
+                self,
+                i18n.pick("Dosyayı Sil", "Delete File"),
+                msg,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return 0
+
+        deleted = 0
+        errors = []
+        for fi in valid:
+            fp = fi["path"]
+            try:
+                if os.path.islink(fp) or os.path.isfile(fp):
+                    os.unlink(fp)
+                    deleted += 1
+            except Exception as e:
+                errors.append(f"{fi.get('filename', fp)}: {e}")
+
+        if errors and confirm:
+            QMessageBox.warning(
+                self,
+                i18n.pick("Silme Hatası", "Delete Error"),
+                "\n".join(errors),
+            )
+        if deleted > 0 and hasattr(self, "bundle_files_changed"):
+            self.bundle_files_changed.emit()
+        return deleted
 
     def _trigger_companion_download(self, var: dict, btn: QPushButton, target_folder: str, category: str):
         if self.download_manager is None:

@@ -35,6 +35,7 @@ class ModelSettingsDrawer(QFrame, LLMDrawerMixin, MediaDrawerMixin):
     open_downloads_requested = pyqtSignal()
     hardware_alloc_changed = pyqtSignal(dict)
     delete_model_requested = pyqtSignal(dict)
+    bundle_files_changed = pyqtSignal()
 
     def __init__(self, llm_engine=None, download_manager=None, parent=None):
         super().__init__(parent)

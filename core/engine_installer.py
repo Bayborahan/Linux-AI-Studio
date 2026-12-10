@@ -133,7 +133,15 @@ ENGINES_CATALOG = {
         "kind": "native_music",
         "target_dir": "engines/Music_TTS/heartmula",
         "check_any": _sub_check_paths("engines/Music_TTS/heartmula", ("audiocpp_cli", "mula-cli"))
-    }
+    },
+    "whisper_cpp": {
+        "name": "whisper.cpp (Jarvis Sesli Sohbet & Transkript — CPU / Vulkan / CUDA)",
+        "desc": "ggml-org/whisper.cpp yerel C++ ses tanıma motoru (whisper-cli + ggml-small çok dilli TR/EN model).",
+        "repo": "ggml-org/whisper.cpp",
+        "kind": "whisper_cmake",
+        "target_dir": "engines/Whisper",
+        "check_any": _sub_check_paths("engines/Whisper", ("whisper-cli", "whisper-server"))
+    },
 }
 
 MUSIC_ENGINE_IDS = ("ace_step", "yue2", "minimax_music", "levo2", "heartmula")
@@ -926,6 +934,32 @@ def install_engine(eng_id: str, log_cb=print, backends=ALL_BACKENDS):
             )
         elif kind == "cortiq_release":
             return install_cortiq(log_cb=log_cb)
+        elif kind == "whisper_cmake":
+            ok_w, msg_w = install_native_cmake_multi(
+                "whisper_cpp",
+                "ggml-org/whisper.cpp",
+                "https://github.com/ggml-org/whisper.cpp.git",
+                ENGINES_ROOT / "Whisper",
+                ("whisper-cli", "whisper-server"),
+                backends=backends,
+                log_cb=log_cb,
+            )
+            if ok_w:
+                # Çok dilli TR/EN hızlı ggml-small.bin modeli yoksa otomatik indir
+                w_dir = Path(os.path.expanduser("~/.local/share/whisper"))
+                w_dir.mkdir(parents=True, exist_ok=True)
+                if not list(w_dir.glob("ggml-*.bin")):
+                    mdl_dst = w_dir / "ggml-small.bin"
+                    log_cb(">>> [whisper.cpp] Çok dilli ggml-small.bin (TR/EN) indiriliyor...")
+                    try:
+                        _download_file(
+                            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
+                            mdl_dst,
+                            log_cb,
+                        )
+                    except Exception as me:
+                        log_cb(f"[!] Whisper modeli indirilemedi (elle ekleyebilirsiniz): {me}")
+            return ok_w, msg_w
         elif kind == "native_music":
             repos_cfg = json.loads(MUSIC_REPOS_FILE.read_text(encoding="utf-8")) if MUSIC_REPOS_FILE.is_file() else {}
             entry = repos_cfg.get(eng_id, {})

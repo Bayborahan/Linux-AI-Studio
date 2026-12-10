@@ -51,6 +51,9 @@ fi
 if [ -z "$QT_QPA_PLATFORM" ]; then
     export QT_QPA_PLATFORM="xcb;wayland"
 fi
+if [ -z "$QT_LOGGING_RULES" ]; then
+    export QT_LOGGING_RULES="qt.multimedia.ffmpeg=false;qt.qpa.services=false"
+fi
 export PYTHONFAULTHANDLER=1
 export NO_PROXY="127.0.0.1,localhost"
 export no_proxy="127.0.0.1,localhost"

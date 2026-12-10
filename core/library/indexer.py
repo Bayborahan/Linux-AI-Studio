@@ -233,29 +233,43 @@ class LibraryManager:
         return False
 
     def remove_folder(self, category: str, folder_path: str) -> bool:
-        if category not in CATEGORY_BY_KEY:
+        if category not in CATEGORY_BY_KEY or not folder_path:
             return False
-        norm = os.path.abspath(os.path.expanduser(folder_path))
+        raw_in = str(folder_path).strip()
+        norm = os.path.abspath(os.path.expanduser(raw_in))
         folders = self.get_folders()
-        if norm in folders[category]:
-            folders[category].remove(norm)
-            if self.config is not None:
-                self.config.set("library_folders", folders)
-            with self._lock, self._connect() as conn:
-                conn.execute("DELETE FROM library_items WHERE category = ? AND root_dir = ?", (category, norm))
-                self._rebuild_fts(conn)
-                conn.commit()
-            return True
-        return False
+        cat_list = folders.get(category, [])
+        matched = []
+        kept = []
+        for p in cat_list:
+            p_norm = os.path.abspath(os.path.expanduser(p))
+            if p == raw_in or p_norm == norm or p.rstrip("/") == raw_in.rstrip("/"):
+                matched.append(p)
+            else:
+                kept.append(p)
+        if not matched:
+            return False
+        folders[category] = kept
+        if self.config is not None:
+            self.config.set("library_folders", folders)
+        with self._lock, self._connect() as conn:
+            roots_to_del = list({norm, raw_in, *matched, *(os.path.abspath(os.path.expanduser(m)) for m in matched)})
+            for rdel in roots_to_del:
+                conn.execute("DELETE FROM library_items WHERE category = ? AND root_dir = ?", (category, rdel))
+                prefix = rdel.rstrip("/") + "/"
+                conn.execute("DELETE FROM library_items WHERE category = ? AND path LIKE ?", (category, prefix + "%"))
+            self._rebuild_fts(conn)
+            conn.commit()
+        return True
 
     @staticmethod
     def _rebuild_fts(conn: sqlite3.Connection):
         conn.execute("INSERT INTO library_fts(library_fts) VALUES('rebuild')")
 
-    # ---- Artımlı İndeksleme ----
-    def index_category(self, category: str, progress_cb=None, cancel_check=None) -> dict:
+    # ---- Artımlı İndeksleme (Duraklat / Devam Et / Durdur Destekli) ----
+    def index_category(self, category: str, progress_cb=None, cancel_check=None, pause_check=None) -> dict:
         if category not in CATEGORY_BY_KEY:
-            return {"added": 0, "updated": 0, "removed": 0, "total": 0}
+            return {"added": 0, "updated": 0, "removed": 0, "total": 0, "cancelled": False}
         cat_spec = CATEGORY_BY_KEY[category]
         exts = set(cat_spec["exts"])
         roots = [r for r in self.get_folders().get(category, []) if os.path.isdir(r)]
@@ -300,8 +314,18 @@ class LibraryManager:
                 conn.commit()
             batch_upserts.clear()
 
+        def _wait_if_paused() -> bool:
+            """Duraklatıldıysa bekle; iptal edildiyse True döner."""
+            if pause_check and pause_check():
+                _flush()
+                while pause_check():
+                    if cancel_check and cancel_check():
+                        return True
+                    time.sleep(0.1)
+            return bool(cancel_check and cancel_check())
+
         for root in roots:
-            if cancel_check and cancel_check():
+            if _wait_if_paused():
                 break
             visited_inodes = set()
 
@@ -309,7 +333,7 @@ class LibraryManager:
                 # Proje klasörlerini tespit et (kökün kendisi veya 2 derinliğe kadar alt klasörler)
                 proj_dirs = self._discover_projects(root, max_depth=3)
                 for pd in proj_dirs:
-                    if cancel_check and cancel_check():
+                    if _wait_if_paused():
                         break
                     ap = os.path.abspath(pd)
                     seen_paths.add(ap)
@@ -355,7 +379,7 @@ class LibraryManager:
                 continue
 
             for cur_root, dirnames, filenames in os.walk(root, followlinks=True):
-                if cancel_check and cancel_check():
+                if _wait_if_paused():
                     break
                 try:
                     st_d = os.stat(cur_root)
@@ -371,7 +395,7 @@ class LibraryManager:
                 dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in _SKIP_DIR_NAMES]
 
                 for fname in filenames:
-                    if cancel_check and cancel_check():
+                    if _wait_if_paused():
                         break
                     if fname.startswith("."):
                         continue
@@ -410,8 +434,9 @@ class LibraryManager:
         _flush()
 
         # Silinmiş dosyaları veritabanından temizle (iptal edilmediyse)
+        was_cancelled = bool(cancel_check and cancel_check())
         removed = 0
-        if not (cancel_check and cancel_check()):
+        if not was_cancelled:
             stale = [p for p in existing_map.keys() if p not in seen_paths]
             if stale:
                 with self._lock, self._connect() as conn:
@@ -426,7 +451,7 @@ class LibraryManager:
             self._rebuild_fts(conn)
             total = conn.execute("SELECT COUNT(*) FROM library_items WHERE category = ?", (category,)).fetchone()[0]
             conn.commit()
-        return {"added": added, "updated": updated, "removed": removed, "total": int(total)}
+        return {"added": added, "updated": updated, "removed": removed, "total": int(total), "cancelled": was_cancelled}
 
     @staticmethod
     def _discover_projects(root: str, max_depth: int = 3) -> list:
@@ -570,12 +595,17 @@ class LibraryManager:
 
         return row
 
-    def index_all(self, progress_cb=None, cancel_check=None) -> dict:
+    def index_all(self, progress_cb=None, cancel_check=None, pause_check=None) -> dict:
         summary = {}
         for c in LIBRARY_CATEGORIES:
             if cancel_check and cancel_check():
                 break
-            summary[c["key"]] = self.index_category(c["key"], progress_cb=progress_cb, cancel_check=cancel_check)
+            summary[c["key"]] = self.index_category(
+                c["key"],
+                progress_cb=progress_cb,
+                cancel_check=cancel_check,
+                pause_check=pause_check,
+            )
         return summary
 
     # ---- Arama, Listeleme & İstatistik ----
@@ -585,6 +615,27 @@ class LibraryManager:
             for row in conn.execute("SELECT category, COUNT(*) AS cnt FROM library_items GROUP BY category"):
                 counts[row["category"]] = int(row["cnt"])
         return counts
+
+    def get_folder_stats(self, category: str) -> dict:
+        """Seçili kategoride her bağlı kök klasör için (dosya sayısı, toplam bayt) istatistiğini döndürür."""
+        stats = {}
+        with self._lock, self._connect() as conn:
+            for row in conn.execute(
+                "SELECT root_dir, COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS sz "
+                "FROM library_items WHERE category = ? GROUP BY root_dir",
+                (category,),
+            ):
+                stats[str(row["root_dir"])] = {"count": int(row["cnt"]), "size_bytes": int(row["sz"])}
+        return stats
+
+    def get_category_stats(self, category: str) -> dict:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS sz "
+                "FROM library_items WHERE category = ?",
+                (category,),
+            ).fetchone()
+            return {"count": int(row["cnt"] or 0), "size_bytes": int(row["sz"] or 0)}
 
     def list_items(self, category: str = "", query: str = "", limit: int = 80, offset: int = 0) -> list:
         q = (query or "").strip()
@@ -799,8 +850,9 @@ class LibraryManager:
 
 
 class LibraryIndexWorker(QThread):
-    """Arka planda kütüphane klasörlerini tarayan iş parçacığı."""
+    """Arka planda kütüphane klasörlerini duraklatılabilir/iptal edilebilir biçimde tarayan iş parçacığı."""
     progress = pyqtSignal(str, int, str)  # (category, scanned_count, current_path)
+    paused_changed = pyqtSignal(bool)     # True = duraklatıldı, False = devam ediyor
     finished_index = pyqtSignal(dict)     # summary dict
 
     def __init__(self, manager: LibraryManager, category: str = "", parent=None):
@@ -808,16 +860,42 @@ class LibraryIndexWorker(QThread):
         self.manager = manager
         self.category = category
         self._cancel = False
+        self._paused = False
+
+    def pause(self):
+        if not self._paused:
+            self._paused = True
+            self.paused_changed.emit(True)
+
+    def resume(self):
+        if self._paused:
+            self._paused = False
+            self.paused_changed.emit(False)
+
+    def is_paused(self) -> bool:
+        return self._paused
 
     def cancel(self):
         self._cancel = True
+        self._paused = False
 
     def run(self):
         def _cb(cat, cnt, path):
             self.progress.emit(cat, cnt, path)
 
         if self.category:
-            res = {self.category: self.manager.index_category(self.category, progress_cb=_cb, cancel_check=lambda: self._cancel)}
+            res = {
+                self.category: self.manager.index_category(
+                    self.category,
+                    progress_cb=_cb,
+                    cancel_check=lambda: self._cancel,
+                    pause_check=lambda: self._paused,
+                )
+            }
         else:
-            res = self.manager.index_all(progress_cb=_cb, cancel_check=lambda: self._cancel)
+            res = self.manager.index_all(
+                progress_cb=_cb,
+                cancel_check=lambda: self._cancel,
+                pause_check=lambda: self._paused,
+            )
         self.finished_index.emit(res)

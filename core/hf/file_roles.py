@@ -149,16 +149,21 @@ def describe_hf_file(filename: str, rpath: str = "", category: str = "llm", quan
             ),
             "quant_hint": q_hint,
         }
-    if any(k in low for k in ("vae", "vocoder", "codec", "dcae", "xcodec", "rvq_depth", "flow-")) or re.match(r"^ae([._-]|$)", low) or dir_low.endswith(("/vae", "vae", "codec")):
+    if any(k in low for k in ("vae", "dcae")) or re.match(r"^ae([._-]|$)", low) or dir_low.endswith(("/vae", "vae")) or (
+        category == "music" and (any(k in low for k in ("vocoder", "codec", "xcodec", "rvq_depth", "flow-")) or dir_low.endswith("codec"))
+    ):
         if category == "music":
+            r_lbl = i18n.pick("🎚 Ses VAE / Codec (Zorunlu)", "🎚 Audio VAE / Codec (Required)")
             desc = i18n.pick("Ses kodlarını/spektrogramları dinlenebilir WAV/MP3 sese dönüştürür (zorunlu).", "Decodes audio latents/tokens into playable WAV/MP3 audio (required).")
         elif category == "video":
+            r_lbl = i18n.pick("🎚 Video 3D VAE (Zorunlu)", "🎚 Video 3D VAE (Required)")
             desc = i18n.pick("Gizli video tensörlerini karelere çözümler (zorunlu).", "Decodes spatio-temporal video latents into video frames (required).")
         else:
+            r_lbl = i18n.pick("🎚 Görsel VAE (Zorunlu)", "🎚 Image VAE (Required)")
             desc = i18n.pick("Gizli tensörleri son RGB piksel görseline çözümler (zorunlu).", "Decodes diffusion latents into final RGB image pixels (required).")
         return {
             "role_group": "vae",
-            "role_label": i18n.pick("🎚 VAE / Ses Codec (Zorunlu)", "🎚 VAE / Audio Codec (Required)"),
+            "role_label": r_lbl,
             "role_cls": "cap-chip-tool",
             "role_desc": desc,
             "quant_hint": q_hint,
@@ -175,17 +180,26 @@ def describe_hf_file(filename: str, rpath: str = "", category: str = "llm", quan
             "quant_hint": q_hint,
         }
     if (category in ("photo", "video", "music") and (not is_named_dit) and (
-        any(k in low for k in ("t5xxl", "umt5", "t5-v1", "clip_l", "clip-l", "clip_g", "clip-g", "qwen3-vl", "qwen3vl", "qwen2.5-vl", "qwen3-embedding", "embedding", "llava", "llama3", "condition_encoder", "mert", "sheetsage", "tokenizer"))
+        any(k in low for k in ("t5xxl", "umt5", "t5-v1", "clip_l", "clip-l", "clip_g", "clip-g", "qwen3-vl", "qwen3vl", "qwen3-4b", "qwen3-8b", "qwen2.5-vl", "qwen3-embedding", "embedding", "llava", "llama3", "mistral", "condition_encoder", "mert", "sheetsage", "tokenizer"))
         or "text_encoder" in dir_low
     )):
-        return {
-            "role_group": "encoder",
-            "role_label": i18n.pick("🔤 Metin / Ses Kodlayıcı (Zorunlu)", "🔤 Text / Audio Encoder (Required)"),
-            "role_cls": "cap-chip-think",
-            "role_desc": i18n.pick(
+        if category == "music":
+            e_lbl = i18n.pick("🔤 Metin / Ses Kodlayıcı (Zorunlu)", "🔤 Text / Audio Encoder (Required)")
+            e_desc = i18n.pick(
                 "Yazdığınız istemi (prompt) veya referans sesi modelin anlayacağı vektörlere çevirir.",
                 "Converts your prompt or reference audio into conditioning embeddings for the model."
-            ),
+            )
+        else:
+            e_lbl = i18n.pick("🔤 Dil / Metin Kodlayıcı (Zorunlu)", "🔤 Text / LLM Encoder (Required)")
+            e_desc = i18n.pick(
+                "Yazdığınız istemi (prompt) difüzyon modelinin anlayacağı anlamsal vektörlere çevirir.",
+                "Converts your text prompt into semantic conditioning embeddings for the diffusion model."
+            )
+        return {
+            "role_group": "encoder",
+            "role_label": e_lbl,
+            "role_cls": "cap-chip-think",
+            "role_desc": e_desc,
             "quant_hint": q_hint,
         }
     if category == "music" and any(k in low for k in ("5hz-lm", "language_model", "-lm-", "_lm_", "planner", "cantor")):

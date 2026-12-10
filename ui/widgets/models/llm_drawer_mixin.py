@@ -108,6 +108,26 @@ class LLMDrawerMixin:
         self.mem_breakdown_lbl.setWordWrap(True)
         ml.addWidget(self.mem_breakdown_lbl)
 
+        # Tek Tıkla LLM Hız Benchmark'ı (TTFT, pp tok/s, tg tok/s, VRAM)
+        bench_row = QHBoxLayout()
+        bench_row.setSpacing(6)
+        from core.llm_benchmark import BenchmarkStore
+        self._bench_store = BenchmarkStore()
+        cached_b = self._bench_store.get(m.get("path", ""), m.get("name", ""))
+        self.bench_badge_lbl = QLabel(self._format_benchmark_badge(cached_b))
+        self.bench_badge_lbl.setProperty("role", "model-meta")
+        self.bench_badge_lbl.setWordWrap(True)
+        self.bench_btn = QPushButton(i18n.pick("⚡ Hız Testi (tok/s)", "⚡ Speed Benchmark"))
+        self.bench_btn.setProperty("class", "mini-btn")
+        self.bench_btn.setToolTip(i18n.pick(
+            "Yüklü yerel dil modelinde canlı TTFT, Prompt (pp tok/s) ve Üretim (tg tok/s) hız testi çalıştır",
+            "Run live TTFT, Prompt (pp tok/s) and Generation (tg tok/s) speed benchmark on loaded local LLM",
+        ))
+        self.bench_btn.clicked.connect(lambda _c=False, mp=m.get("path", ""), mn=m.get("name", ""): self._run_llm_speed_benchmark(mp, mn))
+        bench_row.addWidget(self.bench_badge_lbl, 1)
+        bench_row.addWidget(self.bench_btn)
+        ml.addLayout(bench_row)
+
         self.body_layout.addWidget(mem_box)
 
         # 4. 4 Sekmeli Ayarlar Alanı (Bellek | MTP & Düşünce | Örnekleme | Gelişmiş)
@@ -1352,3 +1372,48 @@ class LLMDrawerMixin:
         if "min_p" in rec: self.min_p_spin.setValue(float(rec["min_p"]))
         if "top_k" in rec: self.top_k_spin.setValue(int(rec["top_k"]))
         self.save_state_lbl.setText(i18n.pick("✨ Resmi örnekleme uygulandı", "✨ Official sampling applied"))
+
+    @staticmethod
+    def _format_benchmark_badge(rec: dict) -> str:
+        if not rec or not rec.get("ok"):
+            return i18n.pick(
+                "⚡ Hız Benchmark: Henüz ölçülmedi (modeli yükleyip test edin)",
+                "⚡ Speed Benchmark: Not measured yet (load model to test)",
+            )
+        return i18n.pick(
+            f"⚡ Hız: {rec.get('tg_tps', 0)} tok/s • Prompt: {rec.get('pp_tps', 0)} tok/s • TTFT: {rec.get('ttft_ms', 0)} ms • VRAM: {rec.get('vram_gb', 0)} GB",
+            f"⚡ Speed: {rec.get('tg_tps', 0)} tok/s • Prompt: {rec.get('pp_tps', 0)} tok/s • TTFT: {rec.get('ttft_ms', 0)} ms • VRAM: {rec.get('vram_gb', 0)} GB",
+        )
+
+    def _run_llm_speed_benchmark(self, model_path: str, model_name: str):
+        if not self.llm_engine or not self.llm_engine.is_running():
+            self.bench_badge_lbl.setText(i18n.pick(
+                "⚠ Hız testi için önce bu dil modelini belleğe yükleyin.",
+                "⚠ Load this LLM into memory first to run speed benchmark.",
+            ))
+            return
+        from core.llm_benchmark import LLMBenchmarkWorker
+        self.bench_btn.setEnabled(False)
+        self.bench_badge_lbl.setText(i18n.pick("⏳ Hız testi çalışıyor (TTFT / pp / tg)...", "⏳ Running benchmark (TTFT / pp / tg)..."))
+        port = self.llm_engine.internal_port
+        gw_url = f"http://127.0.0.1:{port}"
+        self._bench_worker = LLMBenchmarkWorker(
+            gateway_url=gw_url,
+            model_name=self.llm_engine.current_model_name or model_name,
+            model_path=model_path,
+            backend=getattr(self.llm_engine, "active_backend", "LOCAL") or "LOCAL",
+            store=self._bench_store,
+            parent=self,
+        )
+        self._bench_worker.finished_benchmark.connect(self._on_llm_benchmark_done)
+        self._bench_worker.start()
+
+    def _on_llm_benchmark_done(self, res: dict):
+        if hasattr(self, "bench_btn") and self.bench_btn:
+            self.bench_btn.setEnabled(True)
+        if not hasattr(self, "bench_badge_lbl") or not self.bench_badge_lbl:
+            return
+        if res.get("ok"):
+            self.bench_badge_lbl.setText(self._format_benchmark_badge(res))
+        else:
+            self.bench_badge_lbl.setText(f"⚠ Benchmark: {str(res.get('error', ''))[:90]}")

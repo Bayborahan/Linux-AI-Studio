@@ -1,3 +1,4 @@
+import subprocess
 import threading
 import requests
 from PyQt6.QtWidgets import (
@@ -5,11 +6,13 @@ from PyQt6.QtWidgets import (
     QPushButton, QSpinBox, QLineEdit, QCheckBox,
     QFrame, QTextEdit, QApplication
 )
+from PyQt6.QtGui import QPixmap
 from PyQt6.QtCore import Qt, pyqtSlot, pyqtSignal
 from core.llama_engine import LlamaEngineManager
 from core.api_gateway import APIGatewayServer
 from core.config_manager import ConfigManager
 from core.i18n import i18n
+from core.mobile_remote import generate_qr_svg
 from core.ui_translator import translate_log_text
 from ui.widgets.music.icons import load_svg_icon
 
@@ -130,6 +133,48 @@ class ServerView(QWidget):
 
         root.addWidget(net_box)
 
+        # Mobil / Tablet Web Uzaktan Kumanda & Canlı QR Kod Kartı
+        remote_box = QFrame()
+        remote_box.setProperty("class", "settings-group")
+        rl = QHBoxLayout(remote_box)
+        rl.setContentsMargins(12, 10, 12, 10)
+        rl.setSpacing(12)
+
+        self.qr_lbl = QLabel()
+        self.qr_lbl.setFixedSize(116, 116)
+        self.qr_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.qr_lbl.setStyleSheet("background:#ffffff; border-radius:8px; padding:4px;")
+        rl.addWidget(self.qr_lbl)
+
+        r_info = QVBoxLayout()
+        r_info.setSpacing(4)
+        self.remote_title = QLabel(i18n.pick("📱 Telefon / Tablet Uzaktan Kumanda (Web UI)", "📱 Phone / Tablet Mobile Web Remote"))
+        self.remote_title.setProperty("role", "section-title")
+        self.remote_desc = QLabel(
+            i18n.pick(
+                "Aynı Wi-Fi ağındaki telefon veya tabletinizle QR kodu okutarak yerel GPU sunucunuzla sohbet edebilir ve Kütüphanenizde arama yapabilirsiniz. (Ev ağı erişimi için yukarıdan 'Yerel Ağda Sun' kutusunu işaretleyin.)",
+                "Scan the QR code from any phone or tablet on your Wi-Fi to chat with your local GPU and search your Library. (Enable 'Expose on LAN' above for Wi-Fi access.)",
+            )
+        )
+        self.remote_desc.setProperty("role", "model-meta")
+        self.remote_desc.setWordWrap(True)
+
+        r_url_row = QHBoxLayout()
+        self.remote_url_lbl = QLabel("")
+        self.remote_url_lbl.setProperty("role", "mono-path")
+        self.remote_url_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.open_remote_btn = QPushButton(i18n.pick("🌐 Tarayıcıda Aç", "🌐 Open in Browser"))
+        self.open_remote_btn.setProperty("class", "primary-btn")
+        self.open_remote_btn.clicked.connect(lambda: subprocess.Popen(["xdg-open", self.remote_url_lbl.text()], start_new_session=True) if self.remote_url_lbl.text() else None)
+        r_url_row.addWidget(self.remote_url_lbl, 1)
+        r_url_row.addWidget(self.open_remote_btn)
+
+        r_info.addWidget(self.remote_title)
+        r_info.addWidget(self.remote_desc)
+        r_info.addLayout(r_url_row)
+        rl.addLayout(r_info, 1)
+        root.addWidget(remote_box)
+
         # Alt Panel: Canlı Sunucu Konsolu
         console_box = QFrame()
         console_box.setProperty("class", "settings-group")
@@ -184,9 +229,16 @@ class ServerView(QWidget):
         if lan_on:
             self.endpoint_lbl.setText(f"http://{local_ip}:{port}/v1")
             self.lan_ip_badge.setText(i18n.pick(f"Yerel Ağ IP: {local_ip}  •  0.0.0.0:{port}", f"Local LAN IP: {local_ip}  •  0.0.0.0:{port}"))
+            remote_url = f"http://{local_ip}:{port}/app"
         else:
             self.endpoint_lbl.setText(f"http://127.0.0.1:{port}/v1")
             self.lan_ip_badge.setText(i18n.pick(f"Yalnızca Bu Bilgisayar (127.0.0.1:{port})", f"Localhost Only (127.0.0.1:{port})"))
+            remote_url = f"http://127.0.0.1:{port}/app"
+        if hasattr(self, "remote_url_lbl"):
+            self.remote_url_lbl.setText(remote_url)
+            pix = QPixmap()
+            if pix.loadFromData(generate_qr_svg(remote_url, module_px=4, border=2).encode("utf-8")):
+                self.qr_lbl.setPixmap(pix.scaled(108, 108, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
 
     @pyqtSlot(bool, str, int)
     def _on_gateway_status(self, running: bool, host: str, port: int):

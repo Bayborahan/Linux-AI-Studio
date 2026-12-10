@@ -1,16 +1,16 @@
 """
 Linux AI Studio — Kütüphane & Kataloglar Sekmesi
 E-Kitaplar, Müzik, Filmler, Diziler, Ofis, Resimler, Fontlar, Projeler, Torrentler
-NTFS / Btrfs / EXT4 / exFAT / XFS / NAS bağımsız SQLite FTS5 indeksleyici + tek tıkla Sohbet/Oynatıcı aksiyonları.
+NTFS / Btrfs / EXT4 / exFAT / XFS / NAS bağımsız SQLite FTS5 indeksleyici,
+Duraklat / Devam Et / Durdur destekli tarama, güvenilir klasör yönetimi ve temiz katalog özeti.
 """
 import os
 import subprocess
-from pathlib import Path
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QFont, QFontDatabase, QPixmap
 from PyQt6.QtWidgets import (
-    QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+    QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
     QProgressBar, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
@@ -26,6 +26,41 @@ from core.library.indexer import (
 )
 from core.library.subtitles import prepare_subtitle_for_video
 from ui.widgets.music.icons import load_svg_icon
+
+_CHAT_PROMPTS_BY_CAT = {
+    "ebooks": [
+        ("💬 Kütüphanemdeki e-kitapları listele", "Kütüphanemdeki e-kitapları listele ve hangi kitabı özetlememi istersin diye sor."),
+        ("📖 Bir e-kitabı özetle", "Kütüphanemdeki e-kitaplardan ilkini oku ve kapsamlı bir özetini çıkar."),
+    ],
+    "music": [
+        ("🎵 Sohbette müzik çal / karışık liste aç", "Kütüphanemdeki müziklerden güzel bir karışık çalma listesi seçip hemen çalmaya başla."),
+        ("🎧 Ruh halime göre AI DJ listesi", "Kütüphanemdeki müzikleri incele ve çalışma/odaklanma için 5 şarkılık bir AI DJ listesi oluşturup başlat."),
+    ],
+    "movies": [
+        ("🎬 Film öner & Türkçe altyazılı aç", "Kütüphanemdeki filmleri listele, en iyi 3 tanesini öner; seçtiğimi Türkçe altyazılı olarak sohbet içinde aç."),
+        ("💬 Eksik Türkçe altyazıları kontrol et", "Kütüphanemdeki filmlere bak ve altyazı durumlarını özetle."),
+    ],
+    "series": [
+        ("📺 Kaldığım sıradaki bölümü aç", "Kütüphanemdeki dizileri kontrol et ve izlenecek sıradaki bölümü Türkçe altyazılı başlatmaya hazırla."),
+        ("🗂 Dizilerimi sezon/bölüm listele", "Kütüphanemdeki dizileri sezon ve bölüm sayılarıyla özetle."),
+    ],
+    "office": [
+        ("📊 Ofis belgelerimi incele & raporla", "Kütüphanemdeki ofis belgelerini (Word/Excel/PDF/CSV) listele ve hangisini analiz edip raporlamamı istersin diye sor."),
+        ("📈 Veriden Python grafiği çıkar", "Kütüphanemdeki CSV veya Excel tablolarından birini bulup Python Veri Laboratuvarı ile grafikli özet çıkar."),
+    ],
+    "images": [
+        ("🖼 Kütüphanemdeki resimleri ara", "Kütüphanemdeki indekslenmiş resimler hakkında özet bilgi ver (adet ve çözünürlükler)."),
+    ],
+    "fonts": [
+        ("🔤 Fontlarımı sohbet içinde önizle", "Kütüphanemdeki fontlardan ilk 3 tanesini bul ve sohbet içinde canlı tipografi önizlemesiyle göster."),
+    ],
+    "projects": [
+        ("💻 Projelerime brifing çıkar", "Kütüphanemdeki yazılım projelerini Git dalı ve teknoloji yığınıyla birlikte özetle."),
+    ],
+    "torrents": [
+        ("🧲 Torrent arşivimi analiz et", "Kütüphanemdeki .torrent dosyalarını toplam boyut ve dosya içerikleriyle raporla."),
+    ],
+}
 
 
 class _SubtitlePrepWorker(QThread):
@@ -55,8 +90,9 @@ class _DuplicateScanWorker(QThread):
 
 class LibraryView(QWidget):
     """
-    9 Kategorili Kütüphane & Kataloglar Görünümü.
-    Sohbet, Kalıcı Mini Müzik Çalar ve Stüdyo sekmeleriyle tam entegredir.
+    9 Kategorili Kütüphane & Katalog Yönetim Merkezi.
+    Taranan dosyaları sayfaya yığmadan yalnızca klasör/indeks yönetimini ve isteğe bağlı anlık aramayı sunar;
+    çalma, izleme, altyazı ve özetleme doğrudan Sohbet penceresinden yürütülür.
     """
     play_music_requested = pyqtSignal(list, int)         # (tracks_list, start_idx)
     ask_chat_with_item = pyqtSignal(str, dict)           # (prompt_text, item_dict)
@@ -83,7 +119,7 @@ class LibraryView(QWidget):
         root.setContentsMargins(16, 12, 16, 12)
         root.setSpacing(10)
 
-        # ---- Üst Başlık & Arama & İndeksleme Barı ----
+        # ---- Üst Başlık & İsteğe Bağlı Anlık Arama & İndeksleme Barı ----
         top = QHBoxLayout()
         top.setSpacing(8)
 
@@ -93,7 +129,8 @@ class LibraryView(QWidget):
 
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText(i18n.tr("library.search_ph", "Kütüphanede anında ara (kitap, şarkı, film, dizi, belge, font, proje)..."))
-        self.search_edit.textChanged.connect(lambda _t: self._render_items())
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(lambda _t: self._render_lower_area())
         top.addWidget(self.search_edit, 1)
 
         self.dup_btn = QPushButton(i18n.tr("library.btn_dups", "🧹 Çift Dosyalar"))
@@ -122,14 +159,15 @@ class LibraryView(QWidget):
         cat_row.addStretch()
         root.addLayout(cat_row)
 
-        # ---- Seçili Kategorinin Bağlı Klasörleri (NTFS / Btrfs / EXT4...) ----
+        # ---- Seçili Kategorinin Bağlı Klasörleri & Tarama Kontrol Paneli ----
         self.folders_box = QFrame()
         self.folders_box.setProperty("class", "settings-group")
         fb = QVBoxLayout(self.folders_box)
-        fb.setContentsMargins(10, 8, 10, 8)
-        fb.setSpacing(6)
+        fb.setContentsMargins(12, 10, 12, 10)
+        fb.setSpacing(8)
 
         f_hdr = QHBoxLayout()
+        f_hdr.setSpacing(6)
         self.folders_lbl = QLabel("")
         self.folders_lbl.setProperty("role", "section-title")
         f_hdr.addWidget(self.folders_lbl, 1)
@@ -143,15 +181,28 @@ class LibraryView(QWidget):
         self.scan_cat_btn.setProperty("class", "mini-btn")
         self.scan_cat_btn.clicked.connect(lambda: self._start_indexing(category=self._active_cat))
         f_hdr.addWidget(self.scan_cat_btn)
+
+        self.pause_resume_btn = QPushButton(i18n.tr("library.btn_pause", "⏸ Duraklat"))
+        self.pause_resume_btn.setProperty("class", "mini-btn")
+        self.pause_resume_btn.setVisible(False)
+        self.pause_resume_btn.clicked.connect(self._toggle_pause_indexing)
+        f_hdr.addWidget(self.pause_resume_btn)
+
+        self.stop_scan_btn = QPushButton(i18n.tr("library.btn_stop", "⏹ Durdur"))
+        self.stop_scan_btn.setProperty("class", "mini-btn")
+        self.stop_scan_btn.setVisible(False)
+        self.stop_scan_btn.clicked.connect(self._stop_indexing)
+        f_hdr.addWidget(self.stop_scan_btn)
         fb.addLayout(f_hdr)
 
-        self.folders_list_layout = QHBoxLayout()
+        # Bağlı klasör satırları (dikey — uzun yollar asla kırpılmaz, Kaldır butonu her zaman erişilebilir!)
+        self.folders_list_layout = QVBoxLayout()
         self.folders_list_layout.setSpacing(6)
         fb.addLayout(self.folders_list_layout)
 
         self.index_prog = QProgressBar()
         self.index_prog.setRange(0, 0)
-        self.index_prog.setFixedHeight(16)
+        self.index_prog.setFixedHeight(14)
         self.index_prog.setVisible(False)
         fb.addWidget(self.index_prog)
 
@@ -161,7 +212,7 @@ class LibraryView(QWidget):
         fb.addWidget(self.status_lbl)
         root.addWidget(self.folders_box)
 
-        # ---- İndekslenmiş Öğeler Listesi ----
+        # ---- Alt Alan: Temiz Katalog Özeti (arama yazılırsa kompakt arama sonuçları) ----
         self.items_scroll = QScrollArea()
         self.items_scroll.setWidgetResizable(True)
         self.items_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -169,7 +220,7 @@ class LibraryView(QWidget):
         self.items_container.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.items_layout = QVBoxLayout(self.items_container)
         self.items_layout.setContentsMargins(2, 2, 6, 2)
-        self.items_layout.setSpacing(6)
+        self.items_layout.setSpacing(8)
         self.items_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.items_scroll.setWidget(self.items_container)
         root.addWidget(self.items_scroll, 1)
@@ -181,6 +232,11 @@ class LibraryView(QWidget):
         self.reindex_all_btn.setText(i18n.tr("library.btn_reindex_all", "↻ Tümünü İndeksle"))
         self.add_folder_btn.setText(i18n.tr("library.btn_add_folder", "+ Klasör Ekle"))
         self.scan_cat_btn.setText(i18n.tr("library.btn_scan_cat", "↻ Kategoriyi Tara"))
+        self.stop_scan_btn.setText(i18n.tr("library.btn_stop", "⏹ Durdur"))
+        if self._idx_worker and self._idx_worker.isRunning() and self._idx_worker.is_paused():
+            self.pause_resume_btn.setText(i18n.tr("library.btn_resume", "▶ Devam Et"))
+        else:
+            self.pause_resume_btn.setText(i18n.tr("library.btn_pause", "⏸ Duraklat"))
         self.refresh_view()
 
     def _select_category(self, key: str):
@@ -199,7 +255,7 @@ class LibraryView(QWidget):
             if btn:
                 btn.setText(f"{c['icon']} {i18n.pick(c['tr'], c['en'])} ({counts.get(k, 0)})")
         self._render_folders()
-        self._render_items()
+        self._render_lower_area()
 
     def _render_folders(self):
         while self.folders_list_layout.count():
@@ -218,26 +274,46 @@ class LibraryView(QWidget):
             ))
             hint.setProperty("role", "muted")
             hint.setWordWrap(True)
-            self.folders_list_layout.addWidget(hint, 1)
+            self.folders_list_layout.addWidget(hint)
             return
 
+        fstats = self.mgr.get_folder_stats(self._active_cat)
         for fpath in folders:
-            chip = QFrame()
-            chip.setProperty("class", "bundle-file-row")
-            cl = QHBoxLayout(chip)
-            cl.setContentsMargins(8, 4, 6, 4)
-            cl.setSpacing(6)
+            row = QFrame()
+            row.setProperty("class", "bundle-file-row")
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(10, 6, 8, 6)
+            rl.setSpacing(8)
+
             fs_tag = detect_mount_filesystem(fpath)
-            lbl = QLabel(f"📁 {fpath}  [{fs_tag}]")
-            lbl.setProperty("role", "model-meta")
-            cl.addWidget(lbl)
-            rm = QPushButton("✖")
+            norm_p = os.path.abspath(os.path.expanduser(fpath))
+            st = fstats.get(norm_p) or fstats.get(fpath) or {"count": 0, "size_bytes": 0}
+            stat_txt = f"{st['count']} öğe" + (f" • {format_size_bytes(st['size_bytes'])}" if st["size_bytes"] > 0 else "")
+
+            info_col = QVBoxLayout()
+            info_col.setSpacing(2)
+            p_lbl = QLabel(f"📁 {fpath}")
+            p_lbl.setProperty("role", "model-name")
+            p_lbl.setWordWrap(True)
+            m_lbl = QLabel(f"[{fs_tag}]  •  {stat_txt}")
+            m_lbl.setProperty("role", "model-meta")
+            info_col.addWidget(p_lbl)
+            info_col.addWidget(m_lbl)
+            rl.addLayout(info_col, 1)
+
+            b_open = QPushButton("📂")
+            b_open.setProperty("class", "mini-btn")
+            b_open.setFixedWidth(32)
+            b_open.setToolTip(i18n.pick("Klasörü Aç", "Open Folder"))
+            b_open.clicked.connect(lambda _c, p=fpath: subprocess.Popen(["xdg-open", p], start_new_session=True) if os.path.isdir(p) else None)
+            rl.addWidget(b_open)
+
+            rm = QPushButton(i18n.tr("library.btn_remove_folder", "🗑 Kaldır"))
             rm.setProperty("class", "mini-btn")
-            rm.setFixedSize(22, 22)
+            rm.setMinimumWidth(82)
             rm.clicked.connect(lambda _c, p=fpath: self._remove_folder(p))
-            cl.addWidget(rm)
-            self.folders_list_layout.addWidget(chip)
-        self.folders_list_layout.addStretch()
+            rl.addWidget(rm)
+            self.folders_list_layout.addWidget(row)
 
     def _add_folder_dialog(self):
         folder = QFileDialog.getExistingDirectory(self, i18n.tr("library.pick_folder", "Kütüphane Klasörü Seç"), os.path.expanduser("~"))
@@ -245,60 +321,187 @@ class LibraryView(QWidget):
             self._render_folders()
             self._start_indexing(category=self._active_cat)
 
+    def _stop_indexing_if_running_sync(self):
+        """Aktif tarama varsa güvenli şekilde iptal edip kısa sürede durmasını bekler (klasör silme güvenliği için)."""
+        if self._idx_worker and self._idx_worker.isRunning():
+            self._idx_worker.cancel()
+            for _ in range(30):
+                if not self._idx_worker.isRunning():
+                    break
+                QApplication.processEvents()
+                self._idx_worker.wait(80)
+
     def _remove_folder(self, folder_path: str):
+        self._stop_indexing_if_running_sync()
         if self.mgr.remove_folder(self._active_cat, folder_path):
+            self.status_lbl.setText(
+                i18n.tr("library.folder_removed", "✓ Klasör ve indeksi kaldırıldı: {path}", path=folder_path)
+            )
             self.refresh_view()
 
     def _start_indexing(self, category: str = ""):
         if self._idx_worker and self._idx_worker.isRunning():
+            if self._idx_worker.is_paused():
+                self._idx_worker.resume()
             return
+        self.index_prog.setRange(0, 0)
         self.index_prog.setVisible(True)
         self.reindex_all_btn.setEnabled(False)
         self.scan_cat_btn.setEnabled(False)
+        self.pause_resume_btn.setText(i18n.tr("library.btn_pause", "⏸ Duraklat"))
+        self.pause_resume_btn.setVisible(True)
+        self.pause_resume_btn.setEnabled(True)
+        self.stop_scan_btn.setVisible(True)
+        self.stop_scan_btn.setEnabled(True)
         self.status_lbl.setText(i18n.tr("library.indexing", "⏳ Klasörler taranıyor ve SQLite FTS5 indeksi güncelleniyor..."))
+
         self._idx_worker = LibraryIndexWorker(self.mgr, category=category, parent=self)
         self._idx_worker.progress.connect(self._on_index_progress, Qt.ConnectionType.QueuedConnection)
+        self._idx_worker.paused_changed.connect(self._on_index_paused_changed, Qt.ConnectionType.QueuedConnection)
         self._idx_worker.finished_index.connect(self._on_index_finished, Qt.ConnectionType.QueuedConnection)
         self._idx_worker.start()
 
+    def _toggle_pause_indexing(self):
+        if not self._idx_worker or not self._idx_worker.isRunning():
+            return
+        if self._idx_worker.is_paused():
+            self._idx_worker.resume()
+        else:
+            self._idx_worker.pause()
+
+    @pyqtSlot(bool)
+    def _on_index_paused_changed(self, paused: bool):
+        if paused:
+            self.pause_resume_btn.setText(i18n.tr("library.btn_resume", "▶ Devam Et"))
+            self.index_prog.setRange(0, 100)
+            self.index_prog.setValue(50)
+            self.status_lbl.setText(i18n.tr("library.index_paused", "⏸ Tarama duraklatıldı (şimdiye kadar tarananlar kaydedildi). 'Devam Et' ile kaldığınız yerden sürdürebilirsiniz."))
+        else:
+            self.pause_resume_btn.setText(i18n.tr("library.btn_pause", "⏸ Duraklat"))
+            self.index_prog.setRange(0, 0)
+            self.status_lbl.setText(i18n.tr("library.index_resumed", "▶ Tarama kaldığı yerden devam ediyor..."))
+
+    def _stop_indexing(self):
+        if self._idx_worker and self._idx_worker.isRunning():
+            self.stop_scan_btn.setEnabled(False)
+            self.pause_resume_btn.setEnabled(False)
+            self.status_lbl.setText(i18n.tr("library.index_stopping", "⏹ Tarama durduruluyor ve mevcut ilerleme kaydediliyor..."))
+            self._idx_worker.cancel()
+
     @pyqtSlot(str, int, str)
     def _on_index_progress(self, cat: str, cnt: int, cur_p: str):
+        if self._idx_worker and self._idx_worker.is_paused():
+            return
         self.status_lbl.setText(f"⏳ [{cat.upper()}] {cnt} öğe tarandı • {os.path.basename(cur_p)}")
 
     @pyqtSlot(dict)
     def _on_index_finished(self, summary: dict):
         self.index_prog.setVisible(False)
+        self.pause_resume_btn.setVisible(False)
+        self.stop_scan_btn.setVisible(False)
         self.reindex_all_btn.setEnabled(True)
         self.scan_cat_btn.setEnabled(True)
         tot_add = sum(v.get("added", 0) for v in summary.values())
         tot_upd = sum(v.get("updated", 0) for v in summary.values())
         tot_rem = sum(v.get("removed", 0) for v in summary.values())
-        self.status_lbl.setText(
-            i18n.tr("library.index_done", "✓ İndeksleme tamamlandı: +{add} yeni, {upd} güncellendi, -{rem} kaldırıldı.", add=tot_add, upd=tot_upd, rem=tot_rem)
-        )
+        was_cancelled = any(v.get("cancelled", False) for v in summary.values())
+        if was_cancelled:
+            self.status_lbl.setText(
+                i18n.tr(
+                    "library.index_stopped",
+                    "⏹ Tarama durduruldu (+{add} yeni öğe kaydedildi). 'Kategoriyi Tara' ile kaldığınız yerden devam edebilirsiniz.",
+                    add=tot_add,
+                )
+            )
+        else:
+            self.status_lbl.setText(
+                i18n.tr("library.index_done", "✓ İndeksleme tamamlandı: +{add} yeni, {upd} güncellendi, -{rem} kaldırıldı.", add=tot_add, upd=tot_upd, rem=tot_rem)
+            )
         self.refresh_view()
 
-    def _render_items(self):
+    # ---- Alt Alan: Varsayılan Temiz Katalog Özeti + Yalnızca Arama Yapılınca Kompakt Sonuçlar ----
+    def _render_lower_area(self):
         while self.items_layout.count():
             it = self.items_layout.takeAt(0)
             if it.widget():
                 it.widget().deleteLater()
 
         q = self.search_edit.text().strip()
-        items = self.mgr.list_items(category=self._active_cat, query=q, limit=100)
+        if not q:
+            self._render_catalog_overview()
+            return
+
+        # Kullanıcı açıkça arama kutusuna yazdığında en fazla 25 kompakt eşleşme göster
+        items = self.mgr.list_items(category=self._active_cat, query=q, limit=25)
         if not items:
-            emp = QLabel(
-                i18n.tr("library.no_results", "Aramanızla eşleşen öğe bulunamadı.")
-                if q
-                else i18n.tr("library.empty_cat", "Bu kategoride indekslenmiş öğe yok. Yukarıdan klasör ekleyip 'Kategoriyi Tara' butonuna basın.")
-            )
+            emp = QLabel(i18n.tr("library.no_results", "Aramanızla eşleşen öğe bulunamadı."))
             emp.setProperty("role", "muted")
             emp.setWordWrap(True)
             self.items_layout.addWidget(emp)
             return
 
+        hdr = QLabel(i18n.tr("library.search_results_hdr", "🔎 '{q}' araması için {n} sonuç gösteriliyor:", q=q, n=len(items)))
+        hdr.setProperty("role", "model-meta")
+        self.items_layout.addWidget(hdr)
+
         for idx, item in enumerate(items):
             self.items_layout.addWidget(self._build_item_card(item, items, idx))
+
+    def _render_catalog_overview(self):
+        """Taranan dosyaları sayfaya yığmak yerine temiz indeks istatistiği ve Sohbet yönlendirmesi gösterir."""
+        c = CATEGORY_BY_KEY[self._active_cat]
+        cat_name = i18n.pick(c["tr"], c["en"])
+        cat_stats = self.mgr.get_category_stats(self._active_cat)
+        total_all = sum(self.mgr.get_counts().values())
+
+        card = QFrame()
+        card.setProperty("class", "model-card")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        t_lbl = QLabel(f"{c['icon']} {cat_name} — {i18n.tr('library.overview_title', 'İndeks & Sohbet Hazırlık Durumu')}")
+        t_lbl.setProperty("role", "section-title")
+        lay.addWidget(t_lbl)
+
+        sz_str = format_size_bytes(cat_stats["size_bytes"]) if cat_stats["size_bytes"] > 0 else "0 B"
+        stat_lbl = QLabel(
+            i18n.tr(
+                "library.overview_stats",
+                "Bu kategoride {cnt} öğe ({size}) SQLite FTS5 indeksinde hazır • Tüm kütüphane toplamı: {total} öğe.",
+                cnt=cat_stats["count"],
+                size=sz_str,
+                total=total_all,
+            )
+        )
+        stat_lbl.setProperty("role", "model-name")
+        stat_lbl.setWordWrap(True)
+        lay.addWidget(stat_lbl)
+
+        desc = QLabel(
+            i18n.tr(
+                "library.overview_desc",
+                "Kütüphane ekranı sade kalması için klasör içeriklerini aşağıya listelemez. "
+                "Taranan tüm içerikleriniz arka planda SQLite FTS5 indeksindedir — çalma, altyazılı izleme, özetleme ve analiz işlemlerini doğrudan Sohbet penceresinden isteyebilirsiniz. "
+                "(Belirli bir dosyayı kontrol etmek için yukarıdaki arama kutusunu kullanabilirsiniz.)"
+            )
+        )
+        desc.setProperty("role", "muted")
+        desc.setWordWrap(True)
+        lay.addWidget(desc)
+
+        if cat_stats["count"] > 0:
+            btn_row = QHBoxLayout()
+            btn_row.setSpacing(8)
+            for btn_txt, prompt_txt in _CHAT_PROMPTS_BY_CAT.get(self._active_cat, []):
+                b = QPushButton(btn_txt)
+                b.setProperty("class", "primary-btn")
+                b.clicked.connect(lambda _c, pr=prompt_txt: self.ask_chat_with_item.emit(pr, {"category": self._active_cat}))
+                btn_row.addWidget(b)
+            btn_row.addStretch()
+            lay.addLayout(btn_row)
+
+        self.items_layout.addWidget(card)
 
     def _build_item_card(self, item: dict, all_items: list, idx: int) -> QFrame:
         card = QFrame()
@@ -311,7 +514,6 @@ class LibraryView(QWidget):
         fp = item.get("path", "")
         meta = item.get("meta") or {}
 
-        # Resim küçük önizlemesi
         if cat == "images" and os.path.isfile(fp) and not fp.lower().endswith(".svg"):
             thumb = QLabel()
             thumb.setFixedSize(64, 48)
@@ -330,7 +532,6 @@ class LibraryView(QWidget):
         t_lbl.setWordWrap(True)
         left.addWidget(t_lbl)
 
-        # Font canlı tipografi önizlemesi!
         if cat == "fonts" and os.path.isfile(fp):
             if fp not in self._loaded_font_ids:
                 fid = QFontDatabase.addApplicationFont(fp)
@@ -376,7 +577,6 @@ class LibraryView(QWidget):
         left.addWidget(pl)
         lay.addLayout(left, 1)
 
-        # Kategoriye özel hızlı aksiyon butonları
         btns = QHBoxLayout()
         btns.setSpacing(5)
 

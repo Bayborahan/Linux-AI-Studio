@@ -1,14 +1,16 @@
 import hmac
 import json
+import os
 import time
 import threading
 from datetime import datetime, timezone
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import requests
 from PyQt6.QtCore import QObject, pyqtSignal
 from core.logger import get_logger
 from core.i18n import i18n
+from core.mobile_remote import render_mobile_remote_html
 
 logger = get_logger("api_gateway")
 
@@ -144,7 +146,40 @@ class APIGatewayServer(QObject):
                         gateway.log_received.emit(i18n.tr("logs.server.health_ok", ip=ip, state=state_s))
                         return
 
+                    if path in ("/app", "/remote"):
+                        running = gateway.llm_engine.is_running()
+                        mname = gateway.llm_engine.current_model_name if running else ""
+                        html_bytes = render_mobile_remote_html(model_name=mname, requires_key=bool(gateway.api_key)).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.send_header("Content-Length", str(len(html_bytes)))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.wfile.write(html_bytes)
+                        self.wfile.flush()
+                        return
+
                     if not self._check_auth():
+                        return
+
+                    if path == "/api/remote/library":
+                        qs = parse_qs(urlparse(self.path).query)
+                        q_str = (qs.get("q") or [""])[0]
+                        lib_mgr = getattr(gateway, "library_manager", None)
+                        if lib_mgr is None:
+                            self._send_json(200, {"ok": True, "items": []})
+                            return
+                        rows = lib_mgr.search(q_str, limit=25) if q_str.strip() else lib_mgr.list_items(limit=25)
+                        slim = [
+                            {
+                                "category": r.get("category", ""),
+                                "title": r.get("title") or r.get("name") or os.path.basename(str(r.get("path", ""))),
+                                "name": r.get("name") or os.path.basename(str(r.get("path", ""))),
+                                "path": r.get("path", ""),
+                            }
+                            for r in (rows or [])
+                        ]
+                        self._send_json(200, {"ok": True, "count": len(slim), "items": slim})
                         return
 
                     if path in ("/api/version", "/version"):

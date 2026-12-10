@@ -19,7 +19,7 @@ from core.ui_translator import translate_log_text
 ENGINE_GROUPS = [
     ("core", "Temel Motorlar (Önerilen)", "Core Engines (Recommended)", ["llama_cpp", "sd_cpp", "cortiq"]),
     ("video", "Video Motorları", "Video Engines", ["video_sd", "video_ltx"]),
-    ("music", "Müzik & Ses Motorları", "Music & Audio Engines", ["ace_step", "yue2", "minimax_music", "levo2", "heartmula"]),
+    ("music", "Müzik & Ses Motorları", "Music & Audio Engines", ["ace_step", "yue2", "minimax_music", "levo2", "heartmula", "whisper_cpp"]),
 ]
 
 

@@ -15,10 +15,79 @@ from PyQt6.QtCore import QObject, pyqtSignal
 from core.config_manager import ConfigManager
 from core.hardware_detector import HardwareDetector
 from core.photo.library import get_photo_output_dir, STYLE_PROMPT_MAP
+from core.media_header_inspector import inspect_media_header
+from core.model_detective import check_tensor_math_compatibility
 from core.logger import get_logger
 from core.i18n import i18n
 
 logger = get_logger("photo.engine")
+
+
+def preflight_check_photo_components(model_path: str, llm_enc_path: str = "", vae_path: str = "") -> tuple:
+    """
+    sd-cli başlatılmadan önce ana difüzyon modelinin ikili başlık boyutlarını (txt_in_dim, img_in_dim)
+    seçili Dil Kodlayıcı (embed_dim) ve VAE (vae_channels) ile karşılaştırır.
+    Uyumsuzluk varsa GGML_ASSERT(ggml_can_mul_mat) çökmesini engeller ve net çözüm önerisi döner.
+    """
+    m_dna = inspect_media_header(model_path) if (model_path and os.path.isfile(model_path)) else {}
+    if not m_dna.get("ok"):
+        return True, ""
+
+    txt_in = int(m_dna.get("txt_in_dim") or 0)
+    img_in = int(m_dna.get("img_in_dim") or 0)
+    m_name = os.path.basename(model_path)
+
+    # 1) Dil Kodlayıcı (Encoder) boyut uyumu denetimi (hem bilinen mimariler hem yeni/bilinmeyen modeller)
+    if llm_enc_path and os.path.isfile(llm_enc_path) and txt_in:
+        e_dna = inspect_media_header(llm_enc_path)
+        e_dim = int(e_dna.get("embed_dim") or 0) if e_dna.get("ok") else 0
+        e_name = os.path.basename(llm_enc_path)
+        if e_dim:
+            if txt_in == 12288 and e_dim != 4096:
+                return False, i18n.pick(
+                    f"⚠ Uyumsuz Dil Kodlayıcı ({e_name} • {e_dim}d): '{m_name}' bir FLUX.2 Klein 9B modelidir (txt_in=12288) ve Qwen3-8B (4096d) gerektirir. Modeller sekmesinden Qwen3-8B (veya sansürsüz Qwen3-8B-abliterated) indirip seçin.",
+                    f"⚠ Incompatible Text Encoder ({e_name} • {e_dim}d): '{m_name}' is a FLUX.2 Klein 9B model (txt_in=12288) and requires Qwen3-8B (4096d). Download/select Qwen3-8B (or Qwen3-8B-abliterated) in the Models tab.",
+                )
+            if txt_in == 7680 and e_dim != 2560:
+                return False, i18n.pick(
+                    f"⚠ Uyumsuz Dil Kodlayıcı ({e_name} • {e_dim}d): '{m_name}' bir FLUX.2 Klein 4B modelidir (txt_in=7680) ve Qwen3-4B (2560d) gerektirir.",
+                    f"⚠ Incompatible Text Encoder ({e_name} • {e_dim}d): '{m_name}' is a FLUX.2 Klein 4B model (txt_in=7680) and requires Qwen3-4B (2560d).",
+                )
+            if txt_in == 15360 and e_dim != 5120:
+                return False, i18n.pick(
+                    f"⚠ Uyumsuz Dil Kodlayıcı ({e_name} • {e_dim}d): '{m_name}' bir FLUX.2 Dev modelidir (txt_in=15360) ve Mistral-Small-24B (5120d) gerektirir.",
+                    f"⚠ Incompatible Text Encoder ({e_name} • {e_dim}d): '{m_name}' is a FLUX.2 Dev model (txt_in=15360) and requires Mistral-Small-24B (5120d).",
+                )
+            if m_dna.get("arch") == "z_image" and txt_in == 2560 and e_dim != 2560:
+                return False, i18n.pick(
+                    f"⚠ Uyumsuz Dil Kodlayıcı ({e_name} • {e_dim}d): Z-Image modeli Qwen3-4B (2560d) gerektirir.",
+                    f"⚠ Incompatible Text Encoder ({e_name} • {e_dim}d): Z-Image requires Qwen3-4B (2560d).",
+                )
+            ok_math, math_err = check_tensor_math_compatibility(m_dna, e_dna, "vlm_encoder", comp_name=e_name, model_name=m_name)
+            if not ok_math:
+                return False, math_err
+
+    # 2) VAE kanal sayısı ve 2D/3D uyumu denetimi
+    if vae_path and os.path.isfile(vae_path):
+        v_dna = inspect_media_header(vae_path)
+        v_ch = int(v_dna.get("vae_channels") or 0) if v_dna.get("ok") else 0
+        v_name = os.path.basename(vae_path)
+        if v_ch and img_in:
+            if img_in == 128 and v_ch != 32:
+                return False, i18n.pick(
+                    f"⚠ Uyumsuz VAE ({v_name} • {v_ch} kanal): '{m_name}' 32-kanallı FLUX.2/Klein VAE (flux2-vae.safetensors) gerektirir.",
+                    f"⚠ Incompatible VAE ({v_name} • {v_ch}-ch): '{m_name}' requires 32-channel FLUX.2/Klein VAE (flux2-vae.safetensors).",
+                )
+            if img_in == 64 and v_ch != 16:
+                return False, i18n.pick(
+                    f"⚠ Uyumsuz VAE ({v_name} • {v_ch} kanal): '{m_name}' 16-kanallı FLUX.1 VAE (ae.safetensors) gerektirir.",
+                    f"⚠ Incompatible VAE ({v_name} • {v_ch}-ch): '{m_name}' requires 16-channel FLUX.1 VAE (ae.safetensors).",
+                )
+        ok_vm, vm_err = check_tensor_math_compatibility(m_dna, v_dna, "vae", comp_name=v_name, model_name=m_name)
+        if not ok_vm:
+            return False, vm_err
+
+    return True, ""
 
 
 def normalize_lora_stack(lora_path: str = "", lora_weight: float = 0.85, loras: list = None) -> list:
@@ -536,6 +605,13 @@ class PhotoEngineManager(QObject):
         clip_g = (params.get("clip_g_path") or "").strip()
         vae_path = (params.get("vae_path") or "").strip()
 
+        # Başlatma öncesi ikili başlık (txt_in_dim / img_in_dim) uyumluluk denetimi
+        ok_pre, pre_err = preflight_check_photo_components(model_path, llm_enc_path=llm_enc, vae_path=vae_path)
+        if not ok_pre:
+            self.log_received.emit(pre_err)
+            self.generation_finished.emit(False, pre_err)
+            return
+
         # Ayrı bileşenler (FLUX / Qwen-Image / Z-Image / SD3.5) varsa --diffusion-model, tek parça checkpoint ise -m
         has_companions = any(p and os.path.isfile(p) for p in (llm_enc, clip_l, clip_g, vae_path))
         dit_dev = self._resolve_sd_device(active_backend, params.get("dit_gpu", "auto"))
@@ -742,6 +818,9 @@ class PhotoEngineManager(QObject):
                 if "vae tensor" in joined_low and ("not in model metadata" in joined_low or "wrong shape" in joined_low):
                     vn = os.path.basename(vae_path) if vae_path else "VAE"
                     msg_e = i18n.tr("logs.photo.bad_vae", name=vn, family=params.get("family_label", preset_key))
+                elif "ggml_can_mul_mat" in joined_low or "ggml_assert" in joined_low:
+                    en = os.path.basename(llm_enc) if llm_enc else "Encoder"
+                    msg_e = i18n.tr("logs.photo.dim_mismatch", name=en, family=params.get("family_label", preset_key))
                 elif "metadata validation failed" in joined_low or ("conditioner" in joined_low and "failed" in joined_low):
                     en = os.path.basename(llm_enc) if llm_enc else "Encoder"
                     msg_e = i18n.tr("logs.photo.bad_encoder", name=en, family=params.get("family_label", preset_key))

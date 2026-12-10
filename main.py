@@ -109,6 +109,7 @@ class LinuxAIStudio(QMainWindow):
             api_key=str(self.config.get("server_api_key", "")),
             parent=self
         )
+        self.api_gateway.library_manager = self.library_mgr
 
         self._init_ui()
         self.tray_manager = TrayManager(self)
@@ -628,6 +629,8 @@ class LinuxAIStudio(QMainWindow):
 
     def _force_quit(self):
         self.models_view.flush_pending_saves()
+        if hasattr(self, "chat_view") and hasattr(self.chat_view, "mcp_mgr") and self.chat_view.mcp_mgr:
+            self.chat_view.mcp_mgr.shutdown_all()
         if hasattr(self, "mini_player_bar"):
             self.mini_player_bar.stop_and_hide()
         self.hf_view.shutdown()

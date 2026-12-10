@@ -2,10 +2,15 @@ import os
 import re
 from pathlib import Path
 from core.media_header_inspector import inspect_media_header, flush_header_cache
+from core.model_detective import (
+    check_tensor_math_compatibility,
+    extract_companions_from_readme,
+    infer_missing_from_tensor_dna,
+)
 import requests
 from PyQt6.QtCore import QThread, pyqtSignal
 from core.gguf_metadata import format_size_bytes, infer_quant_from_name
-from core.hf_hub_manager import HF_API, get_hf_headers
+from core.hf_hub_manager import HF_API, HF_BASE, get_hf_headers
 
 # Format rozeti haritası
 FORMAT_MAP = {
@@ -177,14 +182,27 @@ COMPANION_VARIATIONS = {
     },
     "qwen3_vl_4b_enc": {
         "role_group": "encoder",
-        "role_label": "Qwen3-VL-4B / Qwen3-4B Text Encoder (Standard / Uncensored)",
-        "desc_en": "Required Qwen3 4B language encoder used by FLUX-3 Klein. Choose Standard or Uncensored (Abliterated) quant.",
+        "role_label": "Qwen3-4B Text Encoder (FLUX.2 Klein 4B • Standard / Uncensored)",
+        "desc_en": "Required Qwen3 4B (2560d) language encoder used by FLUX.2 / FLUX-3 Klein 4B. Choose Standard or Uncensored (Abliterated) quant.",
         "variations": [
-            {"label": "Qwen3-VL-4B-Instruct-Q4_K_M.gguf (Standard • Light)", "quant": "Q4_K_M", "format": "GGUF", "size": "2.50 GB", "repo_id": "unsloth/Qwen3-VL-4B-Instruct-GGUF", "rpath": "Qwen3-VL-4B-Instruct-Q4_K_M.gguf", "uncensored": False},
-            {"label": "Qwen3-VL-4B-Instruct-Q8_0.gguf (Standard • High Quality)", "quant": "Q8_0", "format": "GGUF", "size": "4.28 GB", "repo_id": "unsloth/Qwen3-VL-4B-Instruct-GGUF", "rpath": "Qwen3-VL-4B-Instruct-Q8_0.gguf", "uncensored": False},
+            {"label": "Qwen3-4B-Q4_K_M.gguf (Standard • Light)", "quant": "Q4_K_M", "format": "GGUF", "size": "2.50 GB", "repo_id": "unsloth/Qwen3-4B-GGUF", "rpath": "Qwen3-4B-Q4_K_M.gguf", "uncensored": False},
+            {"label": "Qwen3-4B-Q8_0.gguf (Standard • High Quality)", "quant": "Q8_0", "format": "GGUF", "size": "4.28 GB", "repo_id": "unsloth/Qwen3-4B-GGUF", "rpath": "Qwen3-4B-Q8_0.gguf", "uncensored": False},
             {"label": "mlabonne_Qwen3-4B-abliterated-Q4_K_M.gguf (Uncensored • Light)", "quant": "Q4_K_M", "format": "GGUF", "size": "2.50 GB", "repo_id": "bartowski/mlabonne_Qwen3-4B-abliterated-GGUF", "rpath": "mlabonne_Qwen3-4B-abliterated-Q4_K_M.gguf", "uncensored": True},
             {"label": "mlabonne_Qwen3-4B-abliterated-Q6_K.gguf (Uncensored • Balanced)", "quant": "Q6_K", "format": "GGUF", "size": "3.31 GB", "repo_id": "bartowski/mlabonne_Qwen3-4B-abliterated-GGUF", "rpath": "mlabonne_Qwen3-4B-abliterated-Q6_K.gguf", "uncensored": True},
             {"label": "mlabonne_Qwen3-4B-abliterated-Q8_0.gguf (Uncensored • Max)", "quant": "Q8_0", "format": "GGUF", "size": "4.28 GB", "repo_id": "bartowski/mlabonne_Qwen3-4B-abliterated-GGUF", "rpath": "mlabonne_Qwen3-4B-abliterated-Q8_0.gguf", "uncensored": True},
+        ]
+    },
+    "qwen3_8b_enc": {
+        "role_group": "encoder",
+        "role_label": "Qwen3-8B Text Encoder (FLUX.2 Klein 9B • Standard / Uncensored)",
+        "desc_en": "Required Qwen3-8B (4096d -> 12288 txt_in) language encoder for FLUX.2 Klein 9B models. Qwen3-4B will crash with ggml_can_mul_mat on 9B!",
+        "variations": [
+            {"label": "Qwen3-8B-Q4_K_M.gguf (Standard • Balanced)", "quant": "Q4_K_M", "format": "GGUF", "size": "5.03 GB", "repo_id": "unsloth/Qwen3-8B-GGUF", "rpath": "Qwen3-8B-Q4_K_M.gguf", "uncensored": False},
+            {"label": "Qwen3-8B-Q6_K.gguf (Standard • High Quality)", "quant": "Q6_K", "format": "GGUF", "size": "6.73 GB", "repo_id": "unsloth/Qwen3-8B-GGUF", "rpath": "Qwen3-8B-Q6_K.gguf", "uncensored": False},
+            {"label": "Qwen3-8B-Q8_0.gguf (Standard • Max Precision)", "quant": "Q8_0", "format": "GGUF", "size": "8.71 GB", "repo_id": "unsloth/Qwen3-8B-GGUF", "rpath": "Qwen3-8B-Q8_0.gguf", "uncensored": False},
+            {"label": "mlabonne_Qwen3-8B-abliterated-Q4_K_M.gguf (Uncensored • Balanced)", "quant": "Q4_K_M", "format": "GGUF", "size": "5.03 GB", "repo_id": "bartowski/mlabonne_Qwen3-8B-abliterated-GGUF", "rpath": "mlabonne_Qwen3-8B-abliterated-Q4_K_M.gguf", "uncensored": True},
+            {"label": "mlabonne_Qwen3-8B-abliterated-Q6_K.gguf (Uncensored • High Quality)", "quant": "Q6_K", "format": "GGUF", "size": "6.73 GB", "repo_id": "bartowski/mlabonne_Qwen3-8B-abliterated-GGUF", "rpath": "mlabonne_Qwen3-8B-abliterated-Q6_K.gguf", "uncensored": True},
+            {"label": "mlabonne_Qwen3-8B-abliterated-Q8_0.gguf (Uncensored • Max Precision)", "quant": "Q8_0", "format": "GGUF", "size": "8.71 GB", "repo_id": "bartowski/mlabonne_Qwen3-8B-abliterated-GGUF", "rpath": "mlabonne_Qwen3-8B-abliterated-Q8_0.gguf", "uncensored": True},
         ]
     },
     "qwen_image_lightning_lora": {
@@ -247,13 +265,38 @@ COMPANION_VARIATIONS = {
 
 _UNCENSORED_KEYWORDS = (
     "uncensored", "abliterated", "heretic", "nsfw", "unleashed",
-    "dealigned", "unfiltered", "erotica", "horny", "lewd", "xrated",
+    "dealigned", "unfiltered", "erotica", "horny", "lewd", "xrated", "porn",
 )
 
 
 def is_uncensored_name(text: str) -> bool:
     low = (text or "").lower()
     return any(k in low for k in _UNCENSORED_KEYWORDS)
+
+
+def detect_flux_klein_tier(blob: str, primary_dna: dict = None) -> str:
+    """
+    FLUX.2 / FLUX-3 Klein modelinin hangi alt boyutta olduğunu kesin tespit eder:
+      - '9b'  : txt_in == 12288 (3 * 4096) -> Qwen3-8B (4096d) ZORUNLU!
+      - '4b'  : txt_in == 7680  (3 * 2560) -> Qwen3-4B (2560d) ZORUNLU!
+      - 'dev' : txt_in == 15360 (3 * 5120) -> Mistral-Small-24B (5120d) ZORUNLU!
+    Önce ikili GGUF/SafeTensors başlığına (txt_in_dim), yoksa klasör/dosya adına bakar.
+    """
+    txt_in = int((primary_dna or {}).get("txt_in_dim") or 0)
+    if txt_in == 12288:
+        return "9b"
+    if txt_in == 7680:
+        return "4b"
+    if txt_in == 15360:
+        return "dev"
+    low = (blob or "").lower()
+    if re.search(r"(?:^|[-_.\s])9b(?:[-_.\s]|$)|klein[-_.]?9", low):
+        return "9b"
+    if re.search(r"(?:^|[-_.\s])4b(?:[-_.\s]|$)|klein[-_.]?4", low):
+        return "4b"
+    if "flux2-dev" in low or "flux.2-dev" in low or "flux_2_dev" in low:
+        return "dev"
+    return "4b"
 
 
 def _sort_variations_for_model(variations: list, prefer_uncensored: bool) -> list:
@@ -263,17 +306,24 @@ def _sort_variations_for_model(variations: list, prefer_uncensored: bool) -> lis
     return items
 
 
-def get_recommended_companions_for_repo(repo_id: str, category: str, existing_files: list = None) -> dict:
+def get_recommended_companions_for_repo(
+    repo_id: str,
+    category: str,
+    existing_files: list = None,
+    readme_text: str = "",
+    base_model: str = "",
+) -> dict:
     """
-    Bir Hugging Face deposu için mimari ailesini ve sansürsüzlük (uncensored/abliterated)
-    durumunu tespit edip uyumlu Encoder, VAE ve LoRA önerilerini döndürür.
+    Bir Hugging Face deposu için mimari ailesini, base_model ipucunu, sansürsüzlük (uncensored/abliterated)
+    durumunu ve README.md içindeki gerçek bileşen bağlantılarını tarayıp uyumlu Encoder, VAE ve LoRA önerilerini döndürür.
+    Hiç bilinmeyen yepyeni modellerde bile README linklerinden otomatik öneri üretir!
     """
     cat = (category or "").lower()
     if cat not in ("photo", "music", "video"):
         return {"family_id": "", "family_name": "", "is_uncensored": False, "groups": []}
 
     fnames = [str(f.get("display_name") or f.get("rpath") or "") for f in (existing_files or []) if isinstance(f, dict)]
-    blob = f"{repo_id} {' '.join(fnames)}".lower()
+    blob = f"{repo_id} {base_model} {' '.join(fnames)}".lower()
     # Tek dosya Cortiq CMF ise harici bileşen gerekmez
     if fnames and all(fn.lower().endswith(".cmf") for fn in fnames):
         return {"family_id": "cortiq_cmf", "family_name": "Cortiq CMF", "is_uncensored": False, "groups": []}
@@ -282,12 +332,13 @@ def get_recommended_companions_for_repo(repo_id: str, category: str, existing_fi
     if any(k in repo_low for k in ("-lora", "_lora", "/lora", "vae-only", "text_encoders", "text-encoder")):
         return {"family_id": "", "family_name": "", "is_uncensored": is_uncensored_name(blob), "groups": []}
 
-    family_name, _eng, family_id = detect_media_family(repo_id, fnames, cat)
+    family_name, _eng, family_id = detect_media_family(f"{repo_id} {base_model}".strip(), fnames, cat)
     prefer_unc = is_uncensored_name(blob)
 
     comp_keys = []
     if family_id == "flux3_klein":
-        comp_keys = ["qwen3_vl_4b_enc", "flux3_klein_vae"]
+        tier = detect_flux_klein_tier(blob)
+        comp_keys = ["qwen3_8b_enc", "flux3_klein_vae"] if tier == "9b" else ["qwen3_vl_4b_enc", "flux3_klein_vae"]
     elif family_id == "flux":
         comp_keys = ["t5_xxl", "clip_l", "flux_vae", "flux_turbo_lora"]
     elif family_id == "chroma":
@@ -330,6 +381,26 @@ def get_recommended_companions_for_repo(repo_id: str, category: str, existing_fi
             "has_uncensored": any(v.get("uncensored") for v in sorted_vars),
             "variations": sorted_vars,
         })
+
+    # README.md içindeki doğrudan HF VAE / Encoder / LoRA linklerini dinamik olarak birleştir
+    # (Özellikle bilinmeyen / yeni çıkan modeller için sıfır sabit kodlu otomatik keşif!)
+    readme_groups = extract_companions_from_readme(readme_text, repo_id, cat)
+    if readme_groups:
+        existing_role_groups = {g["role_group"] for g in groups}
+        for rg in readme_groups:
+            if not groups or rg["role_group"] not in existing_role_groups:
+                groups.append(rg)
+            else:
+                # Mevcut grubun sonuna README'den keşfedilen benzersiz dosyaları ekle
+                for g in groups:
+                    if g["role_group"] == rg["role_group"]:
+                        seen_rp = {(v.get("repo_id", "").lower(), v.get("rpath", "").lower()) for v in g["variations"]}
+                        for rv in rg["variations"]:
+                            sig = (rv.get("repo_id", "").lower(), rv.get("rpath", "").lower())
+                            if sig not in seen_rp:
+                                g["variations"].append(rv)
+                                seen_rp.add(sig)
+                        break
 
     return {
         "family_id": family_id,
@@ -427,7 +498,7 @@ def classify_media_file(filepath: str, size_bytes: int, category: str) -> dict:
         role_key = "vlm_encoder"
         role_label = "LLM / VLM Text Encoder"
         desc_en = "LLM / VLM text encoder responsible for parsing complex prompts, spatial layout, and rendered text."
-    elif any(k in low for k in ("codec", "vocoder", "xcodec", "encodec", "mimi", "dac", "bigvgan", "hifigan", "mp3-codec", "neural-codec")) or rel_parent in ("codec", "vocoder", "neural_codec"):
+    elif category == "music" and (any(k in low for k in ("codec", "vocoder", "xcodec", "encodec", "mimi", "dac", "bigvgan", "hifigan", "mp3-codec", "neural-codec")) or rel_parent in ("codec", "vocoder", "neural_codec")):
         role_key = "audio_codec"
         role_label = "Audio Codec / Vocoder"
         desc_en = "Neural audio codec / vocoder that reconstructs discrete acoustic tokens into high-fidelity WAV audio."
@@ -597,7 +668,7 @@ def detect_media_family(folder_name: str, filenames: list, category: str) -> tup
 
 
 
-def validate_companion_compatibility(family_id: str, category: str, file_info: dict, folder_name: str = "") -> tuple:
+def validate_companion_compatibility(family_id: str, category: str, file_info: dict, folder_name: str = "", primary_dna: dict = None) -> tuple:
     """
     Herhangi bir görsel, video veya müzik model klasöründeki ek bileşenin (VAE, Text Encoder,
     CLIP, Audio Codec, Beste LLM vb.) o model mimarisiyle uyumlu olup olmadığını denetler.
@@ -610,6 +681,20 @@ def validate_companion_compatibility(family_id: str, category: str, file_info: d
     # Ana model, CMF, config, upscaler, controlnet her zaman uyumlu kabul edilir
     if file_info.get("is_primary") or rk in ("cmf_all", "main_dit", "main_music", "main", "config", "upscaler", "controlnet", "lora", "prompt_upsampler"):
         return True, ""
+
+    # EVRENSEL MATEMATİKSEL TENSÖR DNA DENETİMİ (bilinmeyen / gelecek yeni modeller dahil!)
+    dna = file_info.get("header_dna") or {}
+    if primary_dna and primary_dna.get("ok") and dna.get("ok"):
+        ok_math, math_reason = check_tensor_math_compatibility(
+            primary_dna,
+            dna,
+            rk,
+            comp_name=str(file_info.get("filename") or ""),
+            model_name=folder_name,
+        )
+        if not ok_math:
+            return False, math_reason
+
     if family_id in ("cortiq_cmf", "generic", "generic_photo", "generic_video", "generic_music", "audio_tts"):
         return True, ""
 
@@ -677,22 +762,42 @@ def validate_companion_compatibility(family_id: str, category: str, file_info: d
                     "Incompatible with FLUX-3 Klein — requires 32-channel Klein VAE (flux2-vae / flux3_klein_vae)."
                 )
         elif rk in ("t5", "vlm_encoder", "clip_g"):
+            tier = detect_flux_klein_tier(fld, primary_dna)
+            req_dim = 4096 if tier == "9b" else (5120 if tier == "dev" else 2560)
+            req_label = "Qwen3-8B (4096d)" if tier == "9b" else ("Mistral-Small-24B (5120d)" if tier == "dev" else "Qwen3-4B (2560d)")
             if rk != "vlm_encoder":
                 return False, _msg(
-                    "FLUX-3 Klein bu kodlayıcıyla uyumsuz — Qwen3-VL-4B / Qwen3-4B (2560d) gerektirir.",
-                    "Incompatible with FLUX-3 Klein — requires Qwen3-VL-4B / Qwen3-4B (2560d)."
+                    f"FLUX.2/3 Klein {tier.upper()} bu kodlayıcıyla uyumsuz — {req_label} gerektirir.",
+                    f"Incompatible with FLUX.2/3 Klein {tier.upper()} — requires {req_label}."
                 )
             if dna_arch and dna_dim:
-                if not ("qwen3" in dna_arch and dna_dim in (2560, 4096)):
+                if tier == "dev":
+                    if dna_dim != 5120:
+                        return False, _msg(
+                            f"FLUX.2 Dev bu kodlayıcıyla uyumsuz ({dna_arch.upper()} {dna_dim}d) — Mistral-Small-24B (5120d) gerektirir.",
+                            f"Incompatible encoder ({dna_arch.upper()} {dna_dim}d) — FLUX.2 Dev requires Mistral-Small-24B (5120d)."
+                        )
+                elif not ("qwen3" in dna_arch and dna_dim == req_dim):
                     return False, _msg(
-                        f"FLUX-3 Klein bu kodlayıcıyla uyumsuz ({dna_arch.upper()} {dna_dim}d) — Qwen3-VL-4B / Qwen3-4B gerektirir.",
-                        f"Incompatible encoder ({dna_arch.upper()} {dna_dim}d) — requires Qwen3-VL-4B / Qwen3-4B."
+                        f"FLUX.2/3 Klein {tier.upper()} bu kodlayıcıyla uyumsuz ({dna_arch.upper()} {dna_dim}d) — {req_label} gerektirir (aksi halde ggml_can_mul_mat hatası verir).",
+                        f"Incompatible encoder ({dna_arch.upper()} {dna_dim}d) — FLUX.2/3 Klein {tier.upper()} requires {req_label} (otherwise crashes with ggml_can_mul_mat)."
                     )
-            elif any(bad in fn for bad in ("t5", "umt5", "qwen2.5", "qwen_2.5", "7b", "14b", "llava", "llama", "gemma")):
-                return False, _msg(
-                    "FLUX-3 Klein bu kodlayıcıyla uyumsuz — Qwen3-VL-4B / Qwen3-4B gerektirir.",
-                    "Incompatible with FLUX-3 Klein — requires Qwen3-VL-4B / Qwen3-4B text encoder."
-                )
+            else:
+                if any(bad in fn for bad in ("t5", "umt5", "qwen2.5", "qwen_2.5", "7b", "14b", "llava", "llama", "gemma")):
+                    return False, _msg(
+                        f"FLUX.2/3 Klein {tier.upper()} bu kodlayıcıyla uyumsuz — {req_label} gerektirir.",
+                        f"Incompatible with FLUX.2/3 Klein {tier.upper()} — requires {req_label}."
+                    )
+                if tier == "9b" and ("4b" in fn and "8b" not in fn):
+                    return False, _msg(
+                        "FLUX.2 Klein 9B modeli Qwen3-4B ile çalışmaz — Qwen3-8B (4096d) gerektirir.",
+                        "FLUX.2 Klein 9B cannot use Qwen3-4B — requires Qwen3-8B (4096d)."
+                    )
+                if tier == "4b" and ("8b" in fn and "4b" not in fn):
+                    return False, _msg(
+                        "FLUX.2 Klein 4B modeli Qwen3-8B ile çalışmaz — Qwen3-4B (2560d) gerektirir.",
+                        "FLUX.2 Klein 4B cannot use Qwen3-8B — requires Qwen3-4B (2560d)."
+                    )
 
     elif family_id in ("flux", "chroma"):
         if rk == "vae":
@@ -806,7 +911,7 @@ def validate_companion_compatibility(family_id: str, category: str, file_info: d
     return True, ""
 
 
-def _compute_missing_components(family_id: str, category: str, classified_files: list, folder_name: str) -> list:
+def _compute_missing_components(family_id: str, category: str, classified_files: list, folder_name: str, primary_dna: dict = None) -> list:
     """Mimariye göre klasörde eksik kalan zorunlu bileşenleri ve indirme varyasyonlarını döndürür."""
     roles = {f["role_key"] for f in classified_files if f.get("compatible", True)}
     formats = {f["format"] for f in classified_files}
@@ -824,11 +929,12 @@ def _compute_missing_components(family_id: str, category: str, classified_files:
     missing_keys = []
 
     if family_id == "flux3_klein":
-        # FLUX-3 Klein: VAE + Qwen3-VL-4B (veya T5) yeterlidir; eski FLUX.1 T5-XXL zorunlu değildir!
+        # FLUX.2/3 Klein: 9B -> Qwen3-8B (4096d), 4B -> Qwen3-4B (2560d) + 32-ch Klein VAE
+        tier = detect_flux_klein_tier(blob, primary_dna)
         if "vae" not in roles:
             missing_keys.append("flux3_klein_vae")
         if "vlm_encoder" not in roles and "t5" not in roles:
-            missing_keys.append("qwen3_vl_4b_enc")
+            missing_keys.append("qwen3_8b_enc" if tier == "9b" else "qwen3_vl_4b_enc")
 
     elif family_id == "flux":
         # Flux.1 tekil paket değilse (GGUF veya split safetensors): VAE + CLIP-L + T5-XXL gerekir
@@ -902,6 +1008,14 @@ def _compute_missing_components(family_id: str, category: str, classified_files:
         if "audio_codec" not in roles and "vae" not in roles and len(non_cfg) == 1:
             missing_keys.append("music_codec")
 
+    custom_dna_specs = []
+    if family_id in ("generic_photo", "generic_video"):
+        # Sabit listede olmayan yepyeni modellerde ikili tensör DNA'sından eksik bileşen çıkar!
+        dna_keys, custom_dna_specs = infer_missing_from_tensor_dna(primary_dna or {}, roles, category)
+        for dk in dna_keys:
+            if dk not in missing_keys:
+                missing_keys.append(dk)
+
     prefer_unc = is_uncensored_name(blob)
     out = []
     for key in missing_keys:
@@ -913,6 +1027,7 @@ def _compute_missing_components(family_id: str, category: str, classified_files:
                 "desc_en": spec["desc_en"],
                 "variations": _sort_variations_for_model(spec["variations"], prefer_uncensored=prefer_unc),
             })
+    out.extend(custom_dna_specs)
     return out
 
 
@@ -968,15 +1083,16 @@ def analyze_media_bundle(
     )
     flush_header_cache()
 
+    primary_dna = primary_file.get("header_dna") or {}
     incompatible_files = []
     for fi in classified:
-        ok_c, reason_c = validate_companion_compatibility(family_id, category, fi, folder_name=display_name)
+        ok_c, reason_c = validate_companion_compatibility(family_id, category, fi, folder_name=display_name, primary_dna=primary_dna)
         fi["compatible"] = ok_c
         fi["compat_reason"] = reason_c
         if not ok_c:
             incompatible_files.append(fi)
 
-    missing = _compute_missing_components(family_id, category, classified, display_name)
+    missing = _compute_missing_components(family_id, category, classified, display_name, primary_dna=primary_dna)
 
     # Dosyaları role göre düzenli sırala: Ana -> VAE -> Text Encoder -> Codec -> LoRA -> Config
     role_rank = {
@@ -1059,7 +1175,29 @@ class HFBundleCompanionWorker(QThread):
                             target_repos.append((rid, rt.json()))
 
             valid_exts = (".gguf", ".safetensors", ".onnx", ".cmf", ".pt", ".pth")
+            seen_pairs = set()
             for rid, tree in target_repos:
+                # Depo README.md içindeki doğrudan harici VAE / Encoder linklerini de tara!
+                try:
+                    rmd = sess.get(f"{HF_BASE}/{rid}/raw/main/README.md", headers=headers, timeout=10)
+                    if rmd.status_code == 200 and rmd.text:
+                        for rg in extract_companions_from_readme(rmd.text[:65000], rid, "photo"):
+                            for rv in rg.get("variations") or []:
+                                rfn = os.path.basename(rv.get("rpath", ""))
+                                sig = (rv.get("repo_id", "").lower(), rv.get("rpath", "").lower())
+                                if rfn.lower() not in self.existing_names and sig not in seen_pairs:
+                                    seen_pairs.add(sig)
+                                    results.append({
+                                        "label": f"{rfn}  ({rv['repo_id']} • README)",
+                                        "quant": rv.get("quant", ""),
+                                        "format": rv.get("format", ""),
+                                        "size": "HF README",
+                                        "size_bytes": 1,
+                                        "repo_id": rv["repo_id"],
+                                        "rpath": rv["rpath"],
+                                    })
+                except Exception:
+                    pass
                 for entry in tree:
                     if not isinstance(entry, dict) or entry.get("type") != "file":
                         continue
@@ -1070,6 +1208,10 @@ class HFBundleCompanionWorker(QThread):
                         continue
                     if low in self.existing_names:
                         continue
+                    sig = (rid.lower(), rpath.lower())
+                    if sig in seen_pairs:
+                        continue
+                    seen_pairs.add(sig)
                     lfs = entry.get("lfs") if isinstance(entry.get("lfs"), dict) else {}
                     sz = int(lfs.get("size") or entry.get("size") or 0)
                     ext = Path(fname).suffix.lower()

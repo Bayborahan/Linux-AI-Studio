@@ -685,11 +685,12 @@ class HFModelDetailDrawer(QFrame):
             self.gated_recheck_btn.setVisible(False)
 
     def _refresh_role_filter_badges(self):
+        cat = (self._current_item or {}).get("category", "llm")
         base_labels = {
             "all": i18n.pick("Tümü", "All"),
             "main": i18n.pick("Ana Model", "Main Model"),
             "encoder": "Encoder / LLM",
-            "vae": "VAE / Codec",
+            "vae": "VAE / Codec" if cat == "music" else "VAE",
             "lora": i18n.pick("LoRA / Ek", "LoRA / Add-on"),
         }
         rec_counts = {"encoder": 0, "vae": 0, "lora": 0}
@@ -718,8 +719,13 @@ class HFModelDetailDrawer(QFrame):
         self._mmproj_files = detail.get("mmproj_files") or []
         self._is_gated = bool(detail.get("gated") or self._current_item.get("gated"))
         self._access_state = str(detail.get("access_state") or "ok")
+        self._raw_readme = detail.get("readme") or ""
         self._recommended_companions = get_recommended_companions_for_repo(
-            repo_id, self._current_item.get("category", "llm"), self._all_files
+            repo_id,
+            self._current_item.get("category", "llm"),
+            self._all_files,
+            readme_text=self._raw_readme,
+            base_model=str(detail.get("base_model") or ""),
         )
         self._update_gated_banner()
         self._refresh_role_filter_badges()

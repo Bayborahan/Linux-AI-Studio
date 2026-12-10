@@ -114,14 +114,21 @@ class HFRepoDetailWorker(QThread):
             else:
                 tree_items = r_tree.json() if r_tree.status_code == 200 and isinstance(r_tree.json(), list) else []
 
-            # 1b) Gated (kapılı) bilgisini /api/models/{repo_id} üzerinden doğrula
+            # 1b) Gated (kapılı) ve base_model bilgisini /api/models/{repo_id} üzerinden doğrula
             is_gated = False
+            base_model = ""
             try:
                 r_meta = sess.get(f"{HF_API}/models/{self.repo_id}", headers=headers, timeout=10)
                 if r_meta.status_code == 200:
                     mdata = r_meta.json()
                     if isinstance(mdata, dict):
                         is_gated = bool(mdata.get("gated"))
+                        cdata = mdata.get("cardData") if isinstance(mdata.get("cardData"), dict) else {}
+                        bm = cdata.get("base_model")
+                        if isinstance(bm, list):
+                            base_model = " ".join(str(x) for x in bm if x)
+                        elif isinstance(bm, str):
+                            base_model = bm.strip()
                         if is_gated and access_state == "ok":
                             # Kapılı modelde token/lisans erişimini hızlıca yokla
                             if "Authorization" not in headers:
@@ -160,6 +167,7 @@ class HFRepoDetailWorker(QThread):
                     "files": files_grouped,
                     "mmproj_files": mmproj_files,
                     "readme": readme_txt,
+                    "base_model": base_model,
                     "web_url": f"{HF_BASE}/{self.repo_id}",
                     "gated": is_gated,
                     "access_state": access_state,

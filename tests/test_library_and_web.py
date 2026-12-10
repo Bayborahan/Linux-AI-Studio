@@ -260,6 +260,57 @@ class TestLibraryParsersAndIndexer(unittest.TestCase):
             # Dosya sistemi tespiti boş dönmemeli
             self.assertTrue(len(detect_mount_filesystem(str(root))) >= 2)
 
+            # Klasör istatistikleri ve güvenilir klasör kaldırma (trailing slash dahil)
+            fstats = mgr.get_folder_stats("ebooks")
+            self.assertEqual(fstats[str(books_dir)]["count"], 2)
+            self.assertTrue(mgr.remove_folder("ebooks", str(books_dir) + "/"))
+            self.assertEqual(mgr.get_folders()["ebooks"], [])
+            self.assertEqual(mgr.get_counts()["ebooks"], 0)
+
+    def test_index_pause_resume_and_cancel_and_clean_library_view(self):
+        from ui.views.library_view import LibraryView
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            music_dir = root / "Music"
+            music_dir.mkdir()
+            for i in range(6):
+                (music_dir / f"track_{i:02d}.mp3").write_bytes(b"ID3-fake-mp3-data-" + str(i).encode())
+
+            mgr = LibraryManager(db_path=root / "p_lib.db", config=_MemConfig())
+            self.assertTrue(mgr.add_folder("music", str(music_dir)))
+
+            # Durdurma (cancel) testi: ilk dosyadan sonra durdurunca kısmi ilerleme kaydedilmeli
+            seen_calls = [0]
+            def _cancel_after_one():
+                return seen_calls[0] >= 1
+            def _prog(_cat, cnt, _p):
+                seen_calls[0] = cnt
+            r_stop = mgr.index_category("music", progress_cb=_prog, cancel_check=_cancel_after_one)
+            self.assertTrue(r_stop["cancelled"])
+            self.assertEqual(r_stop["total"], 1)
+
+            # Ardından kaldığı yerden devam edince tüm 6 parça indekslenmeli
+            r_full = mgr.index_category("music")
+            self.assertFalse(r_full["cancelled"])
+            self.assertEqual(r_full["total"], 6)
+
+            # LibraryView varsayılan olarak 6 şarkıyı aşağıya dökmemeli (sadece 1 temiz özet kartı)
+            view = LibraryView(library_manager=mgr)
+            view._select_category("music")
+            self.assertEqual(view.items_layout.count(), 1)
+            self.assertTrue(hasattr(view, "pause_resume_btn"))
+            self.assertTrue(hasattr(view, "stop_scan_btn"))
+
+            # Yalnızca arama kutusuna yazılınca eşleşen sonuçları göstermeli
+            view.search_edit.setText("track_03")
+            self.assertGreaterEqual(view.items_layout.count(), 2)  # başlık + 1 eşleşen kart
+
+            # Klasörü kaldırınca hem klasör hem indekslenmiş şarkılar temizlenmeli
+            view._remove_folder(str(music_dir))
+            self.assertEqual(mgr.get_folders()["music"], [])
+            self.assertEqual(mgr.get_counts()["music"], 0)
+
 
 class TestSubtitleEngine(unittest.TestCase):
     def test_srt_parse_lookup_and_3tier_translate(self):

@@ -35,6 +35,7 @@ from core.library.indexer import LibraryManager
 from core.library.subtitles import prepare_subtitle_for_video
 from core.chat_memory import UserMemoryStore
 from core.chat_macros import ChatMacroManager
+from core.mcp_client import MCPClientManager
 from core.data_lab import run_python_data_lab
 from core.system_doctor import run_system_doctor
 from core.voice_transcriber import (
@@ -512,7 +513,7 @@ class ChatView(QWidget):
     _voice_done = pyqtSignal(dict)                              # (transcribe_result,)
     _council_step_done = pyqtSignal(object, str, str, bool)     # (card, role_key, text, finished_all)
 
-    def __init__(self, llm_engine: LlamaEngineManager, gateway=None, library_manager=None, memory_store=None, macro_manager=None, parent=None):
+    def __init__(self, llm_engine: LlamaEngineManager, gateway=None, library_manager=None, memory_store=None, macro_manager=None, mcp_manager=None, parent=None):
         super().__init__(parent)
         self.setObjectName("ChatView")
         self.setAcceptDrops(True)
@@ -524,6 +525,7 @@ class ChatView(QWidget):
         self.library_mgr = library_manager if library_manager is not None else LibraryManager(config=self.config)
         self.memory_store = memory_store if memory_store is not None else UserMemoryStore()
         self.macro_mgr = macro_manager if macro_manager is not None else ChatMacroManager()
+        self.mcp_mgr = mcp_manager if mcp_manager is not None else MCPClientManager()
         self._memory_auto_inject = True
         self._mic_recorder = LinuxMicRecorder()
         self._jarvis_reply_speak = False
@@ -722,6 +724,15 @@ class ChatView(QWidget):
         self.artifact_btn.setToolTip(i18n.tr("chat.artifact_tip", "Yan Panel Canlı Mini-Uygulama / Artifact Stüdyosu"))
         self.artifact_btn.clicked.connect(lambda: self.artifact_drawer.setVisible(not self.artifact_drawer.isVisible()))
 
+        self.mcp_btn = QPushButton("🔌")
+        self.mcp_btn.setProperty("class", "mini-btn")
+        self.mcp_btn.setFixedWidth(30)
+        self.mcp_btn.setToolTip(i18n.pick(
+            "Evrensel MCP Sunucuları (Obsidian, GitHub, Home Assistant, Blender, SQLite...)",
+            "Universal MCP Servers (Obsidian, GitHub, Home Assistant, Blender, SQLite...)",
+        ))
+        self.mcp_btn.clicked.connect(self._open_mcp_dialog)
+
         self.loop_badge = QLabel("")
         self.loop_badge.setProperty("class", "badge-live")
         self.loop_badge.setVisible(False)
@@ -757,7 +768,7 @@ class ChatView(QWidget):
         for w in (
             self.history_btn, self.new_chat_btn, self.tpl_label, self.template_combo,
             self.agent_term_btn, self.memory_btn, self.macros_btn, self.doctor_btn,
-            self.council_btn, self.artifact_btn, self.loop_badge,
+            self.council_btn, self.artifact_btn, self.mcp_btn, self.loop_badge,
         ):
             top_bar.addWidget(w)
         top_bar.addStretch()
@@ -1587,6 +1598,9 @@ class ChatView(QWidget):
         }
         if allow_tools:
             tools_list = list(STUDIO_AGENT_TOOLS) + list(LIBRARY_AND_WEB_AGENT_TOOLS)
+            mcp_tools = self.mcp_mgr.get_openai_tools() if self.mcp_mgr else []
+            if mcp_tools:
+                tools_list.extend(mcp_tools)
             if include_terminal:
                 tools_list = list(AGENT_TERMINAL_TOOLS) + tools_list
             payload["tools"] = tools_list
@@ -1707,7 +1721,7 @@ class ChatView(QWidget):
                 studio_list_calls.append((tc_id, self._parse_tool_args(tc)))
             elif fn_name in tool_to_cat:
                 studio_gen_calls.append((tc_id, fn_name, tool_to_cat[fn_name], self._parse_tool_args(tc), True))
-            elif fn_name in LIBRARY_WEB_TOOL_NAMES:
+            elif fn_name in LIBRARY_WEB_TOOL_NAMES or (self.mcp_mgr and self.mcp_mgr.is_mcp_tool(fn_name)):
                 lib_web_calls.append((tc_id, fn_name, self._parse_tool_args(tc), True))
             else:
                 cmd = self._extract_cmd_from_tool_call(tc)
@@ -1728,6 +1742,8 @@ class ChatView(QWidget):
                     first_fn = lib_web_calls[0][1]
                     if first_fn in ("web_search", "fetch_webpage"):
                         self._active_turn.set_answer_text(i18n.pick("🌐 İnternette araştırma yapılıyor...", "🌐 Searching the web..."))
+                    elif first_fn.startswith("mcp__"):
+                        self._active_turn.set_answer_text(i18n.pick("🔌 Harici MCP aracı çalıştırılıyor...", "🔌 Running external MCP tool..."))
                     else:
                         self._active_turn.set_answer_text(i18n.pick("📚 Yerel kütüphane taranıyor / işleniyor...", "📚 Querying local library..."))
                 elif not answer_text and studio_list_calls:
@@ -2308,6 +2324,9 @@ class ChatView(QWidget):
                         art_code = str(args.get("code") or "")
                         media_cards.append({"media_type": "artifact", "title": art_title, "kind": art_kind, "code": art_code})
                         res = {"ok": True, "opened_in_drawer": True, "title": art_title, "kind": art_kind, "chars": len(art_code)}
+
+                    elif self.mcp_mgr and self.mcp_mgr.is_mcp_tool(fn_name):
+                        res = self.mcp_mgr.call_tool(fn_name, args)
 
                     else:
                         res = {"ok": False, "error": f"Bilinmeyen araç: {fn_name}"}
@@ -2983,3 +3002,14 @@ class ChatView(QWidget):
         self._current_session_id = f"chat_{int(time.time() * 1000)}"
         self._populate_history_list()
         self._update_context_bar()
+
+    def _refresh_mcp_badge(self):
+        cnt = len(self.mcp_mgr.get_openai_tools()) if self.mcp_mgr else 0
+        self.mcp_btn.setText(f"🔌 {cnt}" if cnt > 0 else "🔌")
+        self.mcp_btn.setFixedWidth(48 if cnt > 0 else 30)
+
+    def _open_mcp_dialog(self):
+        from ui.widgets.studio_pro_dialogs import MCPManagerDialog
+        dlg = MCPManagerDialog(self.mcp_mgr, parent=self)
+        dlg.exec()
+        self._refresh_mcp_badge()
