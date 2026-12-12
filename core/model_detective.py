@@ -85,12 +85,28 @@ def check_tensor_math_compatibility(
     if role_key == "vae":
         v_ch = int(comp_dna.get("vae_channels") or 0)
         v_3d = bool(comp_dna.get("is_3d_vae", False))
-        if img_in in (64, 128, 256) and v_ch > 0:
-            exp_ch = img_in // 4  # 2x2 patchify: 64 -> 16ch, 128 -> 32ch, 256 -> 64ch
-            if v_ch != exp_ch:
+        p_arch = str(primary_dna.get("arch") or "").lower()
+        m_low = str(m_lbl or "").lower()
+        is_qwen_21 = ("qwen" in m_low and ("2.1" in m_low or "2_1" in m_low)) or (p_arch == "qwen_image" and img_in == 256)
+        if is_qwen_21 and v_ch > 0:
+            if v_ch != 64:
                 return False, _pick_msg(
-                    f"⚠ VAE Kanal Uyumsuzluğu: '{m_lbl}' (img_in={img_in}) {exp_ch}-kanallı VAE gerektirir; '{c_lbl}' {v_ch}-kanallı.",
-                    f"⚠ VAE Channel Mismatch: '{m_lbl}' (img_in={img_in}) requires a {exp_ch}-channel VAE; '{c_lbl}' is {v_ch}-channel.",
+                    f"⚠ VAE Kanal Uyumsuzluğu: '{m_lbl}' (Qwen-Image 2.1) 64-kanallı VAE (qwen_image_2.1_vae_bf16.safetensors) gerektirir; '{c_lbl}' {v_ch}-kanallı.",
+                    f"⚠ VAE Channel Mismatch: '{m_lbl}' (Qwen-Image 2.1) requires 64-channel VAE (qwen_image_2.1_vae_bf16.safetensors); '{c_lbl}' is {v_ch}-channel.",
+                )
+        elif img_in in (64, 128, 256) and v_ch > 0:
+            # 2x2 patchify (8x VAE: 64->16ch, 128->32ch, 256->64ch) VEYA 1x1 patchify (16x VAE: 64->64ch)
+            if p_arch in ("flux", "chroma", "z_image"):
+                allowed = (16,) if img_in == 64 else (img_in // 4,)
+            elif p_arch == "flux3_klein":
+                allowed = (32,) if img_in == 128 else (img_in // 4,)
+            else:
+                allowed = (img_in // 4, img_in)
+            if v_ch not in allowed:
+                exp_str = "/".join(str(x) for x in allowed)
+                return False, _pick_msg(
+                    f"⚠ VAE Kanal Uyumsuzluğu: '{m_lbl}' (img_in={img_in}) {exp_str}-kanallı VAE gerektirir; '{c_lbl}' {v_ch}-kanallı.",
+                    f"⚠ VAE Channel Mismatch: '{m_lbl}' (img_in={img_in}) requires a {exp_str}-channel VAE; '{c_lbl}' is {v_ch}-channel.",
                 )
         if is_3d_dit and v_ch > 0 and not v_3d:
             return False, _pick_msg(

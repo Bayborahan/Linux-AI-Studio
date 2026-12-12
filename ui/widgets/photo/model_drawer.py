@@ -11,6 +11,7 @@ from core.config_manager import ConfigManager
 from core.i18n import i18n
 from core.hardware_detector import HardwareDetector
 from core.photo.library import inspect_photo_bundle, detect_photo_preset_key, PHOTO_FAMILY_PRESETS
+from core.component_pool import find_compatible_disk_components
 from ui.widgets.music.icons import load_svg_icon
 
 
@@ -30,6 +31,7 @@ class PhotoModelDrawerPanel(QFrame):
         super().__init__(parent)
         self.setProperty("class", "settings-drawer")
         self.config = ConfigManager()
+        self._all_raw_bundles = []
         self._bundles = []
         self._inspected = []
         self._cur_bundle = None
@@ -331,10 +333,23 @@ class PhotoModelDrawerPanel(QFrame):
             cb.blockSignals(False)
         self._loading = False
 
-    def set_bundles(self, bundles: list, preferred_path: str = ""):
+    def set_bundles(self, bundles: list, preferred_path: str = "", extra_pool_bundles: list = None):
         self._loading = True
-        self._bundles = list(bundles or [])
-        self._inspected = [inspect_photo_bundle(b) for b in self._bundles]
+        own_bundles = list(bundles or [])
+        self._all_raw_bundles = own_bundles + list(extra_pool_bundles or [])
+        runnable_bundles = []
+        runnable_ins = []
+        comp_only_count = 0
+        for b in own_bundles:
+            ins = inspect_photo_bundle(b)
+            if ins.get("has_main_model") and ins.get("main_files"):
+                runnable_bundles.append(b)
+                runnable_ins.append(ins)
+            else:
+                comp_only_count += 1
+
+        self._bundles = runnable_bundles
+        self._inspected = runnable_ins
         self.bundle_combo.blockSignals(True)
         self.bundle_combo.clear()
 
@@ -344,7 +359,16 @@ class PhotoModelDrawerPanel(QFrame):
             if preferred_path and (b["path"] == preferred_path or any(mf["path"] == preferred_path for mf in ins["main_files"])):
                 t_idx = idx
         if self.bundle_combo.count() == 0:
-            self.bundle_combo.addItem("— (Görsel model paketi bulunamadı)", "")
+            if comp_only_count > 0:
+                self.bundle_combo.addItem(
+                    i18n.pick(
+                        f"— (Ana görsel modeli yok; {comp_only_count} tekil bileşen paketi havuzda)",
+                        f"— (No primary image model; {comp_only_count} standalone component packs in pool)",
+                    ),
+                    "",
+                )
+            else:
+                self.bundle_combo.addItem(i18n.pick("— (Görsel model paketi bulunamadı)", "— (No image model bundle found)"), "")
         else:
             self.bundle_combo.setCurrentIndex(t_idx)
         self.bundle_combo.blockSignals(False)
@@ -381,30 +405,71 @@ class PhotoModelDrawerPanel(QFrame):
             self.pkg_spec_lbl.setText("Desteklenenler: FLUX.1, FLUX-3 Klein, Qwen-Image 2.1, Z-Image, SDXL, SD 3.5, CMF")
         else:
             ins = self._cur_ins
-            for mf in ins["main_files"]:
-                q = mf.get("quant") or mf.get("format") or ""
-                self.model_combo.addItem(f"[{q}] {mf['filename']} ({mf['size_str']})", mf["path"])
-            if preferred_quant_path and (qi := self.model_combo.findData(preferred_quant_path)) >= 0:
-                self.model_combo.setCurrentIndex(qi)
+            if ins["main_files"]:
+                for mf in ins["main_files"]:
+                    q = mf.get("quant") or mf.get("format") or ""
+                    self.model_combo.addItem(f"[{q}] {mf['filename']} ({mf['size_str']})", mf["path"])
+                if preferred_quant_path and (qi := self.model_combo.findData(preferred_quant_path)) >= 0:
+                    self.model_combo.setCurrentIndex(qi)
+            else:
+                self.model_combo.addItem(i18n.pick("⚠ Ana Model Dosyası Eksik!", "⚠ Missing Primary Model File!"), "")
 
-            def _fill_compat_combo(cb, items_list, show_q: bool, fallback_lbl: str):
-                ordered = sorted(items_list or [], key=lambda x: (not x.get("compatible", True), x.get("filename", "").lower()))
+            def _fill_compat_combo(cb, items_list, show_q: bool, fallback_lbl: str, pool_role: str = ""):
+                local_ok = [x for x in (items_list or []) if x.get("compatible", True)]
+                local_bad = [x for x in (items_list or []) if not x.get("compatible", True)]
+                local_ok.sort(key=lambda x: x.get("filename", "").lower())
+                local_bad.sort(key=lambda x: x.get("filename", "").lower())
+
+                seen_paths = set()
                 first_compat_idx = -1
-                for idx_f, fobj in enumerate(ordered):
-                    ok_c = fobj.get("compatible", True)
-                    pref = "✓" if ok_c else i18n.pick("⚠ [Uyumsuz]", "⚠ [Incompatible]")
+
+                for fobj in local_ok:
                     q_part = f" [{fobj['quant']}]" if (show_q and fobj.get("quant")) else ""
-                    cb.addItem(f"{pref}{q_part} {fobj['filename']} ({fobj['size_str']})", fobj["path"])
-                    if not ok_c and fobj.get("compat_reason"):
-                        cb.setItemData(idx_f, fobj["compat_reason"], Qt.ItemDataRole.ToolTipRole)
-                    elif ok_c and first_compat_idx < 0:
+                    idx_f = cb.count()
+                    cb.addItem(f"✓{q_part} {fobj['filename']} ({fobj['size_str']})", fobj["path"])
+                    seen_paths.add(os.path.realpath(fobj["path"]) if fobj.get("path") else "")
+                    if first_compat_idx < 0:
                         first_compat_idx = idx_f
+
+                if pool_role and self._cur_bundle and self._all_raw_bundles:
+                    for pm in find_compatible_disk_components(self._cur_bundle, pool_role, self._all_raw_bundles):
+                        pp = pm.get("path") or ""
+                        rp = pm.get("real_path") or (os.path.realpath(pp) if pp else "")
+                        if not pp or rp in seen_paths:
+                            continue
+                        seen_paths.add(rp)
+                        src_b = pm.get("source_bundle") or ""
+                        q_part = f" [{pm['quant']}]" if (show_q and pm.get("quant")) else ""
+                        idx_f = cb.count()
+                        cb.addItem(
+                            f"🌐 [{i18n.pick('Havuz', 'Pool')} • {src_b}]{q_part} {pm['filename']} ({pm.get('size_str', '')})",
+                            pp,
+                        )
+                        cb.setItemData(
+                            idx_f,
+                            i18n.pick(
+                                f"Diskteki diğer klasörden uyumlu ortak bileşen: {src_b}",
+                                f"Compatible shared component from another folder: {src_b}",
+                            ),
+                            Qt.ItemDataRole.ToolTipRole,
+                        )
+                        if first_compat_idx < 0:
+                            first_compat_idx = idx_f
+
+                for fobj in local_bad:
+                    pref = i18n.pick("⚠ [Uyumsuz]", "⚠ [Incompatible]")
+                    q_part = f" [{fobj['quant']}]" if (show_q and fobj.get("quant")) else ""
+                    idx_f = cb.count()
+                    cb.addItem(f"{pref}{q_part} {fobj['filename']} ({fobj['size_str']})", fobj["path"])
+                    if fobj.get("compat_reason"):
+                        cb.setItemData(idx_f, fobj["compat_reason"], Qt.ItemDataRole.ToolTipRole)
+
                 cb.addItem(fallback_lbl, "")
                 cb.setCurrentIndex(first_compat_idx if first_compat_idx >= 0 else (cb.count() - 1))
 
-            _fill_compat_combo(self.llm_enc_combo, ins["llm_enc_files"], True, i18n.pick("Dahili / Yok", "Built-in / None"))
-            _fill_compat_combo(self.clip_l_combo, ins["clip_l_files"], False, i18n.pick("Dahili / Yok", "Built-in / None"))
-            _fill_compat_combo(self.vae_combo, ins["vae_files"], False, i18n.pick("Dahili / Otomatik", "Built-in / Auto"))
+            _fill_compat_combo(self.llm_enc_combo, ins["llm_enc_files"], True, i18n.pick("Dahili / Yok", "Built-in / None"), pool_role="vlm_encoder")
+            _fill_compat_combo(self.clip_l_combo, ins["clip_l_files"], False, i18n.pick("Dahili / Yok", "Built-in / None"), pool_role="clip_l")
+            _fill_compat_combo(self.vae_combo, ins["vae_files"], False, i18n.pick("Dahili / Otomatik", "Built-in / Auto"), pool_role="vae")
 
             for lr in ins["lora_files"]:
                 self.lora_combo.addItem(f"✨ {lr['filename']} ({lr['size_str']})", lr["path"])
@@ -452,14 +517,21 @@ class PhotoModelDrawerPanel(QFrame):
         self.pkg_title_lbl.setText(f"◆ Paket: {ins['bundle_name']} ({ins['family_label']})")
         b_inc = int((self._cur_bundle or {}).get("incompatible_count") or 0)
         b_miss = int((self._cur_bundle or {}).get("missing_count") or 0)
+        using_pool = any(
+            cb.currentText().startswith("🌐")
+            for cb in (self.llm_enc_combo, self.clip_l_combo, self.vae_combo)
+        )
         if b_miss > 0 or b_inc > 0:
             w_parts = []
             if b_miss > 0: w_parts.append(i18n.pick(f"{b_miss} Eksik", f"{b_miss} Missing"))
             if b_inc > 0: w_parts.append(i18n.pick(f"{b_inc} Uyumsuz Ek Dosya", f"{b_inc} Incompatible"))
-            self.pkg_status_lbl.setText("⚠ " + " • ".join(w_parts) + i18n.pick(" (Modeller sekmesinden tamamlayın)", " (Fix in Models tab)"))
+            if using_pool:
+                w_parts.append(i18n.pick("🌐 Ortak Havuzdan Tamamlandı", "🌐 Filled from Shared Pool"))
+            self.pkg_status_lbl.setText(("🌐 " if using_pool and b_inc == 0 else "⚠ ") + " • ".join(w_parts))
         else:
+            pool_tag = i18n.pick(" • 🌐 Ortak Havuz Aktif", " • 🌐 Shared Pool Active") if using_pool else ""
             self.pkg_status_lbl.setText(
-                f"✓ Hazır ({len(ins['main_files'])} Ana • {len(ins['llm_enc_files'])} LLM/T5 • {len(ins['clip_l_files'])} CLIP • {len(ins['vae_files'])} VAE)"
+                f"✓ Hazır ({len(ins['main_files'])} Ana • {len(ins['llm_enc_files'])} LLM/T5 • {len(ins['clip_l_files'])} CLIP • {len(ins['vae_files'])} VAE){pool_tag}"
             )
         self.pkg_spec_lbl.setText(
             f"Aktif Quant: {cur_mf.get('filename', '—')} ({cur_mf.get('size_str', '—')})\n"

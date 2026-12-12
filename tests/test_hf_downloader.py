@@ -177,6 +177,138 @@ class TestHFDownloader(unittest.TestCase):
         finally:
             stalling_srv.close()
 
+    def test_gated_redirect_expired_401_bad_200_and_live_x_linked_etag(self):
+        """
+        Kapılı (gated) model senaryosu:
+          - /resolve -> 302 ile /cdn?sig=v1 (X-Linked-Etag canlı SHA256 taşır)
+          - /cdn?sig=v1 -> ilk dilimden sonra HTTP 401 (süre dolumu) veya HTTP 200 (bozuk Range) döner
+          - İndirici bozuk HTTP 200 verisini ASLA dosyaya yazmaz, imzalı URL'yi /cdn?sig=v2 ile yeniler
+          - part['sha256'] eski/bayat olsa bile canlı X-Linked-Etag ile doğrulayıp dosyayı silmeden tamamlar.
+        """
+        payload = b"GGUF" + os.urandom(640 * 1024 - 4)  # 640 KB -> 5 dilim
+        real_sha = hashlib.sha256(payload).hexdigest()
+        stale_sha = "0" * 64
+        state = {"resolve_hits": 0, "v1_hits": 0}
+        lock = threading.Lock()
+
+        class GatedHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                return
+
+            def do_HEAD(self):
+                if self.path.startswith("/resolve"):
+                    self.send_response(302)
+                    self.send_header("Location", "/cdn?sig=v2")
+                    self.send_header("X-Linked-Etag", f'"{real_sha}"')
+                    self.send_header("X-Linked-Size", str(len(payload)))
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+            def do_GET(self):
+                rng = self.headers.get("Range", "")
+                total = len(payload)
+                if self.path.startswith("/resolve"):
+                    with lock:
+                        state["resolve_hits"] += 1
+                        sig = "v1" if state["resolve_hits"] == 1 else "v2"
+                    self.send_response(302)
+                    self.send_header("Location", f"/cdn?sig={sig}")
+                    self.send_header("X-Linked-Etag", f'"{real_sha}"')
+                    self.send_header("X-Linked-Size", str(total))
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+
+                if "sig=v1" in self.path and rng.startswith("bytes="):
+                    s_part, e_part = rng[6:].split("-", 1)
+                    start = int(s_part)
+                    end = int(e_part) if e_part else (total - 1)
+                    if not (start == 0 and end == 0):
+                        with lock:
+                            state["v1_hits"] += 1
+                            hit = state["v1_hits"]
+                        if hit == 1:
+                            # Bozuk Range yanıtı: s_off > 0 olmasına rağmen HTTP 200 + 0. bayttan veri!
+                            self.send_response(200)
+                            self.send_header("Content-Length", str(total))
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            try:
+                                self.wfile.write(payload[:256 * 1024])
+                            except OSError:
+                                pass
+                            return
+                        # İmzalı URL süresi doldu -> HTTP 401
+                        self.send_response(401)
+                        self.send_header("Content-Length", "0")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        return
+
+                if rng.startswith("bytes="):
+                    s_part, e_part = rng[6:].split("-", 1)
+                    start = int(s_part)
+                    end = min(int(e_part) if e_part else (total - 1), total - 1)
+                    chunk = payload[start:end + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(chunk)
+                    except OSError:
+                        pass
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(total))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(payload)
+                    except OSError:
+                        pass
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), GatedHandler)
+        httpd.daemon_threads = True
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                task = {
+                    "task_id": "t_gated",
+                    "repo_id": "org/gated-uncensored",
+                    "target_dir": td,
+                    "parts": [{
+                        "rpath": "model.gguf",
+                        "size": len(payload),
+                        "sha256": stale_sha,
+                        "url": f"http://127.0.0.1:{httpd.server_port}/resolve/main/model.gguf",
+                    }],
+                }
+                w = _FastTestWorker(task)
+                res = {}
+                w.finished_task.connect(lambda tid, ok, reason: res.update({"ok": ok, "reason": reason}))
+                w.run()
+
+                self.assertTrue(res.get("ok"), f"Kapılı model indirme kurtarma başarısız: {res}")
+                self.assertGreaterEqual(state["resolve_hits"], 2)
+                final_fp = Path(td) / "model.gguf"
+                self.assertTrue(final_fp.is_file())
+                self.assertEqual(hashlib.sha256(final_fp.read_bytes()).hexdigest(), real_sha)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

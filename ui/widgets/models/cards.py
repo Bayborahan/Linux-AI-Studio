@@ -224,7 +224,15 @@ class MediaBundleCard(QFrame):
             pub_lbl.setProperty("class", "badge")
             top_row.addWidget(pub_lbl)
 
-        if bundle.get("is_ready", True):
+        is_comp_pack = bool(bundle.get("is_companion_pack")) or (bundle.get("has_main_model") is False)
+        if is_comp_pack:
+            st_lbl = QLabel(i18n.pick("🧩 Tekil Bileşen", "🧩 Companion Pack"))
+            st_lbl.setProperty("class", "cap-chip-tech")
+            st_lbl.setToolTip(i18n.pick(
+                "Bu klasörde ana model dosyası yok — yalnızca Dil Kodlayıcı, VAE veya LoRA içerir. Kartı açıp uyumlu ana modellere tek tıkla bağlayabilirsiniz.",
+                "No primary model in this folder — contains standalone Encoder, VAE, or LoRA. Open card to link to compatible models in 1 click.",
+            ))
+        elif bundle.get("is_ready", True):
             st_lbl = QLabel(i18n.pick("✓ Hazır", "✓ Ready"))
             st_lbl.setProperty("class", "badge-live")
         else:
@@ -242,13 +250,20 @@ class MediaBundleCard(QFrame):
             top_row.addWidget(self.delete_btn)
         layout.addLayout(top_row)
 
-        prim_fn = bundle.get("primary_filename") or Path(bundle.get("path", "")).name
-        meta_parts = [
-            f"{i18n.pick('Ana Dosya', 'Main File')}: {prim_fn}",
-            f"{i18n.pick('Mimari', 'Family')}: {bundle.get('family', '—')}",
-            f"{i18n.pick('Motor', 'Engine')}: {bundle.get('engine_hint', '—')}",
-            f"{bundle.get('file_count', 1)} {i18n.pick('dosya', 'files')} • {bundle.get('size', '—')}"
-        ]
+        if is_comp_pack:
+            meta_parts = [
+                i18n.pick("⚠ Ana Model Yok (Tekil Bileşen)", "⚠ No Primary Model (Standalone Companion)"),
+                f"{bundle.get('companion_pack_label') or bundle.get('family', '—')}",
+                f"{bundle.get('file_count', 1)} {i18n.pick('dosya', 'files')} • {bundle.get('size', '—')}",
+            ]
+        else:
+            prim_fn = bundle.get("primary_filename") or Path(bundle.get("path", "")).name
+            meta_parts = [
+                f"{i18n.pick('Ana Dosya', 'Main File')}: {prim_fn}",
+                f"{i18n.pick('Mimari', 'Family')}: {bundle.get('family', '—')}",
+                f"{i18n.pick('Motor', 'Engine')}: {bundle.get('engine_hint', '—')}",
+                f"{bundle.get('file_count', 1)} {i18n.pick('dosya', 'files')} • {bundle.get('size', '—')}"
+            ]
         meta_lbl = QLabel("   •   ".join(meta_parts))
         meta_lbl.setProperty("role", "model-meta")
         meta_lbl.setWordWrap(True)

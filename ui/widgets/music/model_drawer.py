@@ -10,6 +10,7 @@ from core.config_manager import ConfigManager
 from core.i18n import i18n
 from core.hardware_detector import HardwareDetector
 from core.music.library import inspect_music_bundle, ENGINE_SPEC_META
+from core.component_pool import find_compatible_disk_components
 from ui.widgets.music.icons import load_svg_icon
 
 
@@ -30,6 +31,7 @@ class MusicModelDropdownPanel(QFrame):
         super().__init__(parent)
         self.setProperty("class", "settings-drawer")
         self.config = ConfigManager()
+        self._all_raw_bundles = []
         self._bundles = []
         self._inspected_list = []
         self._current_bundle = None
@@ -325,8 +327,20 @@ class MusicModelDropdownPanel(QFrame):
 
     def set_bundles(self, bundles: list, preferred_path: str = ""):
         self._loading = True
-        self._bundles = list(bundles or [])
-        self._inspected_list = [inspect_music_bundle(b) for b in self._bundles]
+        self._all_raw_bundles = list(bundles or [])
+        runnable_bundles = []
+        runnable_ins = []
+        comp_only_count = 0
+        for b in self._all_raw_bundles:
+            ins = inspect_music_bundle(b)
+            if ins.get("has_main_model") and ins.get("main_files"):
+                runnable_bundles.append(b)
+                runnable_ins.append(ins)
+            else:
+                comp_only_count += 1
+
+        self._bundles = runnable_bundles
+        self._inspected_list = runnable_ins
         self.bundle_combo.blockSignals(True)
         self.bundle_combo.clear()
 
@@ -339,7 +353,16 @@ class MusicModelDropdownPanel(QFrame):
                     target_bundle_idx = idx
 
         if self.bundle_combo.count() == 0:
-            self.bundle_combo.addItem("— (Müzik model paketi bulunamadı)", "")
+            if comp_only_count > 0:
+                self.bundle_combo.addItem(
+                    i18n.pick(
+                        f"— (Ana müzik modeli yok; {comp_only_count} tekil bileşen paketi havuzda)",
+                        f"— (No primary music model; {comp_only_count} standalone component packs in pool)",
+                    ),
+                    "",
+                )
+            else:
+                self.bundle_combo.addItem(i18n.pick("— (Müzik model paketi bulunamadı)", "— (No music model bundle found)"), "")
         else:
             self.bundle_combo.setCurrentIndex(target_bundle_idx)
         self.bundle_combo.blockSignals(False)
@@ -375,30 +398,61 @@ class MusicModelDropdownPanel(QFrame):
             self.pkg_spec_lbl.setText("Desteklenenler: ACE-Step 1.5, YuE 2, HeartMuLa, LeVo 2, MiniMax 3, Cortiq CMF")
         else:
             ins = self._current_inspected
-            for mf in ins["main_files"]:
-                q = mf.get("quant") or mf.get("format") or ""
-                self.model_combo.addItem(f"[{q}] {mf['filename']} ({mf['size_str']})", mf["path"])
-            if preferred_quant_path:
-                qi = self.model_combo.findData(preferred_quant_path)
-                if qi >= 0:
-                    self.model_combo.setCurrentIndex(qi)
+            if ins["main_files"]:
+                for mf in ins["main_files"]:
+                    q = mf.get("quant") or mf.get("format") or ""
+                    self.model_combo.addItem(f"[{q}] {mf['filename']} ({mf['size_str']})", mf["path"])
+                if preferred_quant_path:
+                    qi = self.model_combo.findData(preferred_quant_path)
+                    if qi >= 0:
+                        self.model_combo.setCurrentIndex(qi)
+            else:
+                self.model_combo.addItem(i18n.pick("⚠ Ana Müzik Modeli Eksik!", "⚠ Missing Primary Music Model!"), "")
 
-            def _fill_mcompat(cb, items_list, fb_lbl: str):
-                ordered = sorted(items_list or [], key=lambda x: (not x.get("compatible", True), x.get("filename", "").lower()))
+            def _fill_mcompat(cb, items_list, fb_lbl: str, pool_role: str = ""):
+                local_ok = [x for x in (items_list or []) if x.get("compatible", True)]
+                local_bad = [x for x in (items_list or []) if not x.get("compatible", True)]
+                local_ok.sort(key=lambda x: x.get("filename", "").lower())
+                local_bad.sort(key=lambda x: x.get("filename", "").lower())
+
+                seen_paths = set()
                 first_ok = -1
-                for i_f, fo in enumerate(ordered):
-                    ok_c = fo.get("compatible", True)
-                    pref = "✓" if ok_c else i18n.pick("⚠ [Uyumsuz]", "⚠ [Incompatible]")
-                    cb.addItem(f"{pref} [{fo['quant']}] {fo['filename']} ({fo['size_str']})", fo["path"])
-                    if not ok_c and fo.get("compat_reason"):
-                        cb.setItemData(i_f, fo["compat_reason"], Qt.ItemDataRole.ToolTipRole)
-                    elif ok_c and first_ok < 0:
+
+                for fo in local_ok:
+                    i_f = cb.count()
+                    cb.addItem(f"✓ [{fo.get('quant') or ''}] {fo['filename']} ({fo['size_str']})", fo["path"])
+                    seen_paths.add(os.path.realpath(fo["path"]) if fo.get("path") else "")
+                    if first_ok < 0:
                         first_ok = i_f
+
+                if pool_role and self._current_bundle and self._all_raw_bundles:
+                    for pm in find_compatible_disk_components(self._current_bundle, pool_role, self._all_raw_bundles):
+                        pp = pm.get("path") or ""
+                        rp = pm.get("real_path") or (os.path.realpath(pp) if pp else "")
+                        if not pp or rp in seen_paths:
+                            continue
+                        seen_paths.add(rp)
+                        src_b = pm.get("source_bundle") or ""
+                        i_f = cb.count()
+                        cb.addItem(
+                            f"🌐 [{i18n.pick('Havuz', 'Pool')} • {src_b}] [{pm.get('quant') or ''}] {pm['filename']} ({pm.get('size_str', '')})",
+                            pp,
+                        )
+                        if first_ok < 0:
+                            first_ok = i_f
+
+                for fo in local_bad:
+                    pref = i18n.pick("⚠ [Uyumsuz]", "⚠ [Incompatible]")
+                    i_f = cb.count()
+                    cb.addItem(f"{pref} [{fo.get('quant') or ''}] {fo['filename']} ({fo['size_str']})", fo["path"])
+                    if fo.get("compat_reason"):
+                        cb.setItemData(i_f, fo["compat_reason"], Qt.ItemDataRole.ToolTipRole)
+
                 cb.addItem(fb_lbl, "")
                 cb.setCurrentIndex(first_ok if first_ok >= 0 else (cb.count() - 1))
 
-            _fill_mcompat(self.lm_combo, ins["lm_files"], i18n.pick("LLM Yok (Doğrudan Sentez)", "No LLM (Direct Synth)"))
-            _fill_mcompat(self.codec_combo, ins["codec_files"], i18n.pick("Dahili / Otomatik", "Built-in / Auto"))
+            _fill_mcompat(self.lm_combo, ins["lm_files"], i18n.pick("LLM Yok (Doğrudan Sentez)", "No LLM (Direct Synth)"), pool_role="music_lm")
+            _fill_mcompat(self.codec_combo, ins["codec_files"], i18n.pick("Dahili / Otomatik", "Built-in / Auto"), pool_role="audio_codec")
 
             for lr in ins["lora_files"]:
                 self.lora_combo.addItem(f"✨ {lr['filename']} ({lr['size_str']})", lr["path"])
@@ -433,9 +487,18 @@ class MusicModelDropdownPanel(QFrame):
         enc_cnt = len(ins.get("encoder_files") or [])
 
         self.pkg_title_lbl.setText(f"◆ Paket: {ins['bundle_name']} ({ins['engine_label']})")
+        using_pool = any(cb.currentText().startswith("🌐") for cb in (self.lm_combo, self.codec_combo))
         if ins["is_ready"]:
+            pool_tag = i18n.pick(" • 🌐 Ortak Havuz Aktif", " • 🌐 Shared Pool Active") if using_pool else ""
             self.pkg_status_lbl.setText(
-                f"✓ Hazır ({len(ins['main_files'])} Ana Quant • {len(ins['lm_files'])} LLM • {len(ins['codec_files'])} VAE/Codec • {enc_cnt} Encoder)"
+                f"✓ Hazır ({len(ins['main_files'])} Ana Quant • {len(ins['lm_files'])} LLM • {len(ins['codec_files'])} VAE/Codec • {enc_cnt} Encoder){pool_tag}"
+            )
+        elif using_pool:
+            self.pkg_status_lbl.setText(
+                i18n.pick(
+                    f"🌐 Ortak Havuzdan Tamamlandı ({ins['missing_count']} yerel eksik havuzla karşılandı)",
+                    f"🌐 Completed from Shared Pool ({ins['missing_count']} local missing filled from pool)",
+                )
             )
         else:
             self.pkg_status_lbl.setText(f"⚠ {ins['missing_count']} Eksik Bileşen — Modeller sekmesinden tamamlayın")

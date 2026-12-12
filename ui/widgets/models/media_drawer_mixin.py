@@ -8,14 +8,56 @@ from core.i18n import i18n
 from core.hardware_detector import HardwareDetector
 from core.gguf_metadata import analyze_model_file
 from core.media_bundle_analyzer import HFBundleCompanionWorker, get_recommended_companions_for_repo
+from core.component_pool import (
+    build_slot_status_matrix,
+    find_compatible_disk_components,
+    find_compatible_models_for_component,
+    link_component_to_bundle,
+)
 from ui.widgets.models.cards import _format_ctx, _format_chip_spec
 
 
 class MediaDrawerMixin:
+    def set_all_media_bundles(self, bundles: list):
+        self._all_media_bundles = list(bundles or [])
+
+    def _get_all_media_bundles(self) -> list:
+        return list(getattr(self, "_all_media_bundles", None) or [])
+
+    def _link_disk_component_clicked(self, src_path: str, target_folder: str, btn: QPushButton = None):
+        ok, _dst, msg = link_component_to_bundle(src_path, target_folder)
+        if ok:
+            if btn is not None:
+                btn.setText(i18n.pick("✓ Bağlandı", "✓ Linked"))
+                btn.setEnabled(False)
+            self.bundle_files_changed.emit()
+        else:
+            QMessageBox.warning(self, i18n.pick("Bağlama Hatası", "Link Error"), msg)
+
+    def _link_component_to_all(self, src_path: str, target_folders: list):
+        linked = 0
+        for tf in target_folders:
+            ok, _, _ = link_component_to_bundle(src_path, tf)
+            if ok:
+                linked += 1
+        if linked > 0:
+            QMessageBox.information(
+                self,
+                i18n.pick("Bileşen Bağlandı", "Component Linked"),
+                i18n.pick(
+                    f"✅ '{os.path.basename(src_path)}' toplam {linked} uyumlu modele 0 MB symlink ile bağlandı.",
+                    f"✅ Linked '{os.path.basename(src_path)}' to {linked} compatible models via 0 MB symlinks.",
+                ),
+            )
+            self.bundle_files_changed.emit()
+
     def _build_media_panel(self, m: dict):
         cat = m.get("category", "photo")
         alloc = self.config.get("hardware_allocation", {}).get(cat, {})
         hw = HardwareDetector.resolve_allocated_gpu(alloc)
+        all_bundles = self._get_all_media_bundles()
+        has_main = bool(m.get("has_main_model", True))
+        is_comp_pack = bool(m.get("is_companion_pack")) or (not has_main)
 
         # ---- 1. Üst Paket Özeti & Format Rozetleri ----
         top_box = QFrame()
@@ -43,7 +85,10 @@ class MediaDrawerMixin:
             fam_c.setProperty("class", "badge")
             chip_row.addWidget(fam_c)
 
-        if m.get("is_ready", True):
+        if is_comp_pack:
+            rdy = QLabel(i18n.pick("🧩 Tekil Bileşen Paketi", "🧩 Companion Pack"))
+            rdy.setProperty("class", "cap-chip-tech")
+        elif m.get("is_ready", True):
             rdy = QLabel(i18n.pick("✓ Hazır", "✓ Ready"))
             rdy.setProperty("class", "badge-live")
         else:
@@ -76,6 +121,146 @@ class MediaDrawerMixin:
         il = QVBoxLayout(inner)
         il.setContentsMargins(0, 0, 4, 0)
         il.setSpacing(8)
+
+        # A0) Tekil Bileşen Paketi ise: Uyumlu Kurulu Ana Modellere 1-Tıkla Bağlama Paneli!
+        if is_comp_pack:
+            cp_box = QFrame()
+            cp_box.setProperty("class", "settings-group")
+            cpl = QVBoxLayout(cp_box)
+            cpl.setContentsMargins(10, 8, 10, 8)
+            cpl.setSpacing(6)
+
+            cp_title = QLabel(i18n.pick(
+                "🧩 Tekil Bileşen Paketi — Ana Model Dosyası Yok",
+                "🧩 Standalone Companion Pack — No Primary Model File",
+            ))
+            cp_title.setProperty("role", "section-title")
+            cpl.addWidget(cp_title)
+
+            cp_desc = QLabel(i18n.pick(
+                "Bu klasör tek başına çalışan bir model değildir; yalnızca ek bileşen (Dil Kodlayıcı, VAE/Codec, Vision mmproj veya LoRA) içerir. "
+                "Aşağıda bu dosyaların matematiksel Tensör DNA'sı ile uyumlu kurulu ana modelleriniz otomatik listelenir — tek tıkla 0 MB symlink ile bağlayabilirsiniz:",
+                "This folder is not a standalone runnable model; it only contains companion file(s) (Text Encoder, VAE/Codec, mmproj, or LoRA). "
+                "Installed main models whose Tensor DNA matches these files are listed below — link them in 1 click via 0 MB symlink:",
+            ))
+            cp_desc.setProperty("role", "model-meta")
+            cp_desc.setWordWrap(True)
+            cpl.addWidget(cp_desc)
+
+            any_target_shown = False
+            for fi in (m.get("files") or []):
+                if fi.get("role_key") == "config":
+                    continue
+                compat_models = find_compatible_models_for_component(fi, all_bundles, category=cat)
+                if not compat_models:
+                    continue
+                any_target_shown = True
+                f_card = QFrame()
+                f_card.setProperty("class", "bundle-file-row")
+                fcl = QVBoxLayout(f_card)
+                fcl.setContentsMargins(8, 6, 8, 6)
+                fcl.setSpacing(4)
+
+                f_top = QHBoxLayout()
+                f_top.addWidget(QLabel(f"🔗 <b>{fi['filename']}</b>  ({fi.get('role_label', '')})"), 1)
+                unlinked_dirs = [cm["folder_path"] for cm in compat_models if not cm["already_linked"]]
+                if len(unlinked_dirs) >= 2:
+                    all_btn = QPushButton(i18n.pick(f"🔗 Tümüne Bağla ({len(unlinked_dirs)})", f"🔗 Link All ({len(unlinked_dirs)})"))
+                    all_btn.setProperty("class", "primary-btn")
+                    all_btn.setFixedHeight(24)
+                    all_btn.clicked.connect(lambda _c=False, sp=fi["path"], dirs=unlinked_dirs: self._link_component_to_all(sp, dirs))
+                    f_top.addWidget(all_btn)
+                fcl.addLayout(f_top)
+
+                for cm in compat_models[:10]:
+                    mrow = QHBoxLayout()
+                    mrow.setSpacing(6)
+                    badge_txt = (
+                        i18n.pick("✓ Bağlı", "✓ Linked") if cm["already_linked"]
+                        else (i18n.pick("⚠ Eksik Slotu Doldurur", "⚠ Fills Missing Slot") if cm["missing_this_role"]
+                              else i18n.pick("✓ Uyumlu", "✓ Compatible"))
+                    )
+                    mlbl = QLabel(f"• {cm['bundle_name']}  ({badge_txt})")
+                    mlbl.setProperty("role", "model-meta")
+                    mlbl.setWordWrap(True)
+                    mrow.addWidget(mlbl, 1)
+
+                    lbtn = QPushButton(i18n.pick("✓ Bağlı", "✓ Linked") if cm["already_linked"] else i18n.pick("🔗 0 MB Bağla", "🔗 Link 0 MB"))
+                    lbtn.setProperty("class", "mini-btn" if cm["already_linked"] else "primary-btn")
+                    lbtn.setEnabled(not cm["already_linked"])
+                    lbtn.setFixedHeight(24)
+                    if not cm["already_linked"]:
+                        lbtn.clicked.connect(
+                            lambda _c=False, sp=fi["path"], tf=cm["folder_path"], b=lbtn: self._link_disk_component_clicked(sp, tf, b)
+                        )
+                    mrow.addWidget(lbtn)
+                    fcl.addLayout(mrow)
+                cpl.addWidget(f_card)
+
+            if not any_target_shown:
+                no_m = QLabel(i18n.pick(
+                    "ℹ Diskinizde bu bileşenle eşleşen kurulu bir ana model henüz bulunamadı. Uyumlu bir ana model indirdiğinizde burada otomatik görünecek.",
+                    "ℹ No installed main model matching this component was found yet. Once you download a compatible model, it will appear here automatically.",
+                ))
+                no_m.setProperty("role", "model-meta")
+                no_m.setWordWrap(True)
+                cpl.addWidget(no_m)
+            il.addWidget(cp_box)
+
+        # A0-b) Çalıştırılabilir Ana Model ise: 4 Durumlu Slot Özet Tablosu (Hazır / Diskte Var / İndir / Uyumsuz)
+        if has_main:
+            slot_matrix = build_slot_status_matrix(m, all_bundles)
+            if slot_matrix:
+                sm_box = QFrame()
+                sm_box.setProperty("class", "settings-group")
+                sml = QVBoxLayout(sm_box)
+                sml.setContentsMargins(10, 8, 10, 8)
+                sml.setSpacing(4)
+                sm_t = QLabel(i18n.pick("🧬 Model Bileşen Sözleşmesi (Slot Durumu)", "🧬 Model Component Contract (Slot Status)"))
+                sm_t.setProperty("role", "section-title")
+                sml.addWidget(sm_t)
+
+                for sl in slot_matrix:
+                    srow = QHBoxLayout()
+                    srow.setSpacing(6)
+                    st = sl["state"]
+                    if st == "ready":
+                        icon_s = "🟢"
+                        f_names = ", ".join(f["filename"] for f in sl["local_files"][:2])
+                        detail_s = f_names + (f" (+{len(sl['local_files']) - 2})" if len(sl["local_files"]) > 2 else "")
+                    elif st == "disk_match":
+                        icon_s = "🔗"
+                        dm0 = sl["disk_matches"][0]
+                        detail_s = i18n.pick(
+                            f"Diskte başka klasörde var: {dm0['filename']} ({dm0.get('source_bundle', '')})",
+                            f"Found on disk: {dm0['filename']} ({dm0.get('source_bundle', '')})",
+                        )
+                    elif st == "incompatible":
+                        icon_s = "❌"
+                        detail_s = i18n.pick(
+                            f"Uyumsuz dosya var ({sl['incompatible_files'][0]['filename']})",
+                            f"Incompatible file ({sl['incompatible_files'][0]['filename']})",
+                        )
+                    else:
+                        icon_s = "⬇️"
+                        detail_s = i18n.pick("Eksik — aşağıdan HF'den indirebilirsiniz", "Missing — download from HF below")
+
+                    sl_lbl = QLabel(f"{icon_s} <b>{sl['role_label']}:</b>  <span style='color:#94a3b8'>{detail_s}</span>")
+                    sl_lbl.setWordWrap(True)
+                    srow.addWidget(sl_lbl, 1)
+
+                    if sl.get("disk_matches") and st in ("disk_match", "incompatible"):
+                        dm0 = sl["disk_matches"][0]
+                        qlink = QPushButton(i18n.pick("🔗 0 MB Bağla", "🔗 Link 0 MB"))
+                        qlink.setProperty("class", "primary-btn")
+                        qlink.setFixedHeight(24)
+                        qlink.setToolTip(f"{dm0['path']} → {folder_p}")
+                        qlink.clicked.connect(
+                            lambda _c=False, sp=dm0["path"], tf=folder_p, b=qlink: self._link_disk_component_clicked(sp, tf, b)
+                        )
+                        srow.addWidget(qlink)
+                    sml.addLayout(srow)
+                il.addWidget(sm_box)
 
         # A) Eksik Bileşenler & Tamamlama Varyasyonları
         missing_list = m.get("missing_components") or []
@@ -443,7 +628,14 @@ class MediaDrawerMixin:
         s_name = studio_names.get(cat, "Studio")
         open_btn = QPushButton(i18n.pick(f"{s_name}'da Aç →", f"Open in {s_name} →"))
         open_btn.setProperty("class", "primary-btn")
-        open_btn.clicked.connect(lambda: self.open_studio_requested.emit(cat, m["path"]))
+        if is_comp_pack:
+            open_btn.setEnabled(False)
+            open_btn.setToolTip(i18n.pick(
+                "Bu klasörde ana model dosyası yok (tekil bileşen paketi). Yukarıdan uyumlu bir ana modele bağlayın.",
+                "No primary model in this folder (standalone companion pack). Link it to a compatible main model above.",
+            ))
+        else:
+            open_btn.clicked.connect(lambda: self.open_studio_requested.emit(cat, m["path"]))
         self.footer_layout.addWidget(open_btn)
         self._loading_ui = False
 

@@ -33,9 +33,17 @@ def preflight_check_photo_components(model_path: str, llm_enc_path: str = "", va
     if not m_dna.get("ok"):
         return True, ""
 
+    m_name = os.path.basename(model_path)
+    m_low = model_path.lower()
+    m_kind = str(m_dna.get("kind") or "")
+    if m_kind in ("llm", "t5", "clip_l", "clip_g", "vae", "mmproj", "lora"):
+        return False, i18n.pick(
+            f"⚠ Geçersiz Ana Model Dosyası: '{m_name}' bir ana görsel difüzyon modeli değil ({m_dna.get('summary') or m_kind}). Lütfen ana DiT/UNet model dosyasını seçin.",
+            f"⚠ Invalid Primary Model File: '{m_name}' is not a diffusion model ({m_dna.get('summary') or m_kind}). Please select the main DiT/UNet file.",
+        )
+
     txt_in = int(m_dna.get("txt_in_dim") or 0)
     img_in = int(m_dna.get("img_in_dim") or 0)
-    m_name = os.path.basename(model_path)
 
     # 1) Dil Kodlayıcı (Encoder) boyut uyumu denetimi (hem bilinen mimariler hem yeni/bilinmeyen modeller)
     if llm_enc_path and os.path.isfile(llm_enc_path) and txt_in:
@@ -72,16 +80,29 @@ def preflight_check_photo_components(model_path: str, llm_enc_path: str = "", va
         v_dna = inspect_media_header(vae_path)
         v_ch = int(v_dna.get("vae_channels") or 0) if v_dna.get("ok") else 0
         v_name = os.path.basename(vae_path)
-        if v_ch and img_in:
+        v_low = v_name.lower()
+        is_qwen_21 = ("qwen" in m_low and ("2.1" in m_low or "2_1" in m_low)) or (m_dna.get("arch") == "qwen_image" and img_in == 256)
+        if is_qwen_21:
+            if (v_ch and v_ch != 64) or (not v_ch and "2.1" not in v_low and "2_1" not in v_low):
+                return False, i18n.pick(
+                    f"⚠ Uyumsuz VAE ({v_name} • {v_ch or 16}-kanal): '{m_name}' bir Qwen-Image 2.1 modelidir ve 64-kanallı 'qwen_image_2.1_vae_bf16.safetensors' gerektirir. Eski 16-kanallı qwen_image_vae.safetensors dosyasını Modeller sekmesinden silip v2.1 VAE indirin.",
+                    f"⚠ Incompatible VAE ({v_name} • {v_ch or 16}-ch): '{m_name}' is Qwen-Image 2.1 and requires 64-channel 'qwen_image_2.1_vae_bf16.safetensors'. Remove old 16-ch qwen_image_vae.safetensors in Models tab and download v2.1 VAE.",
+                )
+        elif v_ch and img_in:
+            if img_in == 256 and v_ch != 64:
+                return False, i18n.pick(
+                    f"⚠ Uyumsuz VAE ({v_name} • {v_ch} kanal): '{m_name}' 64-kanallı VAE (qwen_image_2.1_vae_bf16.safetensors) gerektirir.",
+                    f"⚠ Incompatible VAE ({v_name} • {v_ch}-ch): '{m_name}' requires a 64-channel VAE (qwen_image_2.1_vae_bf16.safetensors).",
+                )
             if img_in == 128 and v_ch != 32:
                 return False, i18n.pick(
                     f"⚠ Uyumsuz VAE ({v_name} • {v_ch} kanal): '{m_name}' 32-kanallı FLUX.2/Klein VAE (flux2-vae.safetensors) gerektirir.",
                     f"⚠ Incompatible VAE ({v_name} • {v_ch}-ch): '{m_name}' requires 32-channel FLUX.2/Klein VAE (flux2-vae.safetensors).",
                 )
-            if img_in == 64 and v_ch != 16:
+            if img_in == 64 and v_ch not in (16, 64):
                 return False, i18n.pick(
-                    f"⚠ Uyumsuz VAE ({v_name} • {v_ch} kanal): '{m_name}' 16-kanallı FLUX.1 VAE (ae.safetensors) gerektirir.",
-                    f"⚠ Incompatible VAE ({v_name} • {v_ch}-ch): '{m_name}' requires 16-channel FLUX.1 VAE (ae.safetensors).",
+                    f"⚠ Uyumsuz VAE ({v_name} • {v_ch} kanal): '{m_name}' 16-kanallı VAE gerektirir.",
+                    f"⚠ Incompatible VAE ({v_name} • {v_ch}-ch): '{m_name}' requires a 16-channel VAE.",
                 )
         ok_vm, vm_err = check_tensor_math_compatibility(m_dna, v_dna, "vae", comp_name=v_name, model_name=m_name)
         if not ok_vm:
@@ -815,7 +836,13 @@ class PhotoEngineManager(QObject):
                 return
             if rc != 0:
                 joined_low = "\n".join(lines).lower()
-                if "vae tensor" in joined_low and ("not in model metadata" in joined_low or "wrong shape" in joined_low):
+                if "cannot identify model family" in joined_low or "cannot read model family" in joined_low:
+                    mn = os.path.basename(model_path)
+                    msg_e = i18n.pick(
+                        f"⚠ sd-cli '{mn}' modelinin mimarisini tanıyamadı. Ayarlar → Motor Kurulum Sihirbazı'ndan 'stable-diffusion.cpp (sd-cli)' motorunu en son sürüme güncelleyin; güncelse bu özel/deneysel GGUF (örn. FLUX-3 / AtomicChat AD) henüz sd-cli tarafından desteklenmiyor olabilir.",
+                        f"⚠ sd-cli could not identify the model family of '{mn}'. Update 'stable-diffusion.cpp (sd-cli)' from Settings → Engine Setup Wizard; if already latest, this custom/experimental GGUF format may not yet be supported by sd-cli.",
+                    )
+                elif "vae tensor" in joined_low and ("not in model metadata" in joined_low or "wrong shape" in joined_low):
                     vn = os.path.basename(vae_path) if vae_path else "VAE"
                     msg_e = i18n.tr("logs.photo.bad_vae", name=vn, family=params.get("family_label", preset_key))
                 elif "ggml_can_mul_mat" in joined_low or "ggml_assert" in joined_low:

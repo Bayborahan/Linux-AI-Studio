@@ -160,11 +160,10 @@ COMPANION_VARIATIONS = {
     },
     "qwen_image_21_vae": {
         "role_group": "vae",
-        "role_label": "Qwen-Image 2.1 VAE",
-        "desc_en": "Required Qwen-Image 2.1 VAE (qwen_image_2.1_vae_bf16.safetensors) to decode Qwen-Image 2.1 latents.",
+        "role_label": "Qwen-Image 2.1 VAE (64-ch)",
+        "desc_en": "Required 64-channel Qwen-Image 2.1 VAE (qwen_image_2.1_vae_bf16.safetensors). Older 16-channel qwen_image_vae.safetensors is NOT compatible with v2.1!",
         "variations": [
-            {"label": "qwen_image_2.1_vae_bf16.safetensors (BF16 • v2.1)", "quant": "BF16", "format": "SafeTensors", "size": "644 MB", "repo_id": "Comfy-Org/Qwen-Image-2.1", "rpath": "vae/qwen_image_2.1_vae_bf16.safetensors"},
-            {"label": "qwen_image_vae.safetensors (Qwen-Image 1.0 Fallback)", "quant": "BF16", "format": "SafeTensors", "size": "254 MB", "repo_id": "Comfy-Org/Qwen-Image_ComfyUI", "rpath": "split_files/vae/qwen_image_vae.safetensors"},
+            {"label": "qwen_image_2.1_vae_bf16.safetensors (BF16 • 64-ch • Qwen-Image 2.1)", "quant": "BF16", "format": "SafeTensors", "size": "644 MB", "repo_id": "Comfy-Org/Qwen-Image-2.1", "rpath": "vae/qwen_image_2.1_vae_bf16.safetensors"},
         ]
     },
     "qwen3_vl_8b_enc": {
@@ -819,13 +818,25 @@ def validate_companion_compatibility(family_id: str, category: str, file_info: d
                 )
 
     elif family_id == "qwen_image":
-        is_v21 = ("2.1" in fld or "2_1" in fld or "2.1" in fn)
+        is_v21 = ("2.1" in fld or "2_1" in fld or "2.1" in fn or int((primary_dna or {}).get("img_in_dim") or 0) == 256)
         if rk == "vae":
             if dna.get("ok") and not dna_3d:
                 return False, _msg(
-                    f"Qwen-Image 2D VAE ({dna_vch}ch) ile uyumsuz — 3D qwen_image_vae gerektirir.",
-                    f"Qwen-Image is incompatible with 2D VAE ({dna_vch}ch) — requires 3D qwen_image_vae."
+                    f"Qwen-Image 2D VAE ({dna_vch}ch) ile uyumsuz — 3D Qwen-Image VAE gerektirir.",
+                    f"Qwen-Image is incompatible with 2D VAE ({dna_vch}ch) — requires 3D Qwen-Image VAE."
                 )
+            if is_v21:
+                if (dna_vch and dna_vch != 64) or (not dna_vch and "2.1" not in fn and "2_1" not in fn):
+                    return False, _msg(
+                        f"Qwen-Image 2.1 bu VAE ile uyumsuz ({dna_vch or 16}-kanal) — 64-kanallı qwen_image_2.1_vae_bf16.safetensors gerektirir (eski qwen_image_vae.safetensors v1.0 içindir).",
+                        f"Incompatible VAE ({dna_vch or 16}-ch) for Qwen-Image 2.1 — requires 64-channel qwen_image_2.1_vae_bf16.safetensors (qwen_image_vae.safetensors is for v1.0)."
+                    )
+            else:
+                if (dna_vch and dna_vch != 16) or ("2.1" in fn or "2_1" in fn):
+                    return False, _msg(
+                        f"Qwen-Image 1.0 / Edit bu VAE ile uyumsuz ({dna_vch or 64}-kanal) — 16-kanallı qwen_image_vae.safetensors gerektirir.",
+                        f"Incompatible VAE ({dna_vch or 64}-ch) for Qwen-Image 1.0 / Edit — requires 16-channel qwen_image_vae.safetensors."
+                    )
             if not dna.get("ok") and "qwen" not in fn:
                 return False, _msg(
                     "Qwen-Image bu VAE ile uyumsuz — qwen_image_vae / qwen_image_2.1_vae gerektirir.",
@@ -1047,14 +1058,32 @@ def analyze_media_bundle(
     # Parçalı dosyaları (-00001-of-00004) temiz grupla ama hepsini boyuta dahil et
     total_bytes = sum(f["size_bytes"] for f in classified)
 
-    # Öncelikli ana dosyayı bul (Stüdyoda Aç için)
-    prim_cands = [f for f in classified if f["is_primary"]]
+    # Öncelikli ana dosyayı bul — ASLA VAE / Encoder / mmproj / LoRA dosyasını sahte ana model yapma!
+    prim_cands = [f for f in classified if f["is_primary"] and f["role_key"] in ("cmf_all", "main_dit", "main_music", "main", "music_lm")]
+    has_main_model = bool(prim_cands)
     if prim_cands:
-        prim_cands.sort(key=lambda x: (x["format"] != "CMF", -x["size_bytes"]))
+        prim_cands.sort(key=lambda x: (x["format"] != "CMF", x["role_key"] == "music_lm", -x["size_bytes"]))
         primary_file = prim_cands[0]
     else:
         classified.sort(key=lambda x: -x["size_bytes"])
         primary_file = classified[0]
+
+    non_cfg_roles = {f["role_key"] for f in classified if f["role_key"] != "config"}
+    is_companion_pack = (not has_main_model) and bool(non_cfg_roles)
+    companion_pack_label = ""
+    if is_companion_pack:
+        if non_cfg_roles <= {"lora"}:
+            companion_pack_label = "LoRA / Eklenti Paketi"
+        elif non_cfg_roles <= {"vae", "audio_codec"}:
+            companion_pack_label = "Tekil VAE / Codec Paketi"
+        elif non_cfg_roles <= {"vlm_encoder", "t5", "clip_l", "clip_g", "text_embedding", "mmproj", "prompt_upsampler"}:
+            companion_pack_label = "Tekil Dil Kodlayıcı Paketi"
+        elif non_cfg_roles <= {"upscaler"}:
+            companion_pack_label = "Upscaler Paketi"
+        elif non_cfg_roles <= {"controlnet"}:
+            companion_pack_label = "ControlNet Paketi"
+        else:
+            companion_pack_label = "Tekil Bileşen Paketi (Ana Model Yok)"
 
     # Format listesi (belirgin ve tekil, öncelik sırasıyla)
     fmt_order = ("CMF", "GGUF", "SafeTensors", "ONNX", "PyTorch", "BIN", "CKPT")
@@ -1083,22 +1112,28 @@ def analyze_media_bundle(
     )
     flush_header_cache()
 
-    primary_dna = primary_file.get("header_dna") or {}
+    primary_dna = (primary_file.get("header_dna") or {}) if has_main_model else {}
     incompatible_files = []
-    for fi in classified:
-        ok_c, reason_c = validate_companion_compatibility(family_id, category, fi, folder_name=display_name, primary_dna=primary_dna)
-        fi["compatible"] = ok_c
-        fi["compat_reason"] = reason_c
-        if not ok_c:
-            incompatible_files.append(fi)
-
-    missing = _compute_missing_components(family_id, category, classified, display_name, primary_dna=primary_dna)
+    if has_main_model:
+        for fi in classified:
+            ok_c, reason_c = validate_companion_compatibility(family_id, category, fi, folder_name=display_name, primary_dna=primary_dna)
+            fi["compatible"] = ok_c
+            fi["compat_reason"] = reason_c
+            if not ok_c:
+                incompatible_files.append(fi)
+        missing = _compute_missing_components(family_id, category, classified, display_name, primary_dna=primary_dna)
+    else:
+        # Tekil bileşen paketinde (ana model yok) bileşenler kendi başına geçerlidir; sahte "eksik VAE" üretme!
+        for fi in classified:
+            fi["compatible"] = True
+            fi["compat_reason"] = ""
+        missing = []
 
     # Dosyaları role göre düzenli sırala: Ana -> VAE -> Text Encoder -> Codec -> LoRA -> Config
     role_rank = {
         "cmf_all": 0, "main_dit": 1, "main_music": 1, "main": 1,
         "music_lm": 2, "vae": 3, "audio_codec": 3, "t5": 4, "vlm_encoder": 4,
-        "clip_l": 5, "clip_g": 5, "clip_vision": 6, "controlnet": 7, "lora": 8, "upscaler": 9, "prompt_upsampler": 9, "config": 10
+        "mmproj": 4, "clip_l": 5, "clip_g": 5, "clip_vision": 6, "controlnet": 7, "lora": 8, "upscaler": 9, "prompt_upsampler": 9, "config": 10
     }
     classified.sort(key=lambda x: (not x.get("compatible", True), role_rank.get(x["role_key"], 99), -x["size_bytes"], x["filename"].lower()))
 
@@ -1107,18 +1142,21 @@ def analyze_media_bundle(
 
     return {
         "is_bundle": True,
+        "has_main_model": has_main_model,
+        "is_companion_pack": is_companion_pack,
+        "companion_pack_label": companion_pack_label,
         "name": display_name,
         "publisher": publisher,
         "model_folder": model_folder,
         "guessed_repo": guessed_repo,
         "folder_path": str(folder_path),
         "path": primary_file["path"],
-        "primary_filename": primary_file["filename"],
+        "primary_filename": primary_file["filename"] if has_main_model else "",
         "category": category,
         "format": primary_file["format"],
         "formats": formats,
         "quant": primary_file.get("quant") or primary_file["format"],
-        "family": family_name,
+        "family": companion_pack_label if is_companion_pack else family_name,
         "family_id": family_id,
         "engine_hint": engine_hint,
         "size": format_size_bytes(total_bytes),
@@ -1129,7 +1167,7 @@ def analyze_media_bundle(
         "missing_count": len(missing),
         "incompatible_files": incompatible_files,
         "incompatible_count": len(incompatible_files),
-        "is_ready": len(missing) == 0,
+        "is_ready": has_main_model and len(missing) == 0,
     }
 
 

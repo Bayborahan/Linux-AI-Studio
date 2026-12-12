@@ -488,6 +488,125 @@ class TestProStudiosAndMCP(unittest.TestCase):
                     view.close()
         app.processEvents()
 
+    def test_vulkan_hybrid_kv_guard_and_smart_tool_selection(self):
+        from core.llama_engine import resolve_safe_kv_cache_types
+        from ui.views.chat_view import ChatView
+
+        # 1) Qwen3.8 Vulkan + q8_0/q4_0 -> zorunlu f16/f16 koruma
+        k, v, warn = resolve_safe_kv_cache_types(
+            "vulkan", "on", "q8_0", "q4_0", meta={"arch": "qwen35"}, model_path="/m/Qwen3.8-27B-Uncensored-Q4_K_M.gguf"
+        )
+        self.assertEqual((k, v), ("f16", "f16"))
+        self.assertTrue(bool(warn))
+
+        # 2) CUDA standart model q8_0/q8_0 -> korunur
+        k2, v2, warn2 = resolve_safe_kv_cache_types(
+            "cuda", "on", "q8_0", "q8_0", meta={"arch": "llama"}, model_path="/m/Llama-3.3-8B.gguf"
+        )
+        self.assertEqual((k2, v2), ("q8_0", "q8_0"))
+        self.assertEqual(warn2, "")
+
+        # 3) Basit 'merhaba' selamında 0 araç gönderilmeli (5500 token şişmesini önler)
+        t_hi = ChatView._select_relevant_tools([{"role": "user", "content": "merhaba"}])
+        self.assertEqual(t_hi, [])
+
+        # 4) Görsel / Web / Kütüphane niyetinde doğru araçlar seçilmeli
+        t_img = ChatView._select_relevant_tools([{"role": "user", "content": "bana 16:9 kedi resmi çiz"}])
+        self.assertIn("generate_image", [t["function"]["name"] for t in t_img])
+
+        t_web = ChatView._select_relevant_tools([{"role": "user", "content": "bugün dolar kuru ve hava durumu nedir"}])
+        self.assertIn("get_weather_and_rates", [t["function"]["name"] for t in t_web])
+
+        t_lib = ChatView._select_relevant_tools([{"role": "user", "content": "kütüphaneden matrix filmini altyazılı aç"}])
+        self.assertIn("play_library_media", [t["function"]["name"] for t in t_lib])
+
+    def test_qwen_image_21_vae_64ch_vs_16ch_compat_and_priority(self):
+        import struct
+        from core.media_bundle_analyzer import COMPANION_VARIATIONS, analyze_media_bundle
+        from core.photo.engine import preflight_check_photo_components
+        from core.photo.library import inspect_photo_bundle
+
+        # qwen_image_21_vae kataloğunda eski 16-kanal fallback olmamalı
+        v21_rpaths = [v["rpath"] for v in COMPANION_VARIATIONS["qwen_image_21_vae"]["variations"]]
+        self.assertTrue(all("2.1" in rp for rp in v21_rpaths))
+
+        def _write_st(path: Path, tensors: dict):
+            raw = json.dumps(tensors).encode("utf-8")
+            path.write_bytes(struct.pack("<Q", len(raw)) + raw + b"\x00" * 64)
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "Qwen-Image-2.1-GGUF"
+            d.mkdir()
+            main_m = d / "qwen-image-2.1-Q6_K.safetensors"
+            old_vae = d / "qwen_image_vae.safetensors"
+            new_vae = d / "qwen_image_2.1_vae_bf16.safetensors"
+
+            _write_st(main_m, {
+                "transformer_blocks.0.img_mod.1.weight": {"dtype": "BF16", "shape": [3072, 3072], "data_offsets": [0, 4]},
+                "img_in.weight": {"dtype": "BF16", "shape": [3072, 256], "data_offsets": [4, 8]},
+            })
+            _write_st(old_vae, {
+                "decoder.conv1.weight": {"dtype": "BF16", "shape": [384, 16, 3, 3, 3], "data_offsets": [0, 4]},
+                "conv2.bias": {"dtype": "BF16", "shape": [16], "data_offsets": [4, 8]},
+            })
+            _write_st(new_vae, {
+                "decoder.conv1.weight": {"dtype": "BF16", "shape": [1152, 64, 3, 3, 3], "data_offsets": [0, 4]},
+                "conv2.bias": {"dtype": "BF16", "shape": [64], "data_offsets": [4, 8]},
+            })
+
+            # 1) Preflight: eski 16ch VAE engellenmeli, yeni 64ch VAE geçmeli
+            ok_old, err_old = preflight_check_photo_components(str(main_m), vae_path=str(old_vae))
+            self.assertFalse(ok_old)
+            self.assertIn("64", err_old)
+            ok_new, err_new = preflight_check_photo_components(str(main_m), vae_path=str(new_vae))
+            self.assertTrue(ok_new, err_new)
+
+            # 2) Bundle analizi: old_vae uyumsuz, new_vae uyumlu ve inspect_photo_bundle'da 1. sırada!
+            bundle = analyze_media_bundle(
+                str(d),
+                [(str(main_m), 5_000_000_000), (str(old_vae), 254_000_000), (str(new_vae), 644_000_000)],
+                category="photo",
+                model_folder="Qwen-Image-2.1-GGUF",
+            )
+            by_name = {f["filename"]: f for f in bundle["files"]}
+            self.assertFalse(by_name["qwen_image_vae.safetensors"]["compatible"])
+            self.assertTrue(by_name["qwen_image_2.1_vae_bf16.safetensors"]["compatible"])
+
+            inspected = inspect_photo_bundle(bundle)
+            self.assertEqual(inspected["vae_files"][0]["filename"], "qwen_image_2.1_vae_bf16.safetensors")
+
+            # 3) Qwen-Image 2.1 img_in=64 (1x1 patchify 16x-sıkıştırma) ile 64-kanal VAE UYUMLU, 16-kanal UYUMSUZ!
+            main_m64 = d / "qwen-image-2.1-1x1-Q6_K.safetensors"
+            _write_st(main_m64, {
+                "transformer_blocks.0.img_mod.1.weight": {"dtype": "BF16", "shape": [3072, 3072], "data_offsets": [0, 4]},
+                "img_in.weight": {"dtype": "BF16", "shape": [3072, 64], "data_offsets": [4, 8]},
+            })
+            ok64_new, err64_new = preflight_check_photo_components(str(main_m64), vae_path=str(new_vae))
+            self.assertTrue(ok64_new, err64_new)
+            ok64_old, _ = preflight_check_photo_components(str(main_m64), vae_path=str(old_vae))
+            self.assertFalse(ok64_old)
+
+    def test_video_sd_installer_reuses_photo_sd_cli_fallback(self):
+        from core import engine_installer as ei
+
+        with tempfile.TemporaryDirectory() as td:
+            eng_root = Path(td)
+            photo_bin = eng_root / "Photo" / "vulkan" / "sd-cli"
+            photo_bin.parent.mkdir(parents=True)
+            photo_bin.write_bytes(b"\x7fELF_FAKE_SD_CLI")
+            photo_bin.chmod(photo_bin.stat().st_mode | stat.S_IEXEC)
+
+            with mock.patch.object(ei, "ENGINES_ROOT", eng_root), \
+                 mock.patch.object(ei, "VERSIONS_FILE", eng_root / "versions.json"), \
+                 mock.patch.object(ei, "fetch_latest_remote_version", return_value="b9999"), \
+                 mock.patch.object(ei, "_find_release_assets_by_backend", return_value={}), \
+                 mock.patch.object(ei, "_can_compile_backend", return_value=(False, "no cmake")):
+                ok, msg = ei.install_engine("video_sd", backends=("vulkan",), log_cb=lambda _s: None)
+                self.assertTrue(ok, msg)
+                vid_bin = eng_root / "Video" / "sd_video" / "vulkan" / "sd-cli"
+                self.assertTrue(vid_bin.is_file())
+                self.assertEqual(vid_bin.read_bytes(), b"\x7fELF_FAKE_SD_CLI")
+
 
 if __name__ == "__main__":
     unittest.main()

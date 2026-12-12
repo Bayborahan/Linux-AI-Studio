@@ -299,6 +299,12 @@ class ModelsView(QWidget):
                 fresh_cache[cat_id] = models_raw
             self._cached_by_cat = fresh_cache
             self._needs_rescan = False
+            if hasattr(self.drawer, "set_all_media_bundles"):
+                self.drawer.set_all_media_bundles(
+                    list(fresh_cache.get("photo", []))
+                    + list(fresh_cache.get("video", []))
+                    + list(fresh_cache.get("music", []))
+                )
 
         for cat_id, title, dir_path in categories:
             models = list(self._cached_by_cat.get(cat_id, []))

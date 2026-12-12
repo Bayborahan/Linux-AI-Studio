@@ -121,8 +121,9 @@ WORKSPACE_CAP_HINT = (
     "Üretilen medya hem ilgili Studio'ya hem sohbet içine önizleme kartı olarak düşer ve çok adımlı zincirleyebilirsin (ör. görsel üret → init_image ile videoya çevir). "
     "(5) Kullanıcının indekslenmiş yerel Kütüphanesi (E-Kitap, Müzik, Film, Dizi, Ofis, Resim, Font, Proje, Torrent) için `search_library`, `read_library_item`, `play_library_media`, `prepare_subtitle` ve `library_insights` araçlarına sahipsin: "
     "şarkı çalma / AI DJ listesi, altyazılı film/dizi açma, altyazı çevirme, e-kitap/ofis belgesi özetleme, font önizleme ve çift dosya raporlamasını doğrudan yapabilirsin. "
-    "(6) Gelişmiş Canlı İnternet hakimiyetin var: `web_search` (hızlı arama), `fetch_webpage` (sayfa okuma), `web_deep_research` (çoklu kaynak paralel derin araştırma), "
-    "`fetch_rss_news` (Google News / Hacker News / arXiv / RSS haberleri), `fetch_youtube_transcript` (YouTube zaman damgalı döküm), `get_weather_and_rates` (canlı hava durumu, döviz, kripto, GitHub istatistikleri) ve `web_download_file` (güvenli dosya indirme). "
+    "(6) Gelişmiş Çok-Motorlu Canlı İnternet hakimiyetin var: `web_search` (SearXNG + DuckDuckGo + Bing + Wikipedia genel araması VE `category` ile 'forums' [Reddit/HN/StackOverflow/Linux/TR forum], 'images' [Openverse/Wikimedia], 'videos' [YouTube/SearXNG], 'books' [Open Library/Gutenberg/Archive.org/arXiv] ve 'torrents' [Archive.org/AcademicTorrents/FOSS/SearXNG files] aramaları), "
+    "`fetch_webpage` (temiz makale okuma — Google News linklerini okurken `title_hint` ve varsa `source_domain` vererek gerçek yayıncı içeriğini otomatik çözebilirsin), `web_deep_research` (çoklu kaynak paralel derin araştırma), "
+    "`fetch_rss_news` (Webtekno/Technopat/ShiftDelete/BBC/Phoronix/ArsTechnica/HackerNews/arXiv/Google News/RSS), `fetch_youtube_transcript` (YouTube zaman damgalı döküm), `get_weather_and_rates` (hava, döviz, kripto, GitHub) ve `web_download_file` (güvenli dosya indirme). "
     "(7) Süper güç araçların: `save_user_memory` / `recall_user_memory` (sohbetler arası kalıcı yerel kullanıcı hafızası), "
     "`run_python_data_lab` (izole Python/matplotlib ile gerçek hesaplama + sohbet içi grafik çizimi), "
     "`run_system_doctor` (sıcaklık, RAM, disk, süreç, journalctl tek tıkla Linux sistem teşhisi), "
@@ -836,25 +837,28 @@ class ChatView(QWidget):
         self.scroll_area.viewport().installEventFilter(self)
         chat_col.addWidget(self.scroll_area, 1)
 
-        # Ekli Dosya & Görsel Şeridi (yatay kaydırılabilir — çoklu eklerde pencereyi taşırmaz)
+        # Ekli Dosya & Görsel Şeridi (yatay kaydırılabilir — dikey kırpılma olmadan net önizleme)
         self.attach_bar = QFrame()
         self.attach_bar.setProperty("class", "settings-group")
         self.attach_bar.setVisible(False)
-        self.attach_bar.setMaximumHeight(54)
+        self.attach_bar.setFixedHeight(64)
         ab_outer = QHBoxLayout(self.attach_bar)
-        ab_outer.setContentsMargins(6, 3, 6, 3)
+        ab_outer.setContentsMargins(6, 4, 6, 4)
         ab_outer.setSpacing(6)
         self.attach_scroll = QScrollArea()
         self.attach_scroll.setWidgetResizable(True)
         self.attach_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.attach_scroll.setFixedHeight(52)
         self.attach_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.attach_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.attach_scroll.setStyleSheet("background: transparent;")
+        self.attach_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         self.attach_inner = QWidget()
+        self.attach_inner.setMinimumHeight(42)
         self.attach_inner.setStyleSheet("background: transparent;")
         self.attach_bar_layout = QHBoxLayout(self.attach_inner)
         self.attach_bar_layout.setContentsMargins(2, 2, 2, 2)
         self.attach_bar_layout.setSpacing(6)
+        self.attach_bar_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         self.attach_scroll.setWidget(self.attach_inner)
         ab_outer.addWidget(self.attach_scroll, 1)
         chat_col.addWidget(self.attach_bar)
@@ -1211,12 +1215,16 @@ class ChatView(QWidget):
         for im in self._attached_images:
             im_path = im["path"]
             thumb = QLabel()
+            thumb.setFixedSize(36, 36)
+            thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            thumb.setStyleSheet("border: 1px solid #334155; border-radius: 4px; background: #0f172a;")
             pix = QPixmap(im_path)
             if not pix.isNull():
-                thumb.setPixmap(pix.scaled(30, 30, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+                thumb.setPixmap(pix.scaled(34, 34, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
             self.attach_bar_layout.addWidget(thumb)
-            chip = QPushButton(f"🖼 {im['name'][:24]} ✖")
+            chip = QPushButton(f"🖼 {im['name'][:26]} ✖")
             chip.setProperty("class", "mini-btn")
+            chip.setFixedHeight(32)
             chip.setToolTip(im_path)
             chip.clicked.connect(lambda _c=False, p=im_path: self._remove_attached_image(p))
             self.attach_bar_layout.addWidget(chip)
@@ -1225,6 +1233,7 @@ class ChatView(QWidget):
             fk = af.get("path", fn)
             chip = QPushButton(f"📎 {fn[:26]} ({len(af['content']) // 1024 or 1} KB) ✖")
             chip.setProperty("class", "mini-btn")
+            chip.setFixedHeight(32)
             chip.setToolTip(fk)
             chip.clicked.connect(lambda _c=False, key=fk: self._remove_attached_file(key))
             self.attach_bar_layout.addWidget(chip)
@@ -1689,6 +1698,100 @@ class ChatView(QWidget):
         self._stream_worker_obj = w
         w.start()
 
+    @staticmethod
+    def _select_relevant_tools(messages: list, include_terminal: bool = False, mcp_tools: list = None) -> list:
+        """
+        Her basit 'merhaba' mesajında 5.000+ tokenlık 25 JSON araç şeması göndermemek için
+        kullanıcı mesajına ve aktif araç döngüsüne göre yalnızca ilgili araç gruplarını seçer.
+        """
+        selected = []
+        if include_terminal:
+            selected.extend(AGENT_TERMINAL_TOOLS)
+        if mcp_tools:
+            selected.extend(mcp_tools)
+
+        # Son mesajlarda aktif bir araç döngüsü (tool/tool_calls) varsa tüm araçları koru
+        recent = messages[-6:] if messages else []
+        in_tool_loop = any(m.get("role") == "tool" or m.get("tool_calls") for m in recent)
+        if in_tool_loop:
+            selected.extend(STUDIO_AGENT_TOOLS)
+            selected.extend(LIBRARY_AND_WEB_AGENT_TOOLS)
+            return selected
+
+        # Son kullanıcı metnini ve görsel varlığını çıkar
+        last_user_txt = ""
+        has_user_img = False
+        for m in reversed(messages or []):
+            if m.get("role") == "user":
+                c = m.get("content", "")
+                if isinstance(c, list):
+                    parts = []
+                    for blk in c:
+                        if isinstance(blk, dict):
+                            if blk.get("type") == "text":
+                                parts.append(str(blk.get("text") or ""))
+                            elif blk.get("type") == "image_url":
+                                has_user_img = True
+                    last_user_txt = " ".join(parts)
+                else:
+                    last_user_txt = str(c or "")
+                break
+
+        low = last_user_txt.strip().lower()
+        if not low and not has_user_img:
+            return selected
+
+        studio_kw = (
+            "görsel", "resim", "fotoğraf", "çiz", "tasarla", "oluştur", "üret", "stüdyo", "studio",
+            "müzik", "şarkı", "bestele", "video", "klip", "animasyon", "model", "flux", "sdxl",
+            "image", "photo", "draw", "generate", "create", "music", "song", "edit", "düzenle", "yüklü",
+        )
+        lib_kw = (
+            "kütüphane", "katalog", "kitap", "epub", "pdf", "film", "dizi", "bölüm", "altyazı",
+            "çal", "oynat", "dinle", "ofis", "word", "excel", "docx", "xlsx", "torrent", "font",
+            "çift dosya", "arşiv", "library", "play", "subtitle", "book", "movie", "series", "müzik", "şarkı",
+        )
+        web_kw = (
+            "internet", "web", "ara", "araştır", "haber", "gündem", "youtube", "youtu.be",
+            "http://", "https://", "www.", "hava durumu", "hava", "dolar", "euro", "altın", "bitcoin",
+            "kripto", "kur", "fiyat", "borsa", "github", "indir", "güncel", "bugün", "son dakika",
+            "weather", "news", "search", "price", "download", "url", "link", "rss",
+            "forum", "reddit", "stackoverflow", "searx", "duckduckgo", "bing", "magnet", "torrent",
+            "kitap", "book", "makale", "arxiv", "gutenberg", "archive", "kaynak", "detay", "içerik",
+            "teknoloji", "webtekno", "technopat", "bbc", "phoronix",
+        )
+        super_kw = (
+            "hatırla", "hafıza", "unutma", "benim hakkımda", "python", "grafik", "hesapla", "analiz",
+            "tablo", "csv", "sistem", "sıcaklık", "ram", "vram", "gpu", "cpu", "disk", "doktor",
+            "ses", "transkript", "döküm", "uygulama", "oyun", "hesap makinesi", "html", "artifact",
+            "memory", "chart", "plot", "doctor", "transcribe", "app", "widget", "hesap", "istatistik",
+        )
+
+        lib_names = {"search_library", "read_library_item", "play_library_media", "prepare_subtitle", "library_insights"}
+        web_names = {"web_search", "fetch_webpage", "web_deep_research", "fetch_rss_news", "fetch_youtube_transcript", "web_download_file", "get_weather_and_rates"}
+        super_names = {"save_user_memory", "recall_user_memory", "run_python_data_lab", "run_system_doctor", "transcribe_media", "open_live_artifact"}
+
+        want_studio = has_user_img or any(k in low for k in studio_kw)
+        want_lib = any(k in low for k in lib_kw)
+        want_web = any(k in low for k in web_kw)
+        want_super = any(k in low for k in super_kw)
+
+        if want_studio:
+            selected.extend(STUDIO_AGENT_TOOLS)
+        if want_lib or want_web or want_super:
+            for t in LIBRARY_AND_WEB_AGENT_TOOLS:
+                tn = (t.get("function") or {}).get("name", "")
+                if (want_lib and tn in lib_names) or (want_web and tn in web_names) or (want_super and tn in super_names):
+                    selected.append(t)
+        elif len(low) > 64:
+            # Uzun ama belirgin anahtar kelimesiz sorgularda yalnızca hafif çekirdek araçları ekle
+            core_names = {"web_search", "search_library", "run_python_data_lab", "save_user_memory"}
+            for t in LIBRARY_AND_WEB_AGENT_TOOLS:
+                if (t.get("function") or {}).get("name", "") in core_names:
+                    selected.append(t)
+
+        return selected
+
     def _build_chat_payload(self, messages: list, allow_tools: bool = False, include_terminal: bool = False) -> dict:
         mcfg = self.model_store.get_model_config(self.llm_engine.current_model_path) if self.llm_engine.current_model_path else {}
         payload = {
@@ -1705,14 +1808,11 @@ class ChatView(QWidget):
             "frequency_penalty": float(mcfg.get("frequency_penalty", 0.0)),
         }
         if allow_tools:
-            tools_list = list(STUDIO_AGENT_TOOLS) + list(LIBRARY_AND_WEB_AGENT_TOOLS)
             mcp_tools = self.mcp_mgr.get_openai_tools() if self.mcp_mgr else []
-            if mcp_tools:
-                tools_list.extend(mcp_tools)
-            if include_terminal:
-                tools_list = list(AGENT_TERMINAL_TOOLS) + tools_list
-            payload["tools"] = tools_list
-            payload["tool_choice"] = "auto"
+            tools_list = self._select_relevant_tools(messages, include_terminal=include_terminal, mcp_tools=mcp_tools)
+            if tools_list:
+                payload["tools"] = tools_list
+                payload["tool_choice"] = "auto"
         if int(mcfg.get("max_tokens", 0) or 0) > 0:
             payload["max_tokens"] = int(mcfg["max_tokens"])
         if int(mcfg.get("seed", -1)) >= 0:
@@ -2369,10 +2469,21 @@ class ChatView(QWidget):
                             res = {"ok": False, "error": f"Bilinmeyen action: {act}"}
 
                     elif fn_name == "web_search":
-                        res = web_search(str(args.get("query") or ""), max_results=int(args.get("max_results") or 6))
+                        res = web_search(
+                            str(args.get("query") or ""),
+                            max_results=int(args.get("max_results") or 8),
+                            category=str(args.get("category") or "web"),
+                            engine=str(args.get("engine") or "auto"),
+                            lang=str(args.get("lang") or i18n.current_lang or "tr"),
+                        )
 
                     elif fn_name == "fetch_webpage":
-                        res = fetch_webpage(str(args.get("url") or ""), max_chars=int(args.get("max_chars") or 10000))
+                        res = fetch_webpage(
+                            str(args.get("url") or ""),
+                            max_chars=int(args.get("max_chars") or 12000),
+                            title_hint=str(args.get("title_hint") or ""),
+                            source_domain=str(args.get("source_domain") or ""),
+                        )
 
                     elif fn_name == "web_deep_research":
                         res = web_deep_research(str(args.get("topic") or ""), max_sources=int(args.get("max_sources") or 4))

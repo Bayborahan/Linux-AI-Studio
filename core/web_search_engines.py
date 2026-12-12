@@ -1,0 +1,1260 @@
+"""
+Linux AI Studio — Çok-Motorlu Evrensel İnternet Arama, Haber Çözücü & Dikey Kaynak Motoru
+Sıfır ek pip bağımlılığı (yalnızca requests + stdlib) ile yerel dil modeline gerçek internet hakimiyeti sağlar:
+  - Çoklu genel arama: SearXNG (özel/yerel + açık örnekler) + DuckDuckGo (HTML & Lite) + Bing RSS + Wikipedia
+  - Google News şifreli/aracı linklerini gerçek yayıncı adresine çözümleme + JSON-LD/<article> temiz makale okuyucu
+  - Doğrudan temiz TR/EN teknoloji ve gündem RSS akışları (Webtekno, Technopat, ShiftDelete, BBC Türkçe, Phoronix, Ars Technica, HN, arXiv)
+  - Dikey uzman aramaları:
+      * forums   : Reddit JSON, Hacker News Algolia, StackOverflow/StackExchange, GitHub Issues, Linux/TR forumları
+      * images   : Openverse, Wikimedia Commons, SearXNG görsel araması
+      * videos   : SearXNG video, Invidious/Piped, YouTube video araması (fetch_youtube_transcript uyumlu)
+      * books    : Open Library, Project Gutenberg (Gutendex), Internet Archive Texts, arXiv
+      * torrents : Internet Archive .torrent arşivi, Academic Torrents, FOSS/Linux torrentleri & özel SearXNG files kategorisi
+"""
+import base64
+import html
+import ipaddress
+import json
+import re
+import socket
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
+
+import requests
+
+DEFAULT_BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+    "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+}
+
+API_HEADERS = {
+    "User-Agent": "Linux-AI-Studio/2.0 (https://github.com/Linux-AI-Studio; local desktop assistant)",
+    "Accept": "application/json",
+}
+
+# Varsayılan herkese açık SearXNG örnekleri (kullanıcının kendi yerel/özel URL'si her zaman 1. sıradadır)
+PUBLIC_SEARXNG_INSTANCES = [
+    "https://searx.be",
+    "https://search.sapti.me",
+    "https://priv.au",
+    "https://paulgo.io",
+]
+
+# Google News aracısına takılmayan doğrudan temiz RSS kaynakları
+DIRECT_RSS_PRESETS = {
+    "tr_tech": [
+        ("Webtekno", "https://www.webtekno.com/rss.xml"),
+        ("Technopat", "https://www.technopat.net/feed/"),
+        ("ShiftDelete", "https://shiftdelete.net/feed"),
+    ],
+    "en_tech": [
+        ("Ars Technica", "https://feeds.arstechnica.com/arstechnica/technology-lab"),
+        ("Phoronix", "https://www.phoronix.com/rss.php"),
+        ("Hacker News", "https://hnrss.org/frontpage"),
+    ],
+    "tr_news": [
+        ("BBC Türkçe", "https://feeds.bbci.co.uk/turkce/rss.xml"),
+        ("DW Türkçe", "https://rss.dw.com/xml/rss-tur-all"),
+    ],
+    "en_news": [
+        ("BBC World", "https://feeds.bbci.co.uk/news/world/rss.xml"),
+        ("NPR News", "https://feeds.npr.org/1001/rss.xml"),
+    ],
+}
+
+NAMED_RSS_SHORTCUTS = {
+    "hn": "https://hnrss.org/frontpage",
+    "hackernews": "https://hnrss.org/frontpage",
+    "hacker news": "https://hnrss.org/frontpage",
+    "phoronix": "https://www.phoronix.com/rss.php",
+    "webtekno": "https://www.webtekno.com/rss.xml",
+    "technopat": "https://www.technopat.net/feed/",
+    "shiftdelete": "https://shiftdelete.net/feed",
+    "bbc": "https://feeds.bbci.co.uk/turkce/rss.xml",
+    "bbc turkce": "https://feeds.bbci.co.uk/turkce/rss.xml",
+    "bbc türkçe": "https://feeds.bbci.co.uk/turkce/rss.xml",
+    "arstechnica": "https://feeds.arstechnica.com/arstechnica/technology-lab",
+    "ars technica": "https://feeds.arstechnica.com/arstechnica/technology-lab",
+}
+
+
+def is_safe_public_url(url: str) -> tuple:
+    """SSRF koruması: yalnızca kamuya açık HTTP/HTTPS adreslerine izin verir."""
+    try:
+        parsed = urlparse((url or "").strip())
+        if parsed.scheme not in ("http", "https"):
+            return False, "Yalnızca http:// veya https:// adresleri desteklenir."
+        host = (parsed.hostname or "").strip().lower()
+        if not host or host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+            return False, "Yerel ağ adreslerine erişim güvenlik nedeniyle engellendi."
+        try:
+            infos = socket.getaddrinfo(host, None)
+            for info in infos:
+                ip = ipaddress.ip_address(info[4][0])
+                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                    return False, f"Özel/yerel IP adresine erişim engellendi ({ip})."
+        except socket.gaierror:
+            pass
+        return True, ""
+    except Exception as e:
+        return False, str(e)
+
+
+def get_configured_searxng_urls() -> list:
+    """Ayarlar'daki özel/yerel SearXNG URL'sini (varsa en başta) + açık yedek örnekleri döndürür."""
+    urls = []
+    try:
+        from core.config_manager import ConfigManager
+        custom = str(ConfigManager().get("searxng_url", "") or "").strip().rstrip("/")
+        if custom.startswith(("http://", "https://")):
+            urls.append(custom)
+    except Exception:
+        pass
+    for u in PUBLIC_SEARXNG_INSTANCES:
+        if u not in urls:
+            urls.append(u)
+    return urls
+
+
+def _decode_ddg_href(href: str) -> str:
+    h = html.unescape(href or "")
+    if "uddg=" in h:
+        try:
+            qs = parse_qs(urlparse(h).query)
+            if qs.get("uddg"):
+                return unquote(qs["uddg"][0])
+        except Exception:
+            pass
+    if h.startswith("//"):
+        return "https:" + h
+    return h
+
+
+def _clean_html_text(raw: str) -> str:
+    txt = html.unescape(re.sub(r"<[^>]+>", " ", raw or ""))
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def _normalize_url_key(url: str) -> str:
+    try:
+        p = urlparse((url or "").strip())
+        host = (p.hostname or "").lower().removeprefix("www.")
+        path = p.path.rstrip("/")
+        return f"{host}{path}"
+    except Exception:
+        return (url or "").strip().lower()
+
+
+# ---------------------------------------------------------------------------
+# 1) ÇOKLU ARAMA MOTORU ARKA UÇLARI (SearXNG / DDG HTML & Lite / Bing RSS / Wikipedia)
+# ---------------------------------------------------------------------------
+
+def search_searxng(
+    query: str,
+    categories: str = "general",
+    max_results: int = 8,
+    lang: str = "tr",
+    timeout: int = 7,
+    custom_instances: list = None,
+) -> list:
+    """SearXNG JSON API (/search?format=json) üzerinden arama yapar."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    instances = list(custom_instances) if custom_instances is not None else get_configured_searxng_urls()
+    params = {
+        "q": q,
+        "format": "json",
+        "categories": categories or "general",
+    }
+    if lang:
+        params["language"] = "tr-TR" if str(lang).lower().startswith("tr") else str(lang)
+
+    for base in instances[:3]:
+        try:
+            r = requests.get(
+                f"{base.rstrip('/')}/search",
+                params=params,
+                headers={"User-Agent": DEFAULT_BROWSER_HEADERS["User-Agent"], "Accept": "application/json"},
+                timeout=timeout,
+            )
+            if r.status_code != 200:
+                continue
+            data = r.json()
+            raw_items = data.get("results") if isinstance(data, dict) else None
+            if not isinstance(raw_items, list) or not raw_items:
+                continue
+            out = []
+            for it in raw_items[: max_results * 2]:
+                if not isinstance(it, dict):
+                    continue
+                url = str(it.get("url") or "").strip()
+                title = str(it.get("title") or "").strip()
+                if not title and not url:
+                    continue
+                rec = {
+                    "title": title or url,
+                    "url": url,
+                    "snippet": _clean_html_text(str(it.get("content") or ""))[:320],
+                    "engine": f"searxng:{it.get('engine') or 'meta'}",
+                }
+                if it.get("img_src"):
+                    rec["image_url"] = str(it["img_src"])
+                if it.get("thumbnail_src") or it.get("thumbnail"):
+                    rec["thumbnail_url"] = str(it.get("thumbnail_src") or it.get("thumbnail"))
+                if it.get("magnetlink"):
+                    rec["magnet"] = str(it["magnetlink"])
+                if it.get("torrentfile"):
+                    rec["torrent_url"] = str(it["torrentfile"])
+                if it.get("filesize") or it.get("size"):
+                    rec["size"] = str(it.get("filesize") or it.get("size"))
+                if it.get("seed") is not None:
+                    rec["seeders"] = it.get("seed")
+                if it.get("leech") is not None:
+                    rec["leechers"] = it.get("leech")
+                if it.get("publishedDate"):
+                    rec["published"] = str(it["publishedDate"])[:24]
+                out.append(rec)
+                if len(out) >= max_results:
+                    break
+            if out:
+                return out
+        except Exception:
+            continue
+    return []
+
+
+def search_duckduckgo(query: str, max_results: int = 8, timeout: int = 10) -> list:
+    """DuckDuckGo HTML + Lite çift katmanlı arama."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    results = []
+
+    # 1) DuckDuckGo HTML
+    try:
+        r = requests.post(
+            "https://html.duckduckgo.com/html/",
+            data={"q": q, "kl": "wt-wt"},
+            headers=DEFAULT_BROWSER_HEADERS,
+            timeout=timeout,
+        )
+        if r.status_code == 200 and r.text:
+            link_pat = re.compile(r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', re.DOTALL | re.IGNORECASE)
+            snip_pat = re.compile(r'class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>', re.DOTALL | re.IGNORECASE)
+            links = link_pat.findall(r.text)
+            snips = snip_pat.findall(r.text)
+            for idx, (href, raw_title) in enumerate(links[:max_results]):
+                title = _clean_html_text(raw_title)
+                url = _decode_ddg_href(href)
+                snip = _clean_html_text(snips[idx]) if idx < len(snips) else ""
+                if title and url.startswith(("http://", "https://")):
+                    results.append({"title": title, "url": url, "snippet": snip[:300], "engine": "duckduckgo"})
+    except Exception:
+        pass
+
+    if results:
+        return results
+
+    # 2) DuckDuckGo Lite yedeği
+    try:
+        r2 = requests.post(
+            "https://lite.duckduckgo.com/lite/",
+            data={"q": q},
+            headers=DEFAULT_BROWSER_HEADERS,
+            timeout=timeout,
+        )
+        if r2.status_code == 200 and r2.text:
+            l_pat = re.compile(r'<a[^>]+class=["\']result-link["\'][^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', re.DOTALL | re.IGNORECASE)
+            s_pat = re.compile(r'<td[^>]+class=["\']result-snippet["\'][^>]*>(.*?)</td>', re.DOTALL | re.IGNORECASE)
+            links = l_pat.findall(r2.text)
+            snips = s_pat.findall(r2.text)
+            for idx, (href, raw_title) in enumerate(links[:max_results]):
+                title = _clean_html_text(raw_title)
+                url = _decode_ddg_href(href)
+                snip = _clean_html_text(snips[idx]) if idx < len(snips) else ""
+                if title and url.startswith(("http://", "https://")):
+                    results.append({"title": title, "url": url, "snippet": snip[:300], "engine": "duckduckgo-lite"})
+    except Exception:
+        pass
+
+    return results
+
+
+def search_bing_rss(query: str, max_results: int = 8, lang: str = "tr", timeout: int = 10) -> list:
+    """Bing RSS XML araması (sıfır JS, son derece kararlı, Türkçe ve global haber/sayfalarda çok hızlı)."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    mkt = "tr-TR" if str(lang or "tr").lower().startswith("tr") else "en-US"
+    try:
+        r = requests.get(
+            "https://www.bing.com/search",
+            params={"q": q, "format": "rss", "setlang": mkt, "cc": "TR" if mkt == "tr-TR" else "US"},
+            headers=DEFAULT_BROWSER_HEADERS,
+            timeout=timeout,
+        )
+        if r.status_code != 200 or not r.content:
+            return []
+        root = ET.fromstring(r.content)
+        out = []
+        for el in root.iter():
+            if el.tag.split("}")[-1].lower() != "item":
+                continue
+            title, link, desc, pub = "", "", "", ""
+            for ch in el:
+                ct = ch.tag.split("}")[-1].lower()
+                txt = (ch.text or "").strip()
+                if ct == "title" and txt:
+                    title = html.unescape(txt)
+                elif ct == "link" and txt:
+                    link = txt
+                elif ct == "description" and txt:
+                    desc = _clean_html_text(txt)[:300]
+                elif ct == "pubdate" and txt:
+                    pub = txt[:32]
+            if title and link.startswith(("http://", "https://")):
+                rec = {"title": title, "url": link, "snippet": desc, "engine": "bing"}
+                if pub:
+                    rec["published"] = pub
+                out.append(rec)
+            if len(out) >= max_results:
+                break
+        return out
+    except Exception:
+        return []
+
+
+def search_wikipedia(query: str, max_results: int = 6, timeout: int = 8) -> list:
+    """Wikipedia OpenSearch API (TR + EN)."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    out = []
+    for lg in ("tr", "en"):
+        try:
+            rw = requests.get(
+                f"https://{lg}.wikipedia.org/w/api.php",
+                params={"action": "opensearch", "search": q, "limit": str(max_results), "format": "json"},
+                headers=API_HEADERS,
+                timeout=timeout,
+            )
+            if rw.status_code == 200:
+                data = rw.json()
+                if isinstance(data, list) and len(data) >= 4:
+                    for t, d, u in zip(data[1], data[2], data[3]):
+                        out.append({"title": t, "url": u, "snippet": d, "engine": f"wikipedia:{lg}"})
+            if out:
+                break
+        except Exception:
+            continue
+    return out[:max_results]
+
+
+def multi_engine_web_search(
+    query: str,
+    max_results: int = 8,
+    engine: str = "auto",
+    lang: str = "tr",
+    timeout: int = 10,
+) -> dict:
+    """
+    Çoklu arama motoru orkestratörü:
+      - 'auto': DuckDuckGo (HTML/Lite) + Bing RSS + SearXNG paralel/yedekli çalıştırır, sonuçları birleştirir.
+      - 'duckduckgo' / 'bing' / 'searxng' / 'wikipedia': belirli motoru önceliklendirir.
+    """
+    q = (query or "").strip()
+    if not q:
+        return {"ok": False, "error": "Boş arama sorgusu.", "results": [], "engines_used": []}
+
+    limit = max(1, min(15, int(max_results or 8)))
+    eng = (engine or "auto").strip().lower()
+
+    merged = []
+    seen = set()
+    used_engines = []
+
+    def _add(items: list):
+        for it in items:
+            u = str(it.get("url") or "").strip()
+            k = _normalize_url_key(u)
+            if not k or k in seen:
+                continue
+            seen.add(k)
+            merged.append(it)
+            en = str(it.get("engine") or "").split(":")[0]
+            if en and en not in used_engines:
+                used_engines.append(en)
+
+    if eng == "searxng":
+        _add(search_searxng(q, "general", limit, lang=lang, timeout=timeout))
+    elif eng == "bing":
+        _add(search_bing_rss(q, limit, lang=lang, timeout=timeout))
+    elif eng == "wikipedia":
+        _add(search_wikipedia(q, limit, timeout=timeout))
+    elif eng == "duckduckgo":
+        _add(search_duckduckgo(q, limit, timeout=timeout))
+    else:
+        # Paralel çoklu motor: DDG + Bing RSS (+ özel SearXNG yapılandırılmışsa ilk sırada!)
+        custom_sx = []
+        try:
+            from core.config_manager import ConfigManager
+            c_url = str(ConfigManager().get("searxng_url", "") or "").strip().rstrip("/")
+            if c_url.startswith(("http://", "https://")):
+                custom_sx = [c_url]
+        except Exception:
+            pass
+
+        tasks = [
+            ("ddg", lambda: search_duckduckgo(q, limit, timeout=timeout)),
+            ("bing", lambda: search_bing_rss(q, limit, lang=lang, timeout=timeout)),
+        ]
+        if custom_sx:
+            tasks.insert(0, ("searxng", lambda: search_searxng(q, "general", limit, lang=lang, timeout=min(7, timeout), custom_instances=custom_sx)))
+
+        with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
+            futs = [(name, ex.submit(fn)) for name, fn in tasks]
+            for _, fut in futs:
+                try:
+                    _add(fut.result(timeout=timeout + 2))
+                except Exception:
+                    pass
+
+        # Yeterli sonuç yoksa açık SearXNG örneklerini dene
+        if len(merged) < max(2, limit // 2) and not custom_sx:
+            _add(search_searxng(q, "general", limit, lang=lang, timeout=min(7, timeout)))
+
+    # Son çare Wikipedia yedeği
+    if not merged:
+        _add(search_wikipedia(q, limit, timeout=min(8, timeout)))
+
+    return {
+        "ok": True,
+        "query": q,
+        "engine_mode": eng,
+        "engines_used": used_engines,
+        "count": len(merged[:limit]),
+        "results": merged[:limit],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2) GOOGLE NEWS GERÇEK LINK ÇÖZÜCÜ + TEMİZ MAKALE AYIKLAYICI
+# ---------------------------------------------------------------------------
+
+def decode_google_news_base64_url(gn_url: str) -> str:
+    """
+    Eski/düz base64 protobuf kodlu Google News RSS makale linklerinden (CBMi...)
+    doğrudan gerçek yayıncı URL'sini (https://...) ayıklar.
+    """
+    try:
+        parsed = urlparse(gn_url or "")
+        if "news.google.com" not in (parsed.hostname or "").lower():
+            return ""
+        parts = [p for p in parsed.path.split("/") if p]
+        token = ""
+        for idx, p in enumerate(parts):
+            if p in ("articles", "read") and idx + 1 < len(parts):
+                token = parts[idx + 1]
+                break
+        if not token:
+            return ""
+        pad = "=" * ((4 - len(token) % 4) % 4)
+        raw = base64.urlsafe_b64decode(token + pad)
+        # Protobuf içinde gömülü düz ASCII URL ara
+        m = re.search(rb"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]{8,}", raw)
+        if m:
+            cand = m.group(0).decode("ascii", errors="ignore").rstrip("\x00\x01\x02\x03")
+            if "news.google.com" not in cand.lower():
+                return cand
+    except Exception:
+        pass
+    return ""
+
+
+def resolve_google_news_url(
+    gn_url: str,
+    title: str = "",
+    source_domain: str = "",
+    timeout: int = 10,
+) -> str:
+    """
+    news.google.com/rss/articles/... aracı adresini gerçek haber sitesi URL'sine çevirir:
+      1) Base64 protobuf doğrudan çözümleme
+      2) Sayfa içindeki canonical / og:url / yönlendirme bağlantısı kontrolü
+      3) Başlık + yayıncı domain ile çoklu arama motoru (Bing RSS + DDG) üzerinden gerçek makaleyi bulma
+    """
+    # 1) Hızlı yerel base64 çözümleme
+    decoded = decode_google_news_base64_url(gn_url)
+    if decoded:
+        return decoded
+
+    # 2) Başlık verilmediyse Google News sayfasının <title> etiketinden başlığı çekmeyi dene
+    hint_title = (title or "").strip()
+    if not hint_title and gn_url:
+        try:
+            r = requests.get(gn_url, headers=DEFAULT_BROWSER_HEADERS, timeout=min(8, timeout), allow_redirects=True)
+            if r.url and "news.google.com" not in (urlparse(r.url).hostname or "").lower() and "consent.google" not in r.url.lower():
+                return r.url
+            if r.status_code == 200 and r.text:
+                # Bazen HTML içinde doğrudan gerçek link meta/a olarak geçer
+                m_can = re.search(r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\'](https?://[^"\']+)["\']', r.text, re.IGNORECASE)
+                if m_can and "news.google.com" not in m_can.group(1).lower():
+                    return html.unescape(m_can.group(1))
+                tm = re.search(r"<title[^>]*>(.*?)</title>", r.text, re.DOTALL | re.IGNORECASE)
+                if tm:
+                    t_clean = _clean_html_text(tm.group(1))
+                    if t_clean and t_clean.lower() not in ("google news", "google haberler"):
+                        hint_title = t_clean
+        except Exception:
+            pass
+
+    # 3) Başlık (+ varsa yayıncı domaini) ile çok-motorlu arama yaparak asıl haberi nokta atışı bul!
+    if hint_title:
+        # Google News başlıkları genelde "Haber Başlığı - Yayıncı Adı" biçimindedir
+        clean_t = re.sub(r"\s*[-|–—]\s*[^-|–—]{2,45}$", "", hint_title).strip() or hint_title
+        dom = ""
+        if source_domain:
+            dom = (urlparse(source_domain).hostname or source_domain).lower().removeprefix("www.")
+        q = f'"{clean_t[:95]}" site:{dom}' if dom else clean_t[:110]
+        sr = multi_engine_web_search(q, max_results=5, engine="auto", timeout=timeout)
+        for item in (sr.get("results") or []):
+            u = str(item.get("url") or "")
+            if u and "news.google.com" not in u.lower():
+                return u
+        # site: filtresi çok dar kaldıysa domain olmadan tekrar dene
+        if dom:
+            sr2 = multi_engine_web_search(clean_t[:110], max_results=5, engine="auto", timeout=timeout)
+            for item in (sr2.get("results") or []):
+                u = str(item.get("url") or "")
+                if u and "news.google.com" not in u.lower():
+                    return u
+
+    return ""
+
+
+def extract_clean_article(raw_html: str, url: str = "", max_chars: int = 12000) -> tuple:
+    """
+    HTML sayfasından reklam/menü kalabalığını eleyerek (title, clean_text) çıkarır:
+      1) JSON-LD `articleBody` (haber ve blog sitelerinin %80+'ında tam temiz metin bulunur!)
+      2) `<article>` veya `<main>` ana gövde bloğu
+      3) Genel HTML gövdesi + OpenGraph / meta description yedeği
+    """
+    raw = (raw_html or "")[:400000]
+    tm = re.search(r"<title[^>]*>(.*?)</title>", raw, flags=re.DOTALL | re.IGNORECASE)
+    title = _clean_html_text(tm.group(1)) if tm else url
+
+    # 1) JSON-LD articleBody denetimi
+    ld_texts = []
+    for m in re.finditer(
+        r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+        raw,
+        flags=re.DOTALL | re.IGNORECASE,
+    ):
+        try:
+            obj = json.loads(m.group(1).strip())
+            stack = obj if isinstance(obj, list) else [obj]
+            while stack:
+                cur = stack.pop()
+                if isinstance(cur, list):
+                    stack.extend(cur)
+                elif isinstance(cur, dict):
+                    if isinstance(cur.get("@graph"), list):
+                        stack.extend(cur["@graph"])
+                    body = cur.get("articleBody")
+                    if isinstance(body, str) and len(body.strip()) >= 180:
+                        ld_texts.append(html.unescape(body.strip()))
+                    if not title or title == url:
+                        hl = cur.get("headline")
+                        if isinstance(hl, str) and hl.strip():
+                            title = html.unescape(hl.strip())
+        except Exception:
+            continue
+
+    if ld_texts:
+        best_ld = max(ld_texts, key=len)
+        best_ld = re.sub(r"[ \t\r\f\v]+", " ", best_ld)
+        best_ld = re.sub(r"\n{3,}", "\n\n", best_ld).strip()
+        if len(best_ld) >= 220:
+            return title, best_ld[:max_chars]
+
+    # 2) <article> / <main> öncelikli temizleme
+    body_src = raw
+    m_art = re.search(r"<article\b[^>]*>(.*?)</article>", raw, flags=re.DOTALL | re.IGNORECASE)
+    if m_art and len(m_art.group(1)) >= 300:
+        body_src = m_art.group(1)
+    else:
+        m_main = re.search(r"<main\b[^>]*>(.*?)</main>", raw, flags=re.DOTALL | re.IGNORECASE)
+        if m_main and len(m_main.group(1)) >= 300:
+            body_src = m_main.group(1)
+
+    cleaned = re.sub(
+        r"<(script|style|noscript|svg|nav|footer|header|aside|form|button)[^>]*>.*?</\1>",
+        " ",
+        body_src,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    cleaned = re.sub(r"<!--.*?-->", " ", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"<(br|p|div|li|tr|h[1-6]|blockquote)[^>]*>", "\n", cleaned, flags=re.IGNORECASE)
+    cleaned = html.unescape(re.sub(r"<[^>]+>", " ", cleaned))
+    cleaned = re.sub(r"[ \t\r\f\v]+", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+    # Gövde çok kısa kaldıysa og:description / meta description ile destekle
+    if len(cleaned) < 160:
+        m_og = re.search(
+            r'<meta[^>]+(?:property=["\']og:description["\']|name=["\']description["\'])[^>]+content=["\']([^"\']+)["\']',
+            raw,
+            flags=re.IGNORECASE,
+        )
+        if m_og:
+            og_desc = html.unescape(m_og.group(1)).strip()
+            if og_desc and og_desc not in cleaned:
+                cleaned = f"{og_desc}\n\n{cleaned}".strip()
+
+    return title, cleaned[:max_chars]
+
+
+def parse_rss_feed_xml(xml_bytes: bytes, limit: int = 10, source_override: str = "") -> list:
+    """RSS/Atom XML içeriğini başlık, link, kaynak yayıncı (source_url), tarih ve özetle ayrıştırır."""
+    root = ET.fromstring(xml_bytes)
+    items = []
+    for el in root.iter():
+        tag = el.tag.split("}")[-1].lower()
+        if tag not in ("item", "entry"):
+            continue
+        title = ""
+        link = ""
+        pub = ""
+        desc = ""
+        src_name = source_override
+        src_url = ""
+        for ch in el:
+            ct = ch.tag.split("}")[-1].lower()
+            if ct == "title" and (ch.text or "").strip():
+                title = html.unescape(ch.text.strip())
+            elif ct == "link":
+                href = ch.attrib.get("href", "").strip()
+                link = href or (ch.text or "").strip()
+            elif ct in ("pubdate", "published", "updated") and (ch.text or "").strip():
+                pub = ch.text.strip()[:32]
+            elif ct in ("description", "summary") and (ch.text or "").strip():
+                desc = _clean_html_text(ch.text)[:260]
+            elif ct == "source":
+                if (ch.text or "").strip():
+                    src_name = html.unescape(ch.text.strip())
+                if ch.attrib.get("url"):
+                    src_url = ch.attrib["url"].strip()
+        if title:
+            # Google News eski düz base64 linkiyse anında gerçek linke çevir!
+            resolved = decode_google_news_base64_url(link) if "news.google.com" in link.lower() else ""
+            rec = {
+                "title": title,
+                "url": resolved or link,
+                "published": pub,
+                "summary": desc,
+            }
+            if src_name:
+                rec["source"] = src_name
+            if src_url:
+                rec["source_url"] = src_url
+            items.append(rec)
+        if len(items) >= limit:
+            break
+    return items
+
+
+# ---------------------------------------------------------------------------
+# 3) DİKEY UZMAN ARAMALARI (Forum / Görsel / Video / Kitap / Açık Torrent)
+# ---------------------------------------------------------------------------
+
+def search_forums(query: str, max_results: int = 10, lang: str = "tr", timeout: int = 10) -> dict:
+    """Reddit JSON, Hacker News Algolia, StackOverflow, GitHub Issues ve Linux/TR forumlarında arar."""
+    q = (query or "").strip()
+    if not q:
+        return {"ok": False, "category": "forums", "error": "Boş sorgu.", "results": []}
+    limit = max(1, min(15, int(max_results or 10)))
+    results = []
+    seen = set()
+
+    def _add(it: dict):
+        k = _normalize_url_key(it.get("url", ""))
+        if k and k not in seen:
+            seen.add(k)
+            results.append(it)
+
+    def _reddit():
+        out = []
+        try:
+            r = requests.get(
+                "https://www.reddit.com/search.json",
+                params={"q": q, "sort": "relevance", "limit": str(min(8, limit))},
+                headers=API_HEADERS,
+                timeout=timeout,
+            )
+            if r.status_code == 200:
+                children = ((r.json().get("data") or {}).get("children") or [])
+                for ch in children:
+                    d = ch.get("data") or {}
+                    title = str(d.get("title") or "").strip()
+                    perm = str(d.get("permalink") or "").strip()
+                    if not title or not perm:
+                        continue
+                    out.append({
+                        "title": f"[r/{d.get('subreddit', '')}] {title}",
+                        "url": f"https://www.reddit.com{perm}",
+                        "snippet": str(d.get("selftext") or "")[:240].replace("\n", " "),
+                        "score": int(d.get("score") or 0),
+                        "comments": int(d.get("num_comments") or 0),
+                        "engine": "reddit",
+                    })
+        except Exception:
+            pass
+        return out
+
+    def _hn():
+        out = []
+        try:
+            r = requests.get(
+                "https://hn.algolia.com/api/v1/search",
+                params={"query": q, "tags": "story", "hitsPerPage": str(min(6, limit))},
+                headers=API_HEADERS,
+                timeout=timeout,
+            )
+            if r.status_code == 200:
+                for h in (r.json().get("hits") or []):
+                    title = str(h.get("title") or "").strip()
+                    oid = str(h.get("objectID") or "").strip()
+                    url = str(h.get("url") or (f"https://news.ycombinator.com/item?id={oid}" if oid else "")).strip()
+                    if title and url:
+                        out.append({
+                            "title": f"[HN] {title}",
+                            "url": url,
+                            "discussion_url": f"https://news.ycombinator.com/item?id={oid}" if oid else url,
+                            "snippet": f"Points: {h.get('points') or 0} • Comments: {h.get('num_comments') or 0}",
+                            "score": int(h.get("points") or 0),
+                            "comments": int(h.get("num_comments") or 0),
+                            "engine": "hackernews",
+                        })
+        except Exception:
+            pass
+        return out
+
+    def _stackoverflow():
+        out = []
+        try:
+            r = requests.get(
+                "https://api.stackexchange.com/2.3/search/advanced",
+                params={"order": "desc", "sort": "relevance", "q": q, "site": "stackoverflow", "pagesize": str(min(6, limit))},
+                headers=API_HEADERS,
+                timeout=timeout,
+            )
+            if r.status_code == 200:
+                for it in (r.json().get("items") or []):
+                    title = html.unescape(str(it.get("title") or "").strip())
+                    link = str(it.get("link") or "").strip()
+                    if title and link:
+                        ans = int(it.get("answer_count") or 0)
+                        acc = "✓ Çözüldü" if it.get("is_answered") else ""
+                        out.append({
+                            "title": f"[StackOverflow] {title}",
+                            "url": link,
+                            "snippet": f"Skor: {it.get('score') or 0} • Yanıt: {ans} {acc}".strip(),
+                            "score": int(it.get("score") or 0),
+                            "comments": ans,
+                            "engine": "stackoverflow",
+                        })
+        except Exception:
+            pass
+        return out
+
+    def _web_forums():
+        fq = f"{q} (site:reddit.com OR site:technopat.net OR site:bbs.archlinux.org OR site:stackoverflow.com OR site:github.com)"
+        return search_bing_rss(fq, max_results=min(6, limit), lang=lang, timeout=timeout)
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [ex.submit(fn) for fn in (_reddit, _hn, _stackoverflow, _web_forums)]
+        for fut in futs:
+            try:
+                for item in fut.result(timeout=timeout + 2):
+                    _add(item)
+            except Exception:
+                pass
+
+    return {"ok": True, "category": "forums", "query": q, "count": len(results[:limit]), "results": results[:limit]}
+
+
+def search_images(query: str, max_results: int = 8, lang: str = "tr", timeout: int = 10) -> dict:
+    """Openverse, Wikimedia Commons ve SearXNG üzerinden görsel arar."""
+    q = (query or "").strip()
+    if not q:
+        return {"ok": False, "category": "images", "error": "Boş görsel sorgusu.", "results": []}
+    limit = max(1, min(12, int(max_results or 8)))
+    results = []
+    seen = set()
+
+    def _add(it: dict):
+        u = str(it.get("image_url") or it.get("url") or "").strip()
+        if u and u not in seen:
+            seen.add(u)
+            results.append(it)
+
+    def _openverse():
+        out = []
+        try:
+            r = requests.get(
+                "https://api.openverse.org/v1/images/",
+                params={"q": q, "page_size": str(min(8, limit))},
+                headers=API_HEADERS,
+                timeout=timeout,
+            )
+            if r.status_code == 200:
+                for it in (r.json().get("results") or []):
+                    img_u = str(it.get("url") or "").strip()
+                    if not img_u:
+                        continue
+                    out.append({
+                        "title": str(it.get("title") or q).strip(),
+                        "image_url": img_u,
+                        "thumbnail_url": str(it.get("thumbnail") or img_u),
+                        "url": str(it.get("foreign_landing_url") or img_u),
+                        "creator": str(it.get("creator") or ""),
+                        "license": str(it.get("license") or ""),
+                        "width": int(it.get("width") or 0),
+                        "height": int(it.get("height") or 0),
+                        "engine": "openverse",
+                    })
+        except Exception:
+            pass
+        return out
+
+    def _wikimedia():
+        out = []
+        try:
+            r = requests.get(
+                "https://commons.wikimedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "generator": "search",
+                    "gsrsearch": q,
+                    "gsrnamespace": "6",
+                    "gsrlimit": str(min(8, limit)),
+                    "prop": "imageinfo",
+                    "iiprop": "url|size|mime",
+                    "iiurlwidth": "480",
+                    "format": "json",
+                },
+                headers=API_HEADERS,
+                timeout=timeout,
+            )
+            if r.status_code == 200:
+                pages = ((r.json().get("query") or {}).get("pages") or {}).values()
+                for p in pages:
+                    infos = p.get("imageinfo") or []
+                    if not infos:
+                        continue
+                    ii = infos[0]
+                    mime = str(ii.get("mime") or "")
+                    if not mime.startswith("image/"):
+                        continue
+                    out.append({
+                        "title": str(p.get("title") or "").removeprefix("File:"),
+                        "image_url": str(ii.get("url") or ""),
+                        "thumbnail_url": str(ii.get("thumburl") or ii.get("url") or ""),
+                        "url": str(ii.get("descriptionurl") or ii.get("url") or ""),
+                        "width": int(ii.get("width") or 0),
+                        "height": int(ii.get("height") or 0),
+                        "engine": "wikimedia",
+                    })
+        except Exception:
+            pass
+        return out
+
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        futs = [
+            ex.submit(_openverse),
+            ex.submit(_wikimedia),
+            ex.submit(lambda: search_searxng(q, "images", min(6, limit), lang=lang, timeout=min(7, timeout))),
+        ]
+        for fut in futs:
+            try:
+                for it in fut.result(timeout=timeout + 2):
+                    _add(it)
+            except Exception:
+                pass
+
+    return {"ok": True, "category": "images", "query": q, "count": len(results[:limit]), "results": results[:limit]}
+
+
+def search_videos(query: str, max_results: int = 8, lang: str = "tr", timeout: int = 10) -> dict:
+    """SearXNG video + Bing/DDG YouTube video araması (dönen YouTube linkleri fetch_youtube_transcript ile özetlenebilir)."""
+    q = (query or "").strip()
+    if not q:
+        return {"ok": False, "category": "videos", "error": "Boş video sorgusu.", "results": []}
+    limit = max(1, min(12, int(max_results or 8)))
+    results = []
+    seen = set()
+
+    def _add(it: dict):
+        k = _normalize_url_key(it.get("url", ""))
+        if k and k not in seen:
+            seen.add(k)
+            results.append(it)
+
+    def _yt_bing():
+        items = search_bing_rss(f"{q} site:youtube.com/watch", max_results=limit, lang=lang, timeout=timeout)
+        out = []
+        for it in items:
+            u = it.get("url", "")
+            m = re.search(r"[?&]v=([A-Za-z0-9_-]{11})", u)
+            if m:
+                vid = m.group(1)
+                it["thumbnail_url"] = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+                it["video_id"] = vid
+            it["engine"] = "youtube-bing"
+            out.append(it)
+        return out
+
+    def _yt_ddg():
+        items = search_duckduckgo(f"{q} site:youtube.com/watch", max_results=limit, timeout=timeout)
+        for it in items:
+            m = re.search(r"[?&]v=([A-Za-z0-9_-]{11})", it.get("url", ""))
+            if m:
+                it["thumbnail_url"] = f"https://i.ytimg.com/vi/{m.group(1)}/hqdefault.jpg"
+                it["video_id"] = m.group(1)
+            it["engine"] = "youtube-ddg"
+        return items
+
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        futs = [
+            ex.submit(lambda: search_searxng(q, "videos", min(6, limit), lang=lang, timeout=min(7, timeout))),
+            ex.submit(_yt_bing),
+            ex.submit(_yt_ddg),
+        ]
+        for fut in futs:
+            try:
+                for it in fut.result(timeout=timeout + 2):
+                    _add(it)
+            except Exception:
+                pass
+
+    return {"ok": True, "category": "videos", "query": q, "count": len(results[:limit]), "results": results[:limit]}
+
+
+def search_books(query: str, max_results: int = 10, lang: str = "tr", timeout: int = 10) -> dict:
+    """Açık kitaplık ve akademik kaynaklar: Open Library, Project Gutenberg (Gutendex), Internet Archive Texts ve arXiv."""
+    q = (query or "").strip()
+    if not q:
+        return {"ok": False, "category": "books", "error": "Boş kitap sorgusu.", "results": []}
+    limit = max(1, min(15, int(max_results or 10)))
+    results = []
+    seen = set()
+
+    def _add(it: dict):
+        k = (str(it.get("title") or "").lower()[:60], str(it.get("engine") or ""))
+        u = _normalize_url_key(it.get("url", ""))
+        if u and u not in seen and k not in seen:
+            seen.add(u)
+            seen.add(k)
+            results.append(it)
+
+    def _openlibrary():
+        out = []
+        try:
+            r = requests.get(
+                "https://openlibrary.org/search.json",
+                params={"q": q, "limit": str(min(6, limit)), "fields": "key,title,author_name,first_publish_year,cover_i,ia,subject"},
+                headers=API_HEADERS,
+                timeout=timeout,
+            )
+            if r.status_code == 200:
+                for d in (r.json().get("docs") or []):
+                    title = str(d.get("title") or "").strip()
+                    key = str(d.get("key") or "").strip()
+                    if not title or not key:
+                        continue
+                    authors = ", ".join(str(a) for a in (d.get("author_name") or [])[:3])
+                    year = d.get("first_publish_year") or ""
+                    cov = f"https://covers.openlibrary.org/b/id/{d['cover_i']}-M.jpg" if d.get("cover_i") else ""
+                    ia_ids = d.get("ia") or []
+                    read_url = f"https://archive.org/details/{ia_ids[0]}" if ia_ids else f"https://openlibrary.org{key}"
+                    out.append({
+                        "title": title,
+                        "authors": authors,
+                        "year": str(year),
+                        "url": f"https://openlibrary.org{key}",
+                        "download_url": read_url,
+                        "thumbnail_url": cov,
+                        "snippet": f"Yazar: {authors or '—'} • Yıl: {year or '—'}",
+                        "engine": "openlibrary",
+                    })
+        except Exception:
+            pass
+        return out
+
+    def _gutenberg():
+        out = []
+        try:
+            r = requests.get(
+                "https://gutendex.com/books/",
+                params={"search": q},
+                headers=API_HEADERS,
+                timeout=timeout,
+            )
+            if r.status_code == 200:
+                for b in (r.json().get("results") or [])[: min(5, limit)]:
+                    title = str(b.get("title") or "").strip()
+                    bid = b.get("id")
+                    if not title or not bid:
+                        continue
+                    authors = ", ".join(str(a.get("name") or "") for a in (b.get("authors") or [])[:2])
+                    fmts = b.get("formats") or {}
+                    epub = fmts.get("application/epub+zip") or fmts.get("text/html") or fmts.get("text/plain; charset=utf-8") or ""
+                    out.append({
+                        "title": f"[Gutenberg] {title}",
+                        "authors": authors,
+                        "url": f"https://www.gutenberg.org/ebooks/{bid}",
+                        "download_url": epub,
+                        "thumbnail_url": str(fmts.get("image/jpeg") or ""),
+                        "snippet": f"Yazar: {authors or '—'} • İndirme: {b.get('download_count') or 0} • Ücretsiz Kamu Malı EPUB/TXT",
+                        "engine": "gutenberg",
+                    })
+        except Exception:
+            pass
+        return out
+
+    def _archive_books():
+        out = []
+        try:
+            r = requests.get(
+                "https://archive.org/advancedsearch.php",
+                params={
+                    "q": f"({q}) AND mediatype:texts",
+                    "fl[]": ["identifier", "title", "creator", "year", "downloads"],
+                    "rows": str(min(5, limit)),
+                    "output": "json",
+                },
+                headers=API_HEADERS,
+                timeout=timeout,
+            )
+            if r.status_code == 200:
+                docs = ((r.json().get("response") or {}).get("docs") or [])
+                for d in docs:
+                    ident = str(d.get("identifier") or "").strip()
+                    title = str(d.get("title") or ident).strip()
+                    if not ident:
+                        continue
+                    creator = d.get("creator") or ""
+                    if isinstance(creator, list):
+                        creator = ", ".join(str(x) for x in creator[:2])
+                    out.append({
+                        "title": f"[Archive.org] {title}",
+                        "authors": str(creator),
+                        "year": str(d.get("year") or ""),
+                        "url": f"https://archive.org/details/{ident}",
+                        "download_url": f"https://archive.org/download/{ident}",
+                        "torrent_url": f"https://archive.org/download/{ident}/{ident}_archive.torrent",
+                        "snippet": f"Yazar: {creator or '—'} • Yıl: {d.get('year') or '—'} • İndirme: {d.get('downloads') or 0}",
+                        "engine": "archive.org",
+                    })
+        except Exception:
+            pass
+        return out
+
+    def _arxiv():
+        out = []
+        try:
+            r = requests.get(
+                "https://export.arxiv.org/api/query",
+                params={"search_query": f"all:{q}", "start": "0", "max_results": str(min(4, limit))},
+                headers=API_HEADERS,
+                timeout=timeout,
+            )
+            if r.status_code == 200 and r.content:
+                root = ET.fromstring(r.content)
+                for entry in root.iter():
+                    if entry.tag.split("}")[-1].lower() != "entry":
+                        continue
+                    title, link, summary, pub = "", "", "", ""
+                    authors = []
+                    for ch in entry:
+                        ct = ch.tag.split("}")[-1].lower()
+                        if ct == "title" and ch.text:
+                            title = re.sub(r"\s+", " ", ch.text).strip()
+                        elif ct == "id" and ch.text:
+                            link = ch.text.strip()
+                        elif ct == "summary" and ch.text:
+                            summary = re.sub(r"\s+", " ", ch.text).strip()[:240]
+                        elif ct == "published" and ch.text:
+                            pub = ch.text.strip()[:10]
+                        elif ct == "author":
+                            for ac in ch:
+                                if ac.tag.split("}")[-1].lower() == "name" and ac.text:
+                                    authors.append(ac.text.strip())
+                    if title and link:
+                        pdf_u = link.replace("/abs/", "/pdf/") + ".pdf" if "/abs/" in link else link
+                        out.append({
+                            "title": f"[arXiv] {title}",
+                            "authors": ", ".join(authors[:3]),
+                            "year": pub[:4],
+                            "url": link,
+                            "download_url": pdf_u,
+                            "snippet": summary,
+                            "engine": "arxiv",
+                        })
+        except Exception:
+            pass
+        return out
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [ex.submit(fn) for fn in (_openlibrary, _gutenberg, _archive_books, _arxiv)]
+        for fut in futs:
+            try:
+                for it in fut.result(timeout=timeout + 2):
+                    _add(it)
+            except Exception:
+                pass
+
+    return {"ok": True, "category": "books", "query": q, "count": len(results[:limit]), "results": results[:limit]}
+
+
+def search_open_torrents(query: str, max_results: int = 10, lang: str = "tr", timeout: int = 10) -> dict:
+    """
+    Açık erişimli / yasal torrent ve magnet araması:
+      1) Kullanıcının Ayarlar'da tanımladığı kendi SearXNG sunucusunun `files` kategorisi (varsa 1. sırada!)
+      2) Internet Archive açık BitTorrent kataloğu (kitap, belgesel, ses, açık yazılım, veri seti .torrent dosyaları)
+      3) Academic Torrents (bilimsel veri setleri, açık yapay zeka modelleri & akademik makaleler)
+      4) FOSS / Linux dağıtım torrent araması (Bing RSS + SearXNG)
+    """
+    q = (query or "").strip()
+    if not q:
+        return {"ok": False, "category": "torrents", "error": "Boş torrent sorgusu.", "results": []}
+    limit = max(1, min(15, int(max_results or 10)))
+    results = []
+    seen = set()
+
+    def _add(it: dict):
+        k = _normalize_url_key(it.get("torrent_url") or it.get("magnet") or it.get("url") or "")
+        if k and k not in seen:
+            seen.add(k)
+            results.append(it)
+
+    def _searxng_files():
+        return search_searxng(q, categories="files", max_results=min(8, limit), lang=lang, timeout=min(7, timeout))
+
+    def _archive_torrents():
+        out = []
+        try:
+            r = requests.get(
+                "https://archive.org/advancedsearch.php",
+                params={
+                    "q": q,
+                    "fl[]": ["identifier", "title", "mediatype", "item_size", "downloads", "year"],
+                    "rows": str(min(6, limit)),
+                    "output": "json",
+                },
+                headers=API_HEADERS,
+                timeout=timeout,
+            )
+            if r.status_code == 200:
+                docs = ((r.json().get("response") or {}).get("docs") or [])
+                for d in docs:
+                    ident = str(d.get("identifier") or "").strip()
+                    if not ident:
+                        continue
+                    title = str(d.get("title") or ident).strip()
+                    mtype = str(d.get("mediatype") or "archive")
+                    sz_b = int(d.get("item_size") or 0)
+                    sz_str = f"{sz_b / (1024**3):.2f} GB" if sz_b >= 1024**3 else (f"{sz_b / (1024**2):.1f} MB" if sz_b > 0 else "—")
+                    t_url = f"https://archive.org/download/{ident}/{ident}_archive.torrent"
+                    out.append({
+                        "title": f"[Archive.org • {mtype}] {title}",
+                        "url": f"https://archive.org/details/{ident}",
+                        "torrent_url": t_url,
+                        "size": sz_str,
+                        "snippet": f"Tür: {mtype} • Boyut: {sz_str} • İndirme: {d.get('downloads') or 0} • Doğrudan .torrent mevcut",
+                        "engine": "archive.org-torrent",
+                    })
+        except Exception:
+            pass
+        return out
+
+    def _academic_torrents():
+        out = []
+        try:
+            r = requests.get(
+                "https://academictorrents.com/browse.php",
+                params={"search": q, "format": "json"},
+                headers=API_HEADERS,
+                timeout=timeout,
+            )
+            if r.status_code == 200 and r.text.strip().startswith(("{", "[")):
+                data = r.json()
+                rows = data if isinstance(data, list) else (data.get("results") or [])
+                for row in rows[: min(5, limit)]:
+                    if not isinstance(row, dict):
+                        continue
+                    name = str(row.get("name") or row.get("title") or "").strip()
+                    ih = str(row.get("infohash") or row.get("hash") or "").strip()
+                    if not name or not ih:
+                        continue
+                    mag = f"magnet:?xt=urn:btih:{ih}&dn={quote_plus(name)}"
+                    out.append({
+                        "title": f"[AcademicTorrents] {name}",
+                        "url": f"https://academictorrents.com/details/{ih}",
+                        "torrent_url": f"https://academictorrents.com/download/{ih}.torrent",
+                        "magnet": mag,
+                        "infohash": ih,
+                        "size": str(row.get("size") or ""),
+                        "seeders": row.get("seeders"),
+                        "engine": "academictorrents",
+                    })
+        except Exception:
+            pass
+        return out
+
+    def _foss_torrents():
+        items = search_bing_rss(
+            f"{q} (site:fosstorrents.com OR site:linuxtracker.org OR site:academictorrents.com)",
+            max_results=min(5, limit),
+            lang=lang,
+            timeout=timeout,
+        )
+        for it in items:
+            it["engine"] = "foss-torrents"
+        return items
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [ex.submit(fn) for fn in (_searxng_files, _archive_torrents, _academic_torrents, _foss_torrents)]
+        for fut in futs:
+            try:
+                for it in fut.result(timeout=timeout + 2):
+                    _add(it)
+            except Exception:
+                pass
+
+    return {"ok": True, "category": "torrents", "query": q, "count": len(results[:limit]), "results": results[:limit]}
+
+
+def search_internet_vertical(
+    query: str,
+    category: str = "web",
+    max_results: int = 8,
+    lang: str = "tr",
+    engine: str = "auto",
+    timeout: int = 10,
+) -> dict:
+    """Tek noktadan dikey internet araması (web / forums / images / videos / books / torrents)."""
+    cat = (category or "web").strip().lower()
+    if cat in ("forum", "forums", "reddit", "community", "discussion"):
+        return search_forums(query, max_results=max_results, lang=lang, timeout=timeout)
+    if cat in ("image", "images", "photo", "photos", "resim", "görsel"):
+        return search_images(query, max_results=max_results, lang=lang, timeout=timeout)
+    if cat in ("video", "videos", "youtube"):
+        return search_videos(query, max_results=max_results, lang=lang, timeout=timeout)
+    if cat in ("book", "books", "kitap", "paper", "papers", "academic", "arxiv"):
+        return search_books(query, max_results=max_results, lang=lang, timeout=timeout)
+    if cat in ("torrent", "torrents", "magnet", "files"):
+        return search_open_torrents(query, max_results=max_results, lang=lang, timeout=timeout)
+    return multi_engine_web_search(query, max_results=max_results, engine=engine, lang=lang, timeout=timeout)

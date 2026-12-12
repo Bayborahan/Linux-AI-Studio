@@ -514,8 +514,10 @@ class PhotoControlsMixin:
                         model_folder=cm.get("model_folder", ""), is_single_root_file=True
                     ))
                     seen.add(cm["path"])
+        vid_dir = self.config.get("paths", {}).get("video", "")
+        cross_pool = ModelScanner.scan_media_bundles(vid_dir, category="video") if (vid_dir and os.path.isdir(vid_dir)) else []
         last_p = self.model_store.get_last_selected("photo")
-        self.model_drawer.set_bundles(bundles, preferred_path=last_p)
+        self.model_drawer.set_bundles(bundles, preferred_path=last_p, extra_pool_bundles=cross_pool)
         self._update_model_pill()
         self._refresh_ref_capability_ui()
 

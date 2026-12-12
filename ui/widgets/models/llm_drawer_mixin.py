@@ -1019,7 +1019,13 @@ class LLMDrawerMixin:
         total_layers = self.ngl_spin.maximum()
         cands = [c for c in (cap_ctx, 131072, 65536, 32768, 16384, 8192, 4096) if 512 <= c <= cap_ctx]
         ctx_candidates = list(dict.fromkeys(cands)) or [min(4096, cap_ctx)]
-        kv_plans = [("f16", "f16"), ("q8_0", "q8_0"), ("q8_0", "q4_0")]
+        arch_blob = f"{self.model_info.get('arch', '')} {self.model_info.get('name', '')}".lower()
+        is_hybrid_kv = bool(
+            int(self.model_info.get("linear_attn_layers") or 0) > 0
+            or any(t in arch_blob for t in ("qwen35", "qwen3.5", "qwen38", "qwen3.8", "qwen3next", "deltanet", "mamba", "lfm2"))
+        )
+        # V-cache q4_0 Vulkan'da Flash Attention'ı bozup tekrar döngüsü ('/////') ürettiği için asla otomatik seçilmez.
+        kv_plans = [("f16", "f16")] if is_hybrid_kv else [("f16", "f16"), ("q8_0", "q8_0")]
 
         best_choice = None  # (fit_ngl, cand_ctx, ck, cv)
         for ck, cv in kv_plans:

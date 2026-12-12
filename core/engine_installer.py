@@ -333,11 +333,11 @@ def _extract_archive(archive_path: Path, out_dir: Path):
 
 def _is_linux_x64_archive(name: str) -> bool:
     n = name.lower()
-    if any(bad in n for bad in ("win", "macos", "osx", "darwin", "android", "arm64", "aarch64", "s390x", "ppc64", "sha256", "sig", "xcframework", "cudart")):
+    if any(bad in n for bad in ("win", "macos", "osx", "darwin", "android", "arm64", "aarch64", "armv", "s390x", "ppc64", "sha256", "sig", "xcframework", "cudart")):
         return False
     if not any(ok in n for ok in ("ubuntu", "linux", "debian")):
         return False
-    if not any(arch in n for arch in ("x64", "x86_64", "amd64")):
+    if not (any(arch in n for arch in ("x64", "x86_64", "amd64")) or any(b in n for b in ("vulkan", "cuda", "avx", "ubuntu"))):
         return False
     return n.endswith((".tar.gz", ".tgz", ".zip", ".tar.xz"))
 
@@ -574,33 +574,59 @@ def _write_mula_wrapper(backend_dir: Path):
         w.chmod(w.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-def _install_sd_to_base(base_dir: Path, ver_key: str, backends=ALL_BACKENDS, reuse_from: Path = None, log_cb=print):
+def _copy_or_link_sd_backend(src_b: Path, dst_b: Path) -> int:
+    dst_b.mkdir(parents=True, exist_ok=True)
+    for old in dst_b.iterdir():
+        if old.is_file() or old.is_symlink():
+            old.unlink()
+    cnt = 0
+    for item in src_b.iterdir():
+        dst_item = dst_b / item.name
+        if item.is_symlink():
+            os.symlink(os.readlink(item), dst_item)
+        elif item.is_file():
+            try:
+                os.link(item, dst_item)
+            except OSError:
+                shutil.copy2(item, dst_item)
+        cnt += 1
+    return cnt
+
+
+def _compile_sd_cpp_backend(backend: str, target_dir: Path, ver_key: str, log_cb) -> int:
+    """leejet/stable-diffusion.cpp kaynağını istenen backend (vulkan / cuda / cpu) için yerel CMake ile derler."""
+    with tempfile.TemporaryDirectory(prefix=f"sd_{backend}_native_") as btmp:
+        ssrc, sbld = Path(btmp) / "src", Path(btmp) / "build"
+        log_cb(f">>> [{ver_key} / {backend.upper()}] stable-diffusion.cpp kaynaktan derleniyor (CMake)...")
+        subprocess.run(
+            ["git", "clone", "--depth", "1", "--recursive", "https://github.com/leejet/stable-diffusion.cpp.git", str(ssrc)],
+            check=True,
+        )
+        sflags = ["-DCMAKE_BUILD_TYPE=Release"]
+        if backend == "vulkan":
+            sflags.append("-DSD_VULKAN=ON")
+        elif backend == "cuda":
+            sflags.append("-DSD_CUDA=ON")
+        else:
+            sflags.append("-DGGML_NATIVE=ON")
+        subprocess.run(["cmake", "-S", str(ssrc), "-B", str(sbld), *sflags], check=True)
+        subprocess.run(["cmake", "--build", str(sbld), "--config", "Release", "-j", str(os.cpu_count() or 4)], check=True)
+        return _flatten_binaries(sbld, target_dir, ("sd-cli", "sd-server", "sd"))
+
+
+def _install_sd_to_base(base_dir: Path, ver_key: str, backends=ALL_BACKENDS, reuse_from: Path = None, fallback_reuse_from: Path = None, log_cb=print):
     """stable-diffusion.cpp motorlarını hedef klasöre (Photo veya Video/sd_video) kurar."""
     installed_list = []
     chosen_tag = load_saved_versions().get("sd_cpp", {}).get("version") if reuse_from else None
     missing_backends = []
 
-    # Eğer engines/Photo altında zaten kurulu ise hardlink/kopyala ile anında çoğalt (0 saniye, 0 ekstra indirme)
+    # Eğer engines/Photo altında zaten kurulu ve güncel ise hardlink/kopyala ile anında çoğalt (0 saniye, 0 ekstra indirme)
     if reuse_from and reuse_from.is_dir():
         for b in backends:
             src_b = reuse_from / b
             dst_b = base_dir / b
             if src_b.is_dir() and any((src_b / n).is_file() for n in ("sd-cli", "sd")):
-                dst_b.mkdir(parents=True, exist_ok=True)
-                for old in dst_b.iterdir():
-                    if old.is_file() or old.is_symlink():
-                        old.unlink()
-                cnt = 0
-                for item in src_b.iterdir():
-                    dst_item = dst_b / item.name
-                    if item.is_symlink():
-                        os.symlink(os.readlink(item), dst_item)
-                    elif item.is_file():
-                        try:
-                            os.link(item, dst_item)
-                        except OSError:
-                            shutil.copy2(item, dst_item)
-                    cnt += 1
+                cnt = _copy_or_link_sd_backend(src_b, dst_b)
                 log_cb(i18n.tr("logs.installer.sd_reused", key=ver_key, backend=b.upper(), count=cnt, dst=dst_b))
                 installed_list.append(b)
             else:
@@ -618,56 +644,50 @@ def _install_sd_to_base(base_dir: Path, ver_key: str, backends=ALL_BACKENDS, reu
                 found_assets["cuda"] = unsloth_assets["cuda"]
         for b in missing_backends:
             target_dir = base_dir / b
+            done_b = False
             if b in found_assets:
                 tag, name, url = found_assets[b]
                 chosen_tag = chosen_tag or tag
                 log_cb(f">>> [{ver_key} / {b.upper()}] {tag} -> {name}")
-                with tempfile.TemporaryDirectory(prefix=f"sd_{b}_") as tmp:
-                    arch = Path(tmp) / name
-                    _download_file(url, arch, log_cb)
-                    ext_dir = Path(tmp) / "ext"
-                    ext_dir.mkdir()
-                    _extract_archive(arch, ext_dir)
-                    count = _flatten_binaries(ext_dir, target_dir, ("sd-cli", "sd-server", "sd"))
-                    abi_ok, abi_msg = _check_dir_abi_compatible(target_dir, ("sd-cli", "sd"))
-                    if abi_ok:
-                        log_cb(i18n.tr("logs.installer.installed_files", key=ver_key, backend=b.upper(), count=count, dst=target_dir))
-                        installed_list.append(b)
-                    else:
-                        log_cb(i18n.tr("logs.installer.abi_mismatch_compile", key=ver_key, backend=b.upper(), msg=abi_msg))
-                        ok_b, rsn = _can_compile_backend(b)
-                        if ok_b:
-                            with tempfile.TemporaryDirectory(prefix=f"sd_{b}_native_") as btmp:
-                                ssrc, sbld = Path(btmp) / "src", Path(btmp) / "build"
-                                subprocess.run(["git", "clone", "--depth", "1", "--recursive", "https://github.com/leejet/stable-diffusion.cpp.git", str(ssrc)], check=True)
-                                sflags = ["-DCMAKE_BUILD_TYPE=Release"]
-                                if b == "vulkan":
-                                    sflags.append("-DSD_VULKAN=ON")
-                                elif b == "cuda":
-                                    sflags.append("-DSD_CUDA=ON")
-                                subprocess.run(["cmake", "-S", str(ssrc), "-B", str(sbld), *sflags], check=True)
-                                subprocess.run(["cmake", "--build", str(sbld), "--config", "Release", "-j", str(os.cpu_count() or 4)], check=True)
-                                cnt2 = _flatten_binaries(sbld, target_dir, ("sd-cli", "sd-server", "sd"))
-                                log_cb(i18n.tr("logs.installer.compiled_files", key=ver_key, backend=b.upper(), count=cnt2, dst=target_dir))
-                                installed_list.append(b)
+                try:
+                    with tempfile.TemporaryDirectory(prefix=f"sd_{b}_") as tmp:
+                        arch = Path(tmp) / name
+                        _download_file(url, arch, log_cb)
+                        ext_dir = Path(tmp) / "ext"
+                        ext_dir.mkdir()
+                        _extract_archive(arch, ext_dir)
+                        count = _flatten_binaries(ext_dir, target_dir, ("sd-cli", "sd-server", "sd"))
+                        abi_ok, abi_msg = _check_dir_abi_compatible(target_dir, ("sd-cli", "sd"))
+                        if abi_ok:
+                            log_cb(i18n.tr("logs.installer.installed_files", key=ver_key, backend=b.upper(), count=count, dst=target_dir))
+                            installed_list.append(b)
+                            done_b = True
                         else:
-                            log_cb(i18n.tr("logs.installer.compile_skipped", reason=rsn))
-            else:
+                            log_cb(i18n.tr("logs.installer.abi_mismatch_compile", key=ver_key, backend=b.upper(), msg=abi_msg))
+                except Exception as dl_err:
+                    log_cb(f"[!] [{ver_key} / {b.upper()}] Hazır paket indirilemedi: {dl_err}")
+
+            if not done_b:
                 ok_build, reason = _can_compile_backend(b)
-                if ok_build and b == "cuda":
-                    log_cb(i18n.tr("logs.installer.compiling_tmp", key=ver_key, backend=b.upper()))
-                    with tempfile.TemporaryDirectory(prefix=f"sd_{b}_build_") as tmp:
-                        src = Path(tmp) / "src"
-                        bld = Path(tmp) / "build"
-                        subprocess.run(["git", "clone", "--depth", "1", "--recursive", "https://github.com/leejet/stable-diffusion.cpp.git", str(src)], check=True)
-                        flags = ["-DCMAKE_BUILD_TYPE=Release", "-DSD_CUDA=ON"]
-                        subprocess.run(["cmake", "-S", str(src), "-B", str(bld), *flags], check=True)
-                        subprocess.run(["cmake", "--build", str(bld), "--config", "Release", "-j", str(os.cpu_count() or 4)], check=True)
-                        count = _flatten_binaries(bld, target_dir, ("sd-cli", "sd-server", "sd"))
-                        log_cb(i18n.tr("logs.installer.compiled_tmp_cleaned", key=ver_key, backend=b.upper(), count=count))
-                        installed_list.append(b)
+                if ok_build:
+                    try:
+                        cnt2 = _compile_sd_cpp_backend(b, target_dir, ver_key, log_cb)
+                        if cnt2 > 0:
+                            log_cb(i18n.tr("logs.installer.compiled_files", key=ver_key, backend=b.upper(), count=cnt2, dst=target_dir))
+                            installed_list.append(b)
+                            done_b = True
+                    except Exception as cmp_err:
+                        log_cb(f"[!] [{ver_key} / {b.upper()}] Kaynak derleme başarısız: {cmp_err}")
                 else:
                     log_cb(i18n.tr("logs.installer.backend_skipped", key=ver_key, backend=b.upper(), reason=reason))
+
+            # Son çare yedeği: Photo altında zaten çalışan sd-cli varsa Video/sd_video için paylaş!
+            if not done_b and fallback_reuse_from and fallback_reuse_from.is_dir():
+                src_b = fallback_reuse_from / b
+                if src_b.is_dir() and any((src_b / n).is_file() for n in ("sd-cli", "sd")):
+                    cnt_fb = _copy_or_link_sd_backend(src_b, target_dir)
+                    log_cb(i18n.tr("logs.installer.sd_reused", key=ver_key, backend=b.upper(), count=cnt_fb, dst=target_dir))
+                    installed_list.append(b)
 
     if installed_list:
         save_engine_version(ver_key, chosen_tag or "installed", {"backends": installed_list})
@@ -910,16 +930,36 @@ def install_engine(eng_id: str, log_cb=print, backends=ALL_BACKENDS):
         if kind == "llama_release":
             return install_llama_cpp(log_cb=log_cb, backends=backends)
         elif kind == "sd_release":
-            return _install_sd_to_base(ENGINES_ROOT / "Photo", "sd_cpp", backends=backends, log_cb=log_cb)
+            ok_sd, msg_sd = _install_sd_to_base(ENGINES_ROOT / "Photo", "sd_cpp", backends=backends, log_cb=log_cb)
+            if ok_sd and (ENGINES_ROOT / "Video" / "sd_video").is_dir():
+                _install_sd_to_base(
+                    ENGINES_ROOT / "Video" / "sd_video",
+                    "video_sd",
+                    backends=backends,
+                    reuse_from=ENGINES_ROOT / "Photo",
+                    log_cb=log_cb,
+                )
+            return ok_sd, msg_sd
         elif kind == "video_sd_release":
+            photo_dir = ENGINES_ROOT / "Photo"
+            photo_has_sd = photo_dir.is_dir() and any(
+                (photo_dir / b / n).is_file() for b in backends for n in ("sd-cli", "sd")
+            )
             photo_ver = get_raw_installed_version("sd_cpp")
             latest_sd = fetch_latest_remote_version("leejet/stable-diffusion.cpp", eng_id="sd_cpp")
-            can_reuse = bool(photo_ver and latest_sd not in ("Erişilemedi", "Unreachable", "") and photo_ver == latest_sd)
+            can_reuse = bool(
+                photo_has_sd
+                and (
+                    (photo_ver and latest_sd not in ("Erişilemedi", "Unreachable", "") and photo_ver == latest_sd)
+                    or latest_sd in ("Erişilemedi", "Unreachable", "")
+                )
+            )
             return _install_sd_to_base(
                 ENGINES_ROOT / "Video" / "sd_video",
                 "video_sd",
                 backends=backends,
-                reuse_from=(ENGINES_ROOT / "Photo" if can_reuse else None),
+                reuse_from=(photo_dir if can_reuse else None),
+                fallback_reuse_from=(photo_dir if photo_has_sd else None),
                 log_cb=log_cb
             )
         elif kind == "video_ltx_cmake":

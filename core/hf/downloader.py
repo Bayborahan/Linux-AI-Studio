@@ -1,11 +1,12 @@
 import os
+import re
 import json
 import time
 import socket
 import threading
 import concurrent.futures
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin, parse_qs, quote
 import requests
 from requests.adapters import HTTPAdapter
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
@@ -33,6 +34,72 @@ def _headers_for_url(url: str, base_headers: dict) -> dict:
         h.pop("Authorization", None)
         h.pop("authorization", None)
     return h
+
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+_BINARY_MODEL_EXTS = (".gguf", ".safetensors", ".cmf", ".onnx", ".onnx_data", ".pt", ".pth", ".bin")
+
+
+def _extract_sha256_etag(resp_headers) -> str:
+    """Hugging Face yanıt başlıklarından (X-Linked-Etag / ETag) 64 karakterlik SHA256 değerini ayıklar."""
+    if not resp_headers:
+        return ""
+    for key in ("X-Linked-Etag", "x-linked-etag", "ETag", "etag"):
+        val = resp_headers.get(key)
+        if not val:
+            continue
+        s = str(val).strip()
+        if s.startswith("W/") or s.startswith("w/"):
+            s = s[2:].strip()
+        s = s.strip('"').strip("'").lower()
+        if _HEX64_RE.match(s):
+            return s
+    return ""
+
+
+def _parse_content_range(cr_header: str):
+    """'bytes start-end/total' başlığını (start, end, total_or_0) demetine çevirir."""
+    m = _CONTENT_RANGE_RE.match((cr_header or "").strip())
+    if not m:
+        return None
+    s = int(m.group(1))
+    e = int(m.group(2))
+    t = 0 if m.group(3) == "*" else int(m.group(3))
+    return s, e, t
+
+
+def _is_error_content_type(content_type: str, filename: str) -> bool:
+    """İkili model indirirken sunucunun yanlışlıkla HTML/JSON/XML hata sayfası döndürdüğünü yakalar."""
+    if not content_type:
+        return False
+    low_fn = (filename or "").lower()
+    if not low_fn.endswith(_BINARY_MODEL_EXTS):
+        return False
+    ct = content_type.split(";", 1)[0].strip().lower()
+    return ct in ("text/html", "text/plain", "application/xhtml+xml", "application/json", "application/xml", "text/xml")
+
+
+def _estimate_signed_url_ttl(url: str, default_ttl: float = 240.0) -> float:
+    """İmzalı CDN URL'sinin (Expires / X-Amz-Expires) süresini okuyup dolmadan 60 sn önce tazeleme süresi verir."""
+    try:
+        qs = parse_qs(urlparse(url).query)
+        now = time.time()
+        for k in ("Expires", "expires", "se"):
+            if k in qs and qs[k]:
+                val = qs[k][0]
+                if val.isdigit():
+                    rem = float(int(val)) - now
+                    if 30.0 < rem < 86400.0:
+                        return max(30.0, min(default_ttl, rem - 60.0))
+        for k in ("X-Amz-Expires", "x-amz-expires"):
+            if k in qs and qs[k] and qs[k][0].isdigit():
+                exp_s = float(int(qs[k][0]))
+                if exp_s > 60.0:
+                    return max(30.0, min(default_ttl, exp_s - 60.0))
+    except Exception:
+        pass
+    return default_ttl
 
 
 def _force_abort_response(resp) -> None:
@@ -97,6 +164,8 @@ class _MultiSegmentDownloadWorker(QThread):
         self._net_lock = threading.Lock()
         self._active_resps = set()
         self._active_sessions = set()
+        self._last_probe_sha = ""
+        self._last_probe_size = 0
 
     def _register_resp(self, resp):
         with self._net_lock:
@@ -234,7 +303,9 @@ class _MultiSegmentDownloadWorker(QThread):
                         self.finished_task.emit(self.task["task_id"], False, msg_d)
                         return
 
-                dl_url = part.get("url") or f"{HF_BASE}/{repo_id}/resolve/main/{rpath}"
+                dl_url = part.get("url") or f"{HF_BASE}/{repo_id}/resolve/main/{quote(rpath, safe='/')}"
+                self._last_probe_sha = ""
+                self._last_probe_size = 0
                 ok, real_sz, reason = self._download_single_file(
                     dl_url, final_path, part_path, meta_path, headers,
                     done_prev_parts, total_all, part_note, rpath
@@ -245,7 +316,7 @@ class _MultiSegmentDownloadWorker(QThread):
                     self.finished_task.emit(self.task["task_id"], False, reason)
                     return
 
-                # İndirme sonrası GGUF/SafeTensors başlık + HF LFS SHA256 bütünlük doğrulaması
+                # İndirme sonrası GGUF/SafeTensors başlık + canlı X-Linked-Etag / HF LFS SHA256 bütünlük doğrulaması
                 self._emit_prog(
                     done_prev_parts + real_sz,
                     max(total_all, done_prev_parts + real_sz),
@@ -254,12 +325,40 @@ class _MultiSegmentDownloadWorker(QThread):
                     "verifying",
                     part_note,
                 )
+                live_sha = (self._last_probe_sha or "").strip().lower()
+                # Canlı X-Linked-Etag varsa (güncel revizyonun gerçek SHA256'sı) öncelikli kullan; yoksa tree/main LFS oid'ini kullan
+                effective_sha = live_sha if _HEX64_RE.match(live_sha) else expected_sha
+                effective_sz = real_sz if (live_sha and live_sha != expected_sha and real_sz > 0) else (expected_sz if expected_sz > 0 else real_sz)
+
                 ok_v, v_code, v_detail = verify_downloaded_file_integrity(
                     final_path,
-                    expected_sha256=expected_sha,
-                    expected_size=expected_sz if expected_sz > 0 else real_sz,
+                    expected_sha256=effective_sha,
+                    expected_size=effective_sz,
                 )
+                # Eğer SHA256 uyuşmazlığı çıktıysa (örn. indirme sırasında eski tree/main önbelleği veya repo güncellemesi),
+                # multi-GB dosyayı silmeden ÖNCE Hugging Face'ten taze canlı X-Linked-Etag'i bir kez daha doğrula!
+                if not ok_v and v_code == "sha256_mismatch":
+                    fresh_sha = self._fetch_live_sha256(dl_url, headers)
+                    alt_candidates = [s for s in (fresh_sha, expected_sha, live_sha) if _HEX64_RE.match(s) and s != effective_sha]
+                    for alt_sha in alt_candidates:
+                        ok_alt, _vc_alt, vd_alt = verify_downloaded_file_integrity(
+                            final_path,
+                            expected_sha256=alt_sha,
+                            expected_size=real_sz if real_sz > 0 else effective_sz,
+                        )
+                        if ok_alt:
+                            logger.info(
+                                "HF canlı ETag doğrulaması başarılı (%s): eski meta=%s, canlı=%s",
+                                fname, effective_sha[:12], alt_sha[:12],
+                            )
+                            ok_v, v_code, v_detail = ok_alt, _vc_alt, vd_alt
+                            break
+
                 if not ok_v:
+                    logger.warning(
+                        "HF dosya bütünlük doğrulaması başarısız (%s, kod=%s): %s",
+                        fname, v_code, v_detail,
+                    )
                     try:
                         final_path.unlink(missing_ok=True)
                     except OSError:
@@ -372,17 +471,57 @@ class _MultiSegmentDownloadWorker(QThread):
         except Exception:
             pass
 
-    def _probe_url(self, orig_url: str, headers: dict) -> tuple:
-        """(ok, real_url, file_size, supports_range, err_msg)"""
+    def _fetch_live_sha256(self, orig_url: str, headers: dict) -> str:
+        """Hugging Face'ten yalnızca tek bir HEAD isteğiyle güncel X-Linked-Etag (SHA256) değerini alır."""
+        sess = self._make_session(1)
+        r = None
+        try:
+            h = _headers_for_url(orig_url, headers)
+            h["Accept-Encoding"] = "identity"
+            r = sess.head(orig_url, headers=h, allow_redirects=False, timeout=(self.CONNECT_TIMEOUT, 12))
+            self._register_resp(r)
+            sha = _extract_sha256_etag(r.headers)
+            if sha:
+                return sha
+            # Bazı sunucular HEAD'de ETag vermeyebilir; yönlendirme yoksa GET 0-0 dene
+            if r.status_code in (301, 302, 303, 307, 308):
+                loc = r.headers.get("Location") or ""
+                if loc:
+                    next_u = urljoin(orig_url, loc)
+                    r2 = sess.head(next_u, headers=_headers_for_url(next_u, headers), allow_redirects=True, timeout=(self.CONNECT_TIMEOUT, 12))
+                    try:
+                        return _extract_sha256_etag(r2.headers)
+                    finally:
+                        try:
+                            r2.close()
+                        except Exception:
+                            pass
+            return ""
+        except Exception:
+            return ""
+        finally:
+            if r is not None:
+                self._unregister_resp(r)
+                try:
+                    r.close()
+                except Exception:
+                    pass
+            self._close_session(sess)
+
+    def _probe_url(self, orig_url: str, headers: dict, filename: str = "") -> tuple:
+        """(ok, real_url, file_size, supports_range, err_msg) — ayrıca canlı X-Linked-Etag SHA256 değerini yakalar."""
         sess = self._make_session(2)
         probe_headers = _headers_for_url(orig_url, headers)
         probe_headers["Range"] = "bytes=0-0"
+        probe_headers["Accept-Encoding"] = "identity"
         real_url = orig_url
         file_size = 0
         supports_range = False
+        live_sha = ""
         r = None
         try:
-            r = sess.get(orig_url, headers=probe_headers, stream=True, allow_redirects=True, timeout=(self.CONNECT_TIMEOUT, 15))
+            # 1. Adım: allow_redirects=False ile HF'nin kendi 302 yanıtındaki X-Linked-Etag / X-Linked-Size başlıklarını yakala
+            r = sess.get(orig_url, headers=probe_headers, stream=True, allow_redirects=False, timeout=(self.CONNECT_TIMEOUT, 15))
             self._register_resp(r)
             if r.status_code == 401:
                 has_auth = "Authorization" in probe_headers
@@ -400,18 +539,63 @@ class _MultiSegmentDownloadWorker(QThread):
                         "HTTP 403: Token geçerli ancak bu kapılı (gated) modelin lisansını Hugging Face sayfasında onaylamanız veya Fine-grained token'da 'Read access to public gated repos' iznini açmanız gerekiyor.",
                     )
                 return False, orig_url, 0, False, i18n.tr("logs.hf.gated_err")
+
+            live_sha = _extract_sha256_etag(r.headers)
+            try:
+                linked_sz = int(r.headers.get("X-Linked-Size") or 0)
+            except Exception:
+                linked_sz = 0
+
+            # 2. Adım: Yönlendirme varsa (imzalı CDN / XetHub CAS-Bridge), Authorization'ı güvenli biçimde çıkararak hedefi yokla
+            if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("Location"):
+                next_url = urljoin(orig_url, r.headers["Location"])
+                self._unregister_resp(r)
+                try:
+                    r.close()
+                except Exception:
+                    pass
+                r = None
+
+                cdn_headers = _headers_for_url(next_url, headers)
+                cdn_headers["Range"] = "bytes=0-0"
+                cdn_headers["Accept-Encoding"] = "identity"
+                r = sess.get(next_url, headers=cdn_headers, stream=True, allow_redirects=True, timeout=(self.CONNECT_TIMEOUT, 15))
+                self._register_resp(r)
+                if not live_sha:
+                    for hist in (r.history or []):
+                        live_sha = _extract_sha256_etag(hist.headers)
+                        if live_sha:
+                            break
+                if not live_sha:
+                    live_sha = _extract_sha256_etag(r.headers)
+
+            if r.status_code in (401, 403):
+                return False, orig_url, 0, False, i18n.tr(
+                    "logs.hf.gated_license_err",
+                    "HTTP 403: Token geçerli ancak bu kapılı (gated) modelin lisansını Hugging Face sayfasında onaylamanız veya Fine-grained token'da 'Read access to public gated repos' iznini açmanız gerekiyor.",
+                )
             r.raise_for_status()
+            if _is_error_content_type(r.headers.get("Content-Type", ""), filename):
+                return False, orig_url, 0, False, i18n.tr(
+                    "logs.hf.gated_license_err",
+                    "Sunucu ikili model dosyası yerine hata/yetkilendirme sayfası döndürdü (Content-Type: HTML/JSON). Token ve model lisans onayını kontrol edin.",
+                )
+
             real_url = r.url
             if r.status_code == 206:
                 supports_range = True
-                cr = r.headers.get("Content-Range", "")
-                if "/" in cr:
-                    try:
-                        file_size = int(cr.split("/", 1)[1])
-                    except Exception:
-                        pass
+                parsed_cr = _parse_content_range(r.headers.get("Content-Range", ""))
+                if parsed_cr and parsed_cr[2] > 0:
+                    file_size = parsed_cr[2]
+            if file_size <= 0 and linked_sz > 0:
+                file_size = linked_sz
             if file_size <= 0:
                 file_size = int(r.headers.get("Content-Length", "0") or 0)
+
+            if live_sha:
+                self._last_probe_sha = live_sha
+            if file_size > 0:
+                self._last_probe_size = file_size
             return True, real_url, file_size, supports_range, ""
         finally:
             if r is not None:
@@ -445,9 +629,11 @@ class _MultiSegmentDownloadWorker(QThread):
             real_url = cached["real_url"]
             file_size = int(cached["file_size"])
             supports_range = bool(cached.get("supports_range", False))
+            if cached.get("live_sha"):
+                self._last_probe_sha = str(cached["live_sha"])
             used_cache = True
         else:
-            ok_p, real_url, file_size, supports_range, err_p = self._probe_url(url, headers)
+            ok_p, real_url, file_size, supports_range, err_p = self._probe_url(url, headers, filename=final_path.name)
             if self._cancel_flag:
                 return False, 0, "cancelled"
             if self._pause_flag:
@@ -460,6 +646,7 @@ class _MultiSegmentDownloadWorker(QThread):
                     "real_url": real_url,
                     "file_size": file_size,
                     "supports_range": supports_range,
+                    "live_sha": self._last_probe_sha,
                     "ts": time.time(),
                 }
                 self.task["_probe_cache"] = probe_cache
@@ -473,76 +660,109 @@ class _MultiSegmentDownloadWorker(QThread):
         )
 
         if supports_range and file_size >= self.MIN_MULTI_BYTES:
-            return self._download_sliding_window(
+            ok_sw, sz_sw, rsn_sw = self._download_sliding_window(
                 url, real_url, final_path, part_path, headers,
                 file_size, existing, base_done, grand_total, part_note,
                 allow_reprobe=used_cache or True,
             )
+            if ok_sw or rsn_sw != "fallback_1x":
+                return ok_sw, sz_sw, rsn_sw
+            # Sunucu Range başlığını yok sayıp HTTP 200 döndürdüyse bozuk parça yazmadan 1x sıralı akışa geç
+            logger.warning("Sunucu Range isteğine 200 OK döndürdü; güvenli 1x sıralı indirmeye geçiliyor: %s", final_path.name)
+            existing = part_path.stat().st_size if part_path.is_file() else 0
+            ok_p2, real_url2, file_size2, _, err_p2 = self._probe_url(url, headers, filename=final_path.name)
+            if ok_p2 and real_url2:
+                real_url = real_url2
+                if file_size2 > 0:
+                    file_size = file_size2
         return self._download_1x(
-            real_url, final_path, part_path, headers,
+            url, real_url, final_path, part_path, headers,
             file_size, existing, base_done, grand_total, part_note
         )
 
-    def _download_1x(self, url, final_path, part_path, headers, file_size, existing, base_done, grand_total, part_note):
+    def _download_1x(self, orig_url, url, final_path, part_path, headers, file_size, existing, base_done, grand_total, part_note):
         if file_size > 0 and existing == file_size and part_path.is_file():
             os.replace(part_path, final_path)
             return True, file_size, "ok"
         if file_size > 0 and existing > file_size:
             existing = 0
 
-        req_h = _headers_for_url(url, headers)
-        mode = "wb"
-        if existing > 0 and file_size > 0:
-            req_h["Range"] = f"bytes={existing}-"
-            mode = "ab"
+        cur_url = url
+        for attempt in range(2):
+            req_h = _headers_for_url(cur_url, headers)
+            req_h["Accept-Encoding"] = "identity"
+            mode = "wb"
+            if existing > 0 and file_size > 0:
+                req_h["Range"] = f"bytes={existing}-"
+                mode = "ab"
 
-        done = existing
-        t_last = time.monotonic()
-        b_last = done
-        ema_spd = 0.0
-        sess = self._make_session(2)
-        r = None
-        try:
-            r = sess.get(url, headers=req_h, stream=True, timeout=(self.CONNECT_TIMEOUT, self.READ_TIMEOUT * 2))
-            self._register_resp(r)
-            r.raise_for_status()
-            if r.status_code == 200 and mode == "ab":
-                mode = "wb"
-                done = 0
-                b_last = 0
-            r.raw.decode_content = False
-            with open(part_path, mode, buffering=2 * 1024 * 1024) as f:
-                while True:
-                    if self._cancel_flag:
-                        return False, 0, "cancelled"
-                    if self._pause_flag:
-                        return False, 0, "paused"
-                    chunk = r.raw.read(self.READ_BLOCK)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    done += len(chunk)
-                    now = time.monotonic()
-                    if (now - t_last) >= 0.30:
-                        inst = (done - b_last) / max(0.05, now - t_last)
-                        ema_spd = inst if ema_spd <= 0 else (0.60 * ema_spd + 0.40 * inst)
-                        self._emit_prog(base_done + done, max(grand_total, base_done + done), ema_spd, "1x", "downloading", part_note)
-                        t_last = now
-                        b_last = done
-            if self._cancel_flag:
-                return False, 0, "cancelled"
-            if self._pause_flag:
-                return False, 0, "paused"
-            os.replace(part_path, final_path)
-            return True, done, "ok"
-        finally:
-            if r is not None:
-                self._unregister_resp(r)
-                try:
-                    r.close()
-                except Exception:
-                    pass
-            self._close_session(sess)
+            done = existing
+            t_last = time.monotonic()
+            b_last = done
+            ema_spd = 0.0
+            sess = self._make_session(2)
+            r = None
+            try:
+                r = sess.get(cur_url, headers=req_h, stream=True, timeout=(self.CONNECT_TIMEOUT, self.READ_TIMEOUT * 2))
+                self._register_resp(r)
+                if r.status_code in (400, 401, 403, 410) and attempt == 0 and orig_url and cur_url != orig_url:
+                    ok_r, new_u, new_sz, _, _ = self._probe_url(orig_url, headers, filename=final_path.name)
+                    if ok_r and new_u:
+                        cur_url = new_u
+                        if new_sz > 0:
+                            file_size = new_sz
+                        continue
+                r.raise_for_status()
+                if _is_error_content_type(r.headers.get("Content-Type", ""), final_path.name):
+                    raise RuntimeError("Sunucu model yerine HTML/JSON hata sayfası döndürdü")
+                ce = (r.headers.get("Content-Encoding") or "").strip().lower()
+                if ce and ce != "identity":
+                    raise RuntimeError(f"Beklenmeyen Content-Encoding: {ce}")
+                if r.status_code == 200 and mode == "ab":
+                    mode = "wb"
+                    done = 0
+                    b_last = 0
+                elif r.status_code == 206 and mode == "ab":
+                    pcr = _parse_content_range(r.headers.get("Content-Range", ""))
+                    if pcr and pcr[0] != existing:
+                        mode = "wb"
+                        done = 0
+                        b_last = 0
+                        raise RuntimeError(f"Content-Range ofset uyuşmuyor ({pcr[0]} != {existing})")
+                r.raw.decode_content = False
+                with open(part_path, mode, buffering=2 * 1024 * 1024) as f:
+                    while True:
+                        if self._cancel_flag:
+                            return False, 0, "cancelled"
+                        if self._pause_flag:
+                            return False, 0, "paused"
+                        chunk = r.raw.read(self.READ_BLOCK)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        done += len(chunk)
+                        now = time.monotonic()
+                        if (now - t_last) >= 0.30:
+                            inst = (done - b_last) / max(0.05, now - t_last)
+                            ema_spd = inst if ema_spd <= 0 else (0.60 * ema_spd + 0.40 * inst)
+                            self._emit_prog(base_done + done, max(grand_total, base_done + done), ema_spd, "1x", "downloading", part_note)
+                            t_last = now
+                            b_last = done
+                if self._cancel_flag:
+                    return False, 0, "cancelled"
+                if self._pause_flag:
+                    return False, 0, "paused"
+                os.replace(part_path, final_path)
+                return True, done, "ok"
+            finally:
+                if r is not None:
+                    self._unregister_resp(r)
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
+                self._close_session(sess)
+        return False, 0, i18n.tr("logs.hf.incomplete_err")
 
     def _download_sliding_window(
         self, orig_url, initial_url, final_path, part_path, headers,
@@ -570,7 +790,12 @@ class _MultiSegmentDownloadWorker(QThread):
         self._cond = cond
         speed_lock = threading.Lock()
         url_lock = threading.Lock()
-        url_box = {"url": initial_url, "last_refresh": time.monotonic()}
+        now_m = time.monotonic()
+        url_box = {
+            "url": initial_url,
+            "last_refresh": now_m,
+            "refresh_at": now_m + _estimate_signed_url_ttl(initial_url),
+        }
 
         state = {
             "next_assign": 0,
@@ -579,23 +804,31 @@ class _MultiSegmentDownloadWorker(QThread):
             "in_flight_since": {},   # c_idx -> monotonic start time
             "hedged": set(),         # c_idx already hedged once
             "errors": [],
+            "range_broken": False,
             "live_bytes": existing,
             "written_bytes": existing,
             "ema_spd": 0.0,
         }
 
-        def _refresh_signed_url():
+        def _refresh_signed_url(failed_url: str = "", force: bool = False):
             if not allow_reprobe or self._cancel_flag or self._pause_flag:
                 return
             with url_lock:
-                if (time.monotonic() - url_box["last_refresh"]) < 5.0:
+                # Başka bir worker bu URL'yi zaten tazelediyse tekrar probe yapma
+                if failed_url and url_box["url"] != failed_url:
+                    return
+                min_gap = 1.0 if force else 5.0
+                if (time.monotonic() - url_box["last_refresh"]) < min_gap:
                     return
                 url_box["last_refresh"] = time.monotonic()
             try:
-                ok_r, new_u, _, _, _ = self._probe_url(orig_url, headers)
+                ok_r, new_u, _, _, _ = self._probe_url(orig_url, headers, filename=final_path.name)
                 if ok_r and new_u:
+                    t_now = time.monotonic()
                     with url_lock:
                         url_box["url"] = new_u
+                        url_box["last_refresh"] = t_now
+                        url_box["refresh_at"] = t_now + _estimate_signed_url_ttl(new_u)
                     logger.debug("İndirme CDN yönlendirme URL'si tazelendi.")
             except Exception as e:
                 logger.debug("URL tazeleme atlandı: %s", e)
@@ -606,13 +839,21 @@ class _MultiSegmentDownloadWorker(QThread):
             expected_len = (e_off - s_off) + 1
             last_ex = None
             recycle = force_fresh
+            range_200_strikes = 0
 
             for attempt in range(5):
-                if self._cancel_flag or self._pause_flag or state["errors"]:
+                if self._cancel_flag or self._pause_flag or state["errors"] or state["range_broken"]:
                     return None, True, "aborted"
                 with cond:
                     if c_idx in state["ready"] or c_idx < state["next_write"]:
                         return None, False, "already_done"
+
+                # Kapılı (gated) modellerde kısa ömürlü imzalı CDN URL'si dolmadan proaktif tazele
+                if allow_reprobe and orig_url:
+                    with url_lock:
+                        need_proactive = (url_box["url"] != orig_url) and (time.monotonic() >= url_box["refresh_at"])
+                    if need_proactive:
+                        _refresh_signed_url()
 
                 added_this_try = 0
                 r = None
@@ -627,6 +868,7 @@ class _MultiSegmentDownloadWorker(QThread):
                         cur_url = url_box["url"]
                     req_h = _headers_for_url(cur_url, headers)
                     req_h["Range"] = f"bytes={s_off}-{e_off}"
+                    req_h["Accept-Encoding"] = "identity"
                     if attempt > 0 or force_fresh:
                         req_h["Connection"] = "close"
 
@@ -637,10 +879,41 @@ class _MultiSegmentDownloadWorker(QThread):
                         timeout=(self.CONNECT_TIMEOUT, self.READ_TIMEOUT),
                     )
                     self._register_resp(r)
-                    if r.status_code in (403, 410) and allow_reprobe:
-                        _refresh_signed_url()
-                        raise RuntimeError(f"HTTP {r.status_code} (URL yenilendi)")
-                    if r.status_code not in (200, 206):
+                    if r.status_code in (400, 401, 403, 410) and allow_reprobe:
+                        _refresh_signed_url(failed_url=cur_url, force=True)
+                        raise RuntimeError(f"HTTP {r.status_code} (imzalı URL yenilendi)")
+                    if _is_error_content_type(r.headers.get("Content-Type", ""), final_path.name):
+                        if allow_reprobe:
+                            _refresh_signed_url(failed_url=cur_url, force=True)
+                        raise RuntimeError(f"Geçersiz Content-Type ({r.headers.get('Content-Type')})")
+                    ce = (r.headers.get("Content-Encoding") or "").strip().lower()
+                    if ce and ce != "identity":
+                        raise RuntimeError(f"Beklenmeyen Content-Encoding ({ce})")
+
+                    # KRİTİK BÜTÜNLÜK KALKANI:
+                    # s_off > 0 iken HTTP 200 (baştan akış) veya yanlış Content-Range ASLA yazılmaz!
+                    if r.status_code == 200:
+                        if s_off > 0 or expected_len < file_size:
+                            range_200_strikes += 1
+                            if allow_reprobe:
+                                _refresh_signed_url(failed_url=cur_url, force=True)
+                            if range_200_strikes >= 2:
+                                with cond:
+                                    state["range_broken"] = True
+                                    cond.notify_all()
+                                return None, True, "fallback_1x"
+                            raise RuntimeError(f"Range isteğine HTTP 200 döndü (ofset={s_off}, 206 bekleniyordu)")
+                    elif r.status_code == 206:
+                        pcr = _parse_content_range(r.headers.get("Content-Range", ""))
+                        if pcr is not None:
+                            cr_s, cr_e, cr_tot = pcr
+                            if cr_s != s_off or cr_e != e_off or (cr_tot > 0 and file_size > 0 and cr_tot != file_size):
+                                if allow_reprobe:
+                                    _refresh_signed_url(failed_url=cur_url, force=True)
+                                raise RuntimeError(
+                                    f"Content-Range uyuşmuyor ({cr_s}-{cr_e}/{cr_tot} != {s_off}-{e_off}/{file_size})"
+                                )
+                    else:
                         raise RuntimeError(f"HTTP {r.status_code}")
 
                     buf = bytearray()
@@ -649,7 +922,7 @@ class _MultiSegmentDownloadWorker(QThread):
                     t_last_data = t_chunk_start
 
                     while len(buf) < expected_len:
-                        if self._cancel_flag or self._pause_flag or state["errors"]:
+                        if self._cancel_flag or self._pause_flag or state["errors"] or state["range_broken"]:
                             return None, True, "aborted"
                         with cond:
                             if c_idx in state["ready"] or c_idx < state["next_write"]:
@@ -718,10 +991,10 @@ class _MultiSegmentDownloadWorker(QThread):
                     with cond:
                         while (
                             (state["next_assign"] - state["next_write"]) >= max_buffered
-                            and not self._cancel_flag and not self._pause_flag and not state["errors"]
+                            and not self._cancel_flag and not self._pause_flag and not state["errors"] and not state["range_broken"]
                         ):
                             cond.wait(timeout=0.20)
-                        if self._cancel_flag or self._pause_flag or state["errors"] or state["next_assign"] >= total_chunks:
+                        if self._cancel_flag or self._pause_flag or state["errors"] or state["range_broken"] or state["next_assign"] >= total_chunks:
                             return
                         c_idx = state["next_assign"]
                         state["next_assign"] += 1
@@ -745,8 +1018,10 @@ class _MultiSegmentDownloadWorker(QThread):
                     if self._cancel_flag or self._pause_flag:
                         return
                     if data is None:
+                        if err == "fallback_1x" or state["range_broken"]:
+                            return
                         with cond:
-                            if not self._cancel_flag and not self._pause_flag:
+                            if not self._cancel_flag and not self._pause_flag and not state["range_broken"]:
                                 state["errors"].append(f"Dilim #{c_idx + 1}: {err}")
                             cond.notify_all()
                         return
@@ -789,7 +1064,7 @@ class _MultiSegmentDownloadWorker(QThread):
                         while (
                             state["next_write"] not in state["ready"]
                             and state["next_write"] < total_chunks
-                            and not self._cancel_flag and not self._pause_flag and not state["errors"]
+                            and not self._cancel_flag and not self._pause_flag and not state["errors"] and not state["range_broken"]
                         ):
                             # Geciken ilk dilim tespiti -> ikiz (hedged) istek aç
                             nw = state["next_write"]
@@ -827,7 +1102,7 @@ class _MultiSegmentDownloadWorker(QThread):
                             cond.notify_all()
 
                         done_writing = (state["next_write"] >= total_chunks)
-                        aborted = self._cancel_flag or self._pause_flag or bool(state["errors"])
+                        aborted = self._cancel_flag or self._pause_flag or bool(state["errors"]) or bool(state["range_broken"])
 
                     if hedge_target is not None and not aborted:
                         logger.debug("Head-of-line kurtarma: dilim #%d için ikiz istek açıldı", hedge_target)
@@ -855,7 +1130,7 @@ class _MultiSegmentDownloadWorker(QThread):
                         break
                 f.flush()
         finally:
-            if self._cancel_flag or self._pause_flag or state["errors"]:
+            if self._cancel_flag or self._pause_flag or state["errors"] or state["range_broken"]:
                 self._stop_event.set()
                 self._abort_active_network()
             with cond:
@@ -871,6 +1146,9 @@ class _MultiSegmentDownloadWorker(QThread):
         if self._pause_flag:
             self._emit_prog(base_done + state["written_bytes"], grand_total, 0.0, conn_lbl, "paused", part_note)
             return False, 0, "paused"
+        if state["range_broken"]:
+            self._stop_event.clear()
+            return False, 0, "fallback_1x"
         if state["errors"]:
             return False, 0, state["errors"][0]
         if state["written_bytes"] == file_size:
@@ -1049,6 +1327,7 @@ class HFDownloadManager(QObject):
         if not t:
             return
         if t.get("status") in ("paused", "error"):
+            was_error = (t.get("status") == "error")
             # Eski iş parçacığı hâlâ kapanıyorsa çakışmadan ayrıl, yenisi anında başlasın!
             old_w = self._workers.pop(tid, None)
             if old_w is not None:
@@ -1060,6 +1339,9 @@ class HFDownloadManager(QObject):
                 old_w.request_pause()
                 old_w.wait(800)
                 old_w.deleteLater()
+            if was_error:
+                # Hata sonrası yeniden başlatmada süresi dolmuş imzalı URL önbelleğini temizle
+                t.pop("_probe_cache", None)
             t["status"] = "queued"
             t["error"] = ""
             t["eta"] = i18n.tr("logs.hf.eta_connecting")

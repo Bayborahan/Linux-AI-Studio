@@ -201,14 +201,15 @@ def inspect_photo_bundle(bundle: dict) -> dict:
       - upscale_files  : ESRGAN / Upscaler modelleri
     """
     files = list(bundle.get("files") or [])
-    main_files, llm_enc_files, clip_l_files, clip_g_files, vae_files, lora_files, upscale_files = [], [], [], [], [], [], []
+    main_files, llm_enc_files, mmproj_files, clip_l_files, clip_g_files, vae_files, lora_files, upscale_files = [], [], [], [], [], [], [], []
 
     for fi in files:
         fn = fi.get("filename", "")
         low = fn.lower()
         rk = fi.get("role_key", "")
         dna = fi.get("header_dna") or {}
-        if rk == "mmproj" or "mmproj" in low:
+        if rk == "mmproj" or "mmproj" in low or dna.get("kind") == "mmproj":
+            mmproj_files.append(fi)
             continue
         if rk == "prompt_upsampler" or re.search(r"(^|[-_.\s])pup([-_.\s.]|$)|prompt[-_]?upsampl", low):
             continue
@@ -254,13 +255,11 @@ def inspect_photo_bundle(bundle: dict) -> dict:
         else:
             main_files.append(fi)
 
-    if not main_files and files:
-        non_aux = [f for f in files if f not in vae_files and f not in clip_l_files and f not in clip_g_files and f not in llm_enc_files and f not in lora_files]
-        main_files = non_aux or [files[0]]
+    # ASLA VAE / Encoder / mmproj / LoRA dosyasını sahte ana model yapma!
+    for lst in (main_files, llm_enc_files, mmproj_files, clip_l_files, clip_g_files, vae_files, lora_files, upscale_files):
+        lst.sort(key=lambda x: (0 if x.get("compatible", True) else 1, int(x.get("size_bytes") or 0), x.get("filename", "").lower()))
 
-    for lst in (main_files, llm_enc_files, clip_l_files, clip_g_files, vae_files, lora_files, upscale_files):
-        lst.sort(key=lambda x: (int(x.get("size_bytes") or 0), x.get("filename", "").lower()))
-
+    has_main = bool(main_files)
     first_main = main_files[0] if main_files else {}
     preset_key = detect_photo_preset_key(bundle.get("name", ""), first_main.get("filename", ""), first_main.get("format", ""))
     preset = PHOTO_FAMILY_PRESETS.get(preset_key, PHOTO_FAMILY_PRESETS["flux1_dev"])
@@ -272,15 +271,20 @@ def inspect_photo_bundle(bundle: dict) -> dict:
         "preset_key": preset_key,
         "family_label": preset["label"],
         "preset": dict(preset),
+        "has_main_model": has_main,
+        "is_companion_pack": bool(bundle.get("is_companion_pack", not has_main)),
+        "companion_pack_label": bundle.get("companion_pack_label", ""),
         "main_files": main_files,
         "llm_enc_files": llm_enc_files,
+        "mmproj_files": mmproj_files,
         "clip_l_files": clip_l_files,
         "clip_g_files": clip_g_files,
         "vae_files": vae_files,
         "lora_files": lora_files,
         "upscale_files": upscale_files,
-        "is_ready": len(missing) == 0,
-        "missing_count": len(missing),
+        "is_ready": has_main and len(missing) == 0,
+        "missing_count": len(missing) + (0 if has_main else 1),
+        "bundle_raw": bundle,
     }
 
 

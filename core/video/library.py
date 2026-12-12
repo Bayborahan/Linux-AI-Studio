@@ -135,6 +135,8 @@ def inspect_video_bundle(bundle: dict) -> dict:
         parent_low = Path(fi.get("path", "")).parent.name.lower()
         if rk == "config" or low.endswith((".json", ".txt", ".model", ".tiktoken", ".part")):
             continue
+        if rk == "mmproj" or "mmproj" in low or rk == "prompt_upsampler":
+            continue
 
         if rk == "lora" or any(k in low for k in _LORA_HINTS) or parent_low in ("lora", "loras"):
             lora_files.append(fi)
@@ -161,13 +163,12 @@ def inspect_video_bundle(bundle: dict) -> dict:
 
     if not main_files and high_noise_files:
         main_files = list(high_noise_files)
-    if not main_files and files:
-        non_aux = [f for f in files if f not in vae_files and f not in text_enc_files and f not in lora_files]
-        main_files = non_aux or [files[0]]
 
+    # ASLA VAE / Encoder / mmproj / LoRA dosyasını sahte ana video modeli yapma!
     for lst in (main_files, high_noise_files, text_enc_files, vae_files, clip_vis_files, clip_l_files, audio_vae_files, audio_enc_files, lora_files):
-        lst.sort(key=lambda x: (int(x.get("size_bytes") or 0), x.get("filename", "").lower()))
+        lst.sort(key=lambda x: (0 if x.get("compatible", True) else 1, int(x.get("size_bytes") or 0), x.get("filename", "").lower()))
 
+    has_main = bool(main_files)
     first_m = main_files[0] if main_files else {}
     pkey = detect_video_preset_key(bundle.get("name", ""), first_m.get("filename", ""), first_m.get("format", ""))
     preset = VIDEO_FAMILY_PRESETS.get(pkey, VIDEO_FAMILY_PRESETS["wan21"])
@@ -179,6 +180,9 @@ def inspect_video_bundle(bundle: dict) -> dict:
         "preset_key": pkey,
         "family_label": preset["label"],
         "preset": dict(preset),
+        "has_main_model": has_main,
+        "is_companion_pack": bool(bundle.get("is_companion_pack", not has_main)),
+        "companion_pack_label": bundle.get("companion_pack_label", ""),
         "main_files": main_files,
         "high_noise_files": high_noise_files,
         "text_enc_files": text_enc_files,
@@ -188,8 +192,9 @@ def inspect_video_bundle(bundle: dict) -> dict:
         "audio_vae_files": audio_vae_files,
         "audio_enc_files": audio_enc_files,
         "lora_files": lora_files,
-        "is_ready": len(missing) == 0,
-        "missing_count": len(missing),
+        "is_ready": has_main and len(missing) == 0,
+        "missing_count": len(missing) + (0 if has_main else 1),
+        "bundle_raw": bundle,
     }
 
 

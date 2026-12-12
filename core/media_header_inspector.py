@@ -4,7 +4,7 @@ import struct
 from pathlib import Path
 
 CACHE_PATH = Path(os.path.expanduser("~/.config/linux_ai_studio/media_header_cache.json"))
-CACHE_SCHEMA_VER = 4
+CACHE_SCHEMA_VER = 5
 
 _MEM_CACHE = None
 _CACHE_DIRTY = False
@@ -241,6 +241,7 @@ def _inspect_gguf(filepath: str) -> dict:
             if any(k in tl for k in (
                 "img_in.weight", "txt_in.weight", "vector_in.", "y_embedder.",
                 "patch_embedding.weight", "conv_in.weight", "conv1.weight",
+                "conv2.bias", "conv1.bias", "decoder.conv1.bias",
                 "token_embd.weight", "token_embedding.weight", "lora_", "cap_embedder",
             )):
                 tensor_shapes[tname] = dims
@@ -492,8 +493,19 @@ def _inspect_safetensors(filepath: str) -> dict:
                 break
             if kl.endswith("decoder.conv1.weight") and len(sh) >= 4:
                 vae_channels = int(sh[1])  # PyTorch [out_c, in_c, kT, kH, kW]
-                is_3d_vae = (len(sh) >= 5) or ("conv2.weight" in low_keys)
+                is_3d_vae = (len(sh) >= 5) or any(x.endswith("conv2.weight") or x.endswith("conv2.bias") for x in low_keys)
                 break
+        if not vae_channels:
+            for k, sh in shapes.items():
+                kl = k.lower()
+                if kl.endswith("conv2.bias") and len(sh) >= 1 and int(sh[0]) in (4, 16, 32, 48, 64):
+                    vae_channels = int(sh[0])
+                    is_3d_vae = True
+                    break
+                if kl.endswith("conv1.bias") and not ("decoder." in kl or "encoder." in kl) and len(sh) >= 1 and int(sh[0]) in (32, 64, 96, 128):
+                    vae_channels = int(sh[0]) // 2
+                    is_3d_vae = True
+                    break
         dna_arch = "vae_3d" if is_3d_vae else "vae_2d"
         summary = f"{'3D Causal ' if is_3d_vae else ''}{vae_channels or '?'}-ch VAE"
 

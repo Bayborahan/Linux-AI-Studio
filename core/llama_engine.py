@@ -152,6 +152,63 @@ class SlotsTelemetryPoller(QThread):
         self.telemetry_update.emit(info)
 
 
+_HYBRID_KV_MARKERS = (
+    "qwen35", "qwen3_5", "qwen3.5", "qwen38", "qwen3_8", "qwen3.8",
+    "qwen3next", "deltanet", "mamba", "jamba", "lfm2", "rwkv", "hybrid",
+)
+_LOW_BIT_V_QUANTS = {"q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"}
+
+
+def resolve_safe_kv_cache_types(
+    backend: str,
+    flash_attn: str,
+    ctk: str,
+    ctv: str,
+    meta: dict = None,
+    model_path: str = "",
+) -> tuple:
+    """
+    Vulkan RADV + hibrit dikkatli (Qwen3.5 / Qwen3.8 / DeltaNet / SWA) veya
+    Flash Attention kapalı durumlarda -ctv q4_0 kaynaklı 'Flash Attention disabled'
+    ve '/////////////' tekrar döngüsünü önleyen KV-Cache koruyucusu.
+    Döner: (safe_ctk, safe_ctv, warning_reason)
+    """
+    b = (backend or "").lower()
+    fa = (flash_attn or "on").lower()
+    k = (ctk or "f16").lower()
+    v = (ctv or "f16").lower()
+    m = meta or {}
+    arch_blob = f"{m.get('arch', '')} {os.path.basename(model_path or '')}".lower()
+    is_hybrid = bool(
+        int(m.get("linear_attn_layers") or 0) > 0
+        or any(tok in arch_blob for tok in _HYBRID_KV_MARKERS)
+    )
+
+    if b == "vulkan" and is_hybrid and (k != "f16" or v != "f16"):
+        return (
+            "f16",
+            "f16",
+            f"Vulkan + hibrit dikkatli model ({os.path.basename(model_path or '')}) için "
+            f"-ctk {k}/-ctv {v} Flash Attention'ı bozup tekrar döngüsüne ('/////') yol açabildiğinden f16 güvenli moduna alındı.",
+        )
+
+    if fa == "off" and v != "f16":
+        return (
+            k,
+            "f16",
+            f"Flash Attention kapalıyken nicelenmiş V-cache (-ctv {v}) desteklenmediği için -ctv f16 yapıldı.",
+        )
+
+    if b == "vulkan" and v in _LOW_BIT_V_QUANTS:
+        return (
+            k,
+            "f16",
+            f"Vulkan üzerinde düşük bitli V-cache (-ctv {v}) çıktı bozulmasına yol açabildiği için -ctv f16 yapıldı.",
+        )
+
+    return k, v, ""
+
+
 class LlamaEngineManager(QObject):
     """
     Çoklu backend (CPU/Vulkan/ROCm/CUDA + Cortiq CMF) çıkarım motoru yöneticisi.
@@ -642,6 +699,19 @@ class LlamaEngineManager(QObject):
         cpu_moe = bool(cfg.get("cpu_moe", False))
 
         meta = model_meta or analyze_model_file(model_path, category="llm")
+        ctk, ctv, kv_guard_warn = resolve_safe_kv_cache_types(b, flash_attn, ctk, ctv, meta=meta, model_path=model_path)
+        if kv_guard_warn:
+            self.server_log.emit(f"[!] {kv_guard_warn}")
+
+        req_temp = float(cfg.get("temperature", 0.7))
+        if req_temp < 0.40 and (
+            (meta.get("capabilities") or {}).get("thinking")
+            or any(t in os.path.basename(model_path).lower() for t in ("qwen3", "r1", "qwq", "think", "reason"))
+        ):
+            self.server_log.emit(
+                f"[!] İpucu: Düşünen (Thinking) modellerde düşük sıcaklık (--temp {req_temp:.2f}) tekrar döngüsüne "
+                f"('/////') yol açabilir. Modeller → Örnekleme sekmesinden 'Akıl Yürütme' (temp=0.60, top_p=0.95, repeat_penalty=1.00) önerilir."
+            )
         hw_for_est = dict(hw_profile["resolved"])
         if not offload_kv:
             hw_for_est["secondary"] = {"mode": "cpu", "name": "Sistem RAM / CPU", "effective_vram_gb": hw_for_est.get("ram_total_gb", 32.0)}

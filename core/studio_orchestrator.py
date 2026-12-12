@@ -736,12 +736,36 @@ class StudioOrchestrator:
                     (f.get("role_key") == "mmproj" or "mmproj" in str(f.get("filename", "")).lower())
                     for f in (b.get("files") or [])
                 )
-                inspected.append(ins)
             elif category == "music":
-                inspected.append(inspect_music_bundle(b))
+                ins = inspect_music_bundle(b)
             elif category == "video":
-                inspected.append(inspect_video_bundle(b))
+                ins = inspect_video_bundle(b)
+            else:
+                continue
+            # Yalnızca gerçek ana model dosyası bulunan çalıştırılabilir paketleri listele;
+            # tekil bileşen klasörleri (_pool_bundles içinde ortak havuz olarak kalır).
+            if not ins.get("has_main_model", True) or not ins.get("main_files"):
+                continue
+            ins["_pool_bundles"] = raw_bundles
+            inspected.append(ins)
         return inspected
+
+    @staticmethod
+    def _pick_compat_or_pool(local_list: list, ins_bundle: dict, pool_role: str, balanced: bool = False) -> dict:
+        compat_local = [f for f in (local_list or []) if f.get("compatible", True) and f.get("path")]
+        if compat_local:
+            return _pick_balanced_quant(compat_local) if balanced else compat_local[0]
+        raw_b = ins_bundle.get("bundle_raw")
+        pool_bs = ins_bundle.get("_pool_bundles") or []
+        if raw_b and pool_bs and pool_role:
+            try:
+                from core.component_pool import find_compatible_disk_components
+                matches = find_compatible_disk_components(raw_b, pool_role, pool_bs)
+                if matches:
+                    return _pick_balanced_quant(matches) if balanced else matches[0]
+            except Exception:
+                pass
+        return {}
 
     def list_installed_models(self, category: str = "all", model_paths: Optional[dict] = None) -> dict:
         cats = ["photo", "music", "video"] if category == "all" else [category]
@@ -998,10 +1022,10 @@ class StudioOrchestrator:
             main_fi.get("format", ""),
         ) or bundle.get("preset_key", "flux1_dev")
         preset = PHOTO_FAMILY_PRESETS.get(preset_key) or bundle.get("preset") or PHOTO_FAMILY_PRESETS["flux1_dev"]
-        llm_enc = _pick_balanced_quant(bundle.get("llm_enc_files") or [])
-        clip_l = (bundle.get("clip_l_files") or [{}])[0]
-        clip_g = (bundle.get("clip_g_files") or [{}])[0]
-        vae_fi = (bundle.get("vae_files") or [{}])[0]
+        llm_enc = self._pick_compat_or_pool(bundle.get("llm_enc_files") or [], bundle, "vlm_encoder", balanced=True)
+        clip_l = self._pick_compat_or_pool(bundle.get("clip_l_files") or [], bundle, "clip_l", balanced=False)
+        clip_g = self._pick_compat_or_pool(bundle.get("clip_g_files") or [], bundle, "clip_g", balanced=False)
+        vae_fi = self._pick_compat_or_pool(bundle.get("vae_files") or [], bundle, "vae", balanced=False)
 
         ar = str(args.get("aspect_ratio") or "1:1").strip()
         def_w, def_h = PHOTO_ASPECT_DIMS.get(ar, (1024, 1024))
@@ -1099,8 +1123,8 @@ class StudioOrchestrator:
 
         eng_key = bundle.get("engine_key", "ace_step")
         cap = ENGINE_CAPABILITIES.get(eng_key, ENGINE_CAPABILITIES["ace_step"])
-        lm_fi = _pick_balanced_quant(bundle.get("lm_files") or [])
-        codec_fi = (bundle.get("codec_files") or [{}])[0]
+        lm_fi = self._pick_compat_or_pool(bundle.get("lm_files") or [], bundle, "music_lm", balanced=True)
+        codec_fi = self._pick_compat_or_pool(bundle.get("codec_files") or [], bundle, "audio_codec", balanced=False)
         raw_encs = [f for f in (bundle.get("encoder_files") or []) if f.get("path")]
         if raw_encs:
             q8_encs = [e for e in raw_encs if "q8" in (e.get("filename") or "").lower()]
@@ -1203,10 +1227,10 @@ class StudioOrchestrator:
         pkey = bundle.get("preset_key", "wan21")
         preset = bundle.get("preset") or VIDEO_FAMILY_PRESETS["wan21"]
         hn_fi = _pick_balanced_quant(bundle.get("high_noise_files") or [])
-        te_fi = _pick_balanced_quant(bundle.get("text_enc_files") or [])
-        vae_fi = (bundle.get("vae_files") or [{}])[0]
-        clip_vis = (bundle.get("clip_vis_files") or [{}])[0]
-        clip_l = (bundle.get("clip_l_files") or [{}])[0]
+        te_fi = self._pick_compat_or_pool(bundle.get("text_enc_files") or [], bundle, "t5", balanced=True)
+        vae_fi = self._pick_compat_or_pool(bundle.get("vae_files") or [], bundle, "vae", balanced=False)
+        clip_vis = self._pick_compat_or_pool(bundle.get("clip_vis_files") or [], bundle, "clip_vision", balanced=False)
+        clip_l = self._pick_compat_or_pool(bundle.get("clip_l_files") or [], bundle, "clip_l", balanced=False)
         audio_vae = (bundle.get("audio_vae_files") or [{}])[0]
         audio_enc = (bundle.get("audio_enc_files") or [{}])[0]
 

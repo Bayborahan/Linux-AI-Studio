@@ -11,6 +11,7 @@ from core.config_manager import ConfigManager
 from core.i18n import i18n
 from core.hardware_detector import HardwareDetector
 from core.video.library import inspect_video_bundle, detect_video_preset_key, VIDEO_FAMILY_PRESETS
+from core.component_pool import find_compatible_disk_components
 from ui.widgets.music.icons import load_svg_icon
 
 
@@ -32,6 +33,7 @@ class VideoModelDrawerPanel(QFrame):
         super().__init__(parent)
         self.setProperty("class", "settings-drawer")
         self.config = ConfigManager()
+        self._all_raw_bundles = []
         self._bundles = []
         self._inspected = []
         self._cur_bundle = None
@@ -303,10 +305,23 @@ class VideoModelDrawerPanel(QFrame):
             cb.blockSignals(False)
         self._loading = False
 
-    def set_bundles(self, bundles: list, preferred_path: str = ""):
+    def set_bundles(self, bundles: list, preferred_path: str = "", extra_pool_bundles: list = None):
         self._loading = True
-        self._bundles = list(bundles or [])
-        self._inspected = [inspect_video_bundle(b) for b in self._bundles]
+        own_bundles = list(bundles or [])
+        self._all_raw_bundles = own_bundles + list(extra_pool_bundles or [])
+        runnable_bundles = []
+        runnable_ins = []
+        comp_only_count = 0
+        for b in own_bundles:
+            ins = inspect_video_bundle(b)
+            if ins.get("has_main_model") and ins.get("main_files"):
+                runnable_bundles.append(b)
+                runnable_ins.append(ins)
+            else:
+                comp_only_count += 1
+
+        self._bundles = runnable_bundles
+        self._inspected = runnable_ins
         self.bundle_combo.blockSignals(True)
         self.bundle_combo.clear()
 
@@ -316,7 +331,16 @@ class VideoModelDrawerPanel(QFrame):
             if preferred_path and (b["path"] == preferred_path or any(mf["path"] == preferred_path for mf in ins["main_files"])):
                 t_idx = idx
         if self.bundle_combo.count() == 0:
-            self.bundle_combo.addItem("— (Video model paketi bulunamadı)", "")
+            if comp_only_count > 0:
+                self.bundle_combo.addItem(
+                    i18n.pick(
+                        f"— (Ana video modeli yok; {comp_only_count} tekil bileşen paketi havuzda)",
+                        f"— (No primary video model; {comp_only_count} standalone component packs in pool)",
+                    ),
+                    "",
+                )
+            else:
+                self.bundle_combo.addItem(i18n.pick("— (Video model paketi bulunamadı)", "— (No video model bundle found)"), "")
         else:
             self.bundle_combo.setCurrentIndex(t_idx)
         self.bundle_combo.blockSignals(False)
@@ -350,36 +374,66 @@ class VideoModelDrawerPanel(QFrame):
             self.pkg_spec_lbl.setText("Kurulu motorlar hazır: sd.cpp Video (Vulkan/CPU), ltx.cpp (Vulkan/CPU), Cortiq CMF")
         else:
             ins = self._cur_ins
-            for mf in ins["main_files"]:
-                self.model_combo.addItem(f"[{mf.get('quant') or mf.get('format')}] {mf['filename']} ({mf['size_str']})", mf["path"])
-            if preferred_quant_path and (qi := self.model_combo.findData(preferred_quant_path)) >= 0:
-                self.model_combo.setCurrentIndex(qi)
+            if ins["main_files"]:
+                for mf in ins["main_files"]:
+                    self.model_combo.addItem(f"[{mf.get('quant') or mf.get('format')}] {mf['filename']} ({mf['size_str']})", mf["path"])
+                if preferred_quant_path and (qi := self.model_combo.findData(preferred_quant_path)) >= 0:
+                    self.model_combo.setCurrentIndex(qi)
+            else:
+                self.model_combo.addItem(i18n.pick("⚠ Ana Video Modeli Eksik!", "⚠ Missing Primary Video Model!"), "")
 
             for hf in ins["high_noise_files"]:
                 self.high_noise_combo.addItem(f"✓ [{hf['quant']}] {hf['filename']} ({hf['size_str']})", hf["path"])
             self.high_noise_combo.addItem("Yok / Tek DiT", "")
 
-            def _fill_vcompat(cb, items_list, show_q: bool, fb_lbl: str):
-                ordered = sorted(items_list or [], key=lambda x: (not x.get("compatible", True), x.get("filename", "").lower()))
+            def _fill_vcompat(cb, items_list, show_q: bool, fb_lbl: str, pool_role: str = ""):
+                local_ok = [x for x in (items_list or []) if x.get("compatible", True)]
+                local_bad = [x for x in (items_list or []) if not x.get("compatible", True)]
+                local_ok.sort(key=lambda x: x.get("filename", "").lower())
+                local_bad.sort(key=lambda x: x.get("filename", "").lower())
+
+                seen_paths = set()
                 first_ok = -1
-                for i_f, fo in enumerate(ordered):
-                    ok_c = fo.get("compatible", True)
-                    pref = "✓" if ok_c else i18n.pick("⚠ [Uyumsuz]", "⚠ [Incompatible]")
+
+                for fo in local_ok:
                     qp = f" [{fo['quant']}]" if (show_q and fo.get("quant")) else ""
-                    cb.addItem(f"{pref}{qp} {fo['filename']} ({fo['size_str']})", fo["path"])
-                    if not ok_c and fo.get("compat_reason"):
-                        cb.setItemData(i_f, fo["compat_reason"], Qt.ItemDataRole.ToolTipRole)
-                    elif ok_c and first_ok < 0:
+                    i_f = cb.count()
+                    cb.addItem(f"✓{qp} {fo['filename']} ({fo['size_str']})", fo["path"])
+                    seen_paths.add(os.path.realpath(fo["path"]) if fo.get("path") else "")
+                    if first_ok < 0:
                         first_ok = i_f
+
+                if pool_role and self._cur_bundle and self._all_raw_bundles:
+                    for pm in find_compatible_disk_components(self._cur_bundle, pool_role, self._all_raw_bundles):
+                        pp = pm.get("path") or ""
+                        rp = pm.get("real_path") or (os.path.realpath(pp) if pp else "")
+                        if not pp or rp in seen_paths:
+                            continue
+                        seen_paths.add(rp)
+                        src_b = pm.get("source_bundle") or ""
+                        qp = f" [{pm['quant']}]" if (show_q and pm.get("quant")) else ""
+                        i_f = cb.count()
+                        cb.addItem(
+                            f"🌐 [{i18n.pick('Havuz', 'Pool')} • {src_b}]{qp} {pm['filename']} ({pm.get('size_str', '')})",
+                            pp,
+                        )
+                        if first_ok < 0:
+                            first_ok = i_f
+
+                for fo in local_bad:
+                    pref = i18n.pick("⚠ [Uyumsuz]", "⚠ [Incompatible]")
+                    qp = f" [{fo['quant']}]" if (show_q and fo.get("quant")) else ""
+                    i_f = cb.count()
+                    cb.addItem(f"{pref}{qp} {fo['filename']} ({fo['size_str']})", fo["path"])
+                    if fo.get("compat_reason"):
+                        cb.setItemData(i_f, fo["compat_reason"], Qt.ItemDataRole.ToolTipRole)
+
                 cb.addItem(fb_lbl, "")
                 cb.setCurrentIndex(first_ok if first_ok >= 0 else (cb.count() - 1))
 
-            _fill_vcompat(self.text_enc_combo, ins["text_enc_files"], True, i18n.pick("Dahili / Yok", "Built-in / None"))
-            _fill_vcompat(self.vae_combo, ins["vae_files"], False, i18n.pick("Dahili / Otomatik", "Built-in / Auto"))
-
-            for cv in ins["clip_vis_files"]:
-                self.clip_vis_combo.addItem(f"✓ {cv['filename']} ({cv['size_str']})", cv["path"])
-            self.clip_vis_combo.addItem("Yok (Sadece T2V)", "")
+            _fill_vcompat(self.text_enc_combo, ins["text_enc_files"], True, i18n.pick("Dahili / Yok", "Built-in / None"), pool_role="t5")
+            _fill_vcompat(self.vae_combo, ins["vae_files"], False, i18n.pick("Dahili / Otomatik", "Built-in / Auto"), pool_role="vae")
+            _fill_vcompat(self.clip_vis_combo, ins["clip_vis_files"], False, i18n.pick("Yok (Sadece T2V)", "None (T2V Only)"), pool_role="clip_vision")
 
             for av in ins["audio_vae_files"]:
                 self.audio_vae_combo.addItem(f"✓ {av['filename']} ({av['size_str']})", av["path"])
@@ -425,8 +479,13 @@ class VideoModelDrawerPanel(QFrame):
         cur_mf = next((f for f in ins["main_files"] if f["path"] == mpath), ins["main_files"][0] if ins["main_files"] else {})
         p = ins["preset"]
         self.pkg_title_lbl.setText(f"◆ Paket: {ins['bundle_name']} ({ins['family_label']})")
+        using_pool = any(
+            cb.currentText().startswith("🌐")
+            for cb in (self.text_enc_combo, self.vae_combo, self.clip_vis_combo)
+        )
+        pool_tag = i18n.pick(" • 🌐 Ortak Havuz Aktif", " • 🌐 Shared Pool Active") if using_pool else ""
         self.pkg_status_lbl.setText(
-            f"✓ Hazır ({len(ins['main_files'])} DiT • {len(ins['text_enc_files'])} TextEnc • {len(ins['vae_files'])} VAE • {len(ins['clip_vis_files'])} CLIP-V)"
+            f"✓ Hazır ({len(ins['main_files'])} DiT • {len(ins['text_enc_files'])} TextEnc • {len(ins['vae_files'])} VAE • {len(ins['clip_vis_files'])} CLIP-V){pool_tag}"
         )
         self.pkg_spec_lbl.setText(
             f"Aktif: {cur_mf.get('filename', '—')} ({cur_mf.get('size_str', '—')})\n"

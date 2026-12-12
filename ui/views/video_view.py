@@ -766,8 +766,10 @@ class VideoStudioView(QWidget):
                         model_folder=cm.get("model_folder", ""), is_single_root_file=True
                     ))
                     seen.add(cm["path"])
+        photo_dir = self.config.get("paths", {}).get("photo", "")
+        cross_pool = ModelScanner.scan_media_bundles(photo_dir, category="photo") if (photo_dir and os.path.isdir(photo_dir)) else []
         last_v = self.model_store.get_last_selected("video")
-        self.model_drawer.set_bundles(bundles, preferred_path=last_v)
+        self.model_drawer.set_bundles(bundles, preferred_path=last_v, extra_pool_bundles=cross_pool)
         self._update_model_pill()
 
     # ==================== Galeri, İçe Aktarma, Kare Yakalama, Dışa Aktarma ====================

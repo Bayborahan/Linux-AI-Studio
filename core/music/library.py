@@ -84,18 +84,16 @@ def inspect_music_bundle(bundle: dict) -> dict:
         else:
             main_files.append(fi)
 
-    if not main_files and files:
-        non_aux = [f for f in files if f.get("role_key") != "config" and f not in codec_files and f not in encoder_files and f not in lora_files]
-        main_files = non_aux or [files[0]]
-
+    # ASLA Audio Codec / Text Encoder / LoRA dosyasını sahte ana müzik modeli yapma!
     for lst in (main_files, lm_files, codec_files, encoder_files, lora_files):
-        lst.sort(key=lambda x: (int(x.get("size_bytes") or 0), x.get("filename", "").lower()))
+        lst.sort(key=lambda x: (0 if x.get("compatible", True) else 1, int(x.get("size_bytes") or 0), x.get("filename", "").lower()))
 
+    has_main = bool(main_files or (lm_files and eng_key in ("yue2", "heartmula", "levo2")))
     spec = ENGINE_SPEC_META.get(eng_key, ENGINE_SPEC_META["ace_step"])
     missing = bundle.get("missing_components") or []
     def _codec_priority_key(f: dict):
         fn = str(f.get("filename") or "").lower()
-        score = 0
+        score = 0 if f.get("compatible", True) else 100
         if "v2" in fn: score -= 30
         if "vae-rs" in fn or "vae_rs" in fn: score -= 20
         if "bf16" in fn or "f32" in fn: score -= 10
@@ -109,6 +107,9 @@ def inspect_music_bundle(bundle: dict) -> dict:
         "engine_label": spec["label"],
         "bundle_name": bundle.get("name", "Model"),
         "folder_path": bundle.get("folder_path", ""),
+        "has_main_model": has_main,
+        "is_companion_pack": bool(bundle.get("is_companion_pack", not has_main)),
+        "companion_pack_label": bundle.get("companion_pack_label", ""),
         "main_files": main_files,
         "lm_files": lm_files,
         "codec_files": codec_files,
@@ -118,8 +119,9 @@ def inspect_music_bundle(bundle: dict) -> dict:
         "dur_presets": list(spec.get("dur_presets") or [30, 60, 120, 180, 240]),
         "min_vram_gb": spec["min_vram_gb"],
         "default_steps": spec["default_steps"],
-        "is_ready": len(missing) == 0,
-        "missing_count": len(missing),
+        "is_ready": has_main and len(missing) == 0,
+        "missing_count": len(missing) + (0 if has_main else 1),
+        "bundle_raw": bundle,
     }
 
 

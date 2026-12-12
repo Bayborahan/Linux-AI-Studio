@@ -2,7 +2,7 @@ import threading
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
     QPushButton, QFileDialog, QTabWidget, QFrame,
-    QCheckBox, QTextEdit, QScrollArea, QGridLayout, QSlider
+    QCheckBox, QTextEdit, QScrollArea, QGridLayout, QSlider, QLineEdit
 )
 from PyQt6.QtCore import Qt, pyqtSlot, pyqtSignal
 from core.config_manager import ConfigManager, DEFAULT_FONT_SIZES, sync_autostart_entry, is_autostart_enabled
@@ -258,6 +258,30 @@ class SettingsView(QWidget):
 
         fg.addLayout(f_grid)
         layout.addWidget(font_group)
+
+        # Canlı İnternet & Özel SearXNG Sunucusu
+        web_group = QFrame()
+        web_group.setProperty("class", "settings-group")
+        web_l = QVBoxLayout(web_group)
+        web_l.setSpacing(6)
+        self.lbl_web_search_title = QLabel()
+        self.lbl_web_search_title.setProperty("role", "section-title")
+        web_l.addWidget(self.lbl_web_search_title)
+
+        sx_row = QHBoxLayout()
+        self.lbl_searxng = QLabel()
+        self.searxng_url_edit = QLineEdit()
+        self.searxng_url_edit.setText(str(self.config.get("searxng_url", "") or ""))
+        self.searxng_url_edit.setPlaceholderText("http://127.0.0.1:8888  veya  https://searx.example.org")
+        sx_row.addWidget(self.lbl_searxng)
+        sx_row.addWidget(self.searxng_url_edit, 1)
+        web_l.addLayout(sx_row)
+
+        self.lbl_searxng_hint = QLabel()
+        self.lbl_searxng_hint.setWordWrap(True)
+        self.lbl_searxng_hint.setProperty("role", "model-meta")
+        web_l.addWidget(self.lbl_searxng_hint)
+        layout.addWidget(web_group)
 
         # Donanım Özeti
         hw = HardwareDetector.get_system_summary()
@@ -670,6 +694,12 @@ class SettingsView(QWidget):
         if not self._latest_app_release:
             self.app_version_lbl.setText(i18n.pick(f"Uygulama Sürümü: v{get_current_version()} ({detect_install_mode()})", f"App Version: v{get_current_version()} ({detect_install_mode()})"))
         self.lbl_hw_title.setText(i18n.tr("settings.sys_info_title", "Algılanan Sistem Donanımı"))
+        self.lbl_web_search_title.setText(i18n.pick("🌐 Canlı İnternet Arama & Özel SearXNG", "🌐 Live Web Search & Custom SearXNG"))
+        self.lbl_searxng.setText(i18n.pick("Özel SearXNG URL:", "Custom SearXNG URL:"))
+        self.lbl_searxng_hint.setText(i18n.pick(
+            "Opsiyonel: Kendi yerel/özel SearXNG sunucunuzu girerseniz sohbet arama motoru (web, forum, görsel, video, kitap, files/torrent) 1. sırada sizin sunucunuzu kullanır; boşsa DuckDuckGo + Bing + açık SearXNG + Openverse/Archive/Reddit otomatik çalışır.",
+            "Optional: Enter your own local/private SearXNG URL to prioritize it across web, forum, image, video, book, and files/torrent search; leave empty to use DuckDuckGo + Bing + public SearXNG + Openverse/Archive/Reddit automatically.",
+        ))
         self.lbl_hw_info.setText(i18n.tr("settings.hw_info", ""))
         self.lbl_engines_title.setText(i18n.tr("settings.engines_title", "Kurulu Motorlar"))
         if hasattr(self, "wizard_btn"):
@@ -696,6 +726,7 @@ class SettingsView(QWidget):
         self.config.set("start_in_tray", self.start_in_tray_chk.isChecked())
         self.config.set("autostart", self.autostart_chk.isChecked())
         self.config.set("auto_check_updates", self.auto_update_chk.isChecked())
+        self.config.set("searxng_url", self.searxng_url_edit.text().strip())
         sync_autostart_entry(self.autostart_chk.isChecked(), self.start_in_tray_chk.isChecked())
 
         new_paths = {k: lbl.text() for k, lbl in self.path_inputs.items()}

@@ -172,19 +172,36 @@ LIBRARY_AND_WEB_AGENT_TOOLS = [
         "function": {
             "name": "web_search",
             "description": (
-                "Search the live internet (DuckDuckGo / Wikipedia) for up-to-date information, documentation, "
-                "movie/book details, open-source projects, or news. Returns titles, URLs, and snippets."
+                "Multi-engine live internet search (SearXNG, DuckDuckGo HTML/Lite, Bing, Wikipedia) with vertical specialists. "
+                "Use category='web' for general search, 'forums' for Reddit/HackerNews/StackOverflow/Linux/TR forums, "
+                "'images' for Openverse/Wikimedia/SearXNG images, 'videos' for YouTube/SearXNG videos, "
+                "'books' for Open Library/Project Gutenberg/Internet Archive/arXiv books & papers, "
+                "or 'torrents' for Internet Archive/Academic Torrents/FOSS/SearXNG open torrent & magnet files."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Web search query.",
+                        "description": "Search query.",
+                    },
+                    "category": {
+                        "type": "string",
+                        "enum": ["web", "forums", "images", "videos", "books", "torrents"],
+                        "description": "Search vertical (default 'web').",
+                    },
+                    "engine": {
+                        "type": "string",
+                        "enum": ["auto", "searxng", "duckduckgo", "bing", "wikipedia"],
+                        "description": "Preferred engine when category='web' (default 'auto' combines SearXNG + DuckDuckGo + Bing).",
+                    },
+                    "lang": {
+                        "type": "string",
+                        "description": "Preferred language ('tr' or 'en', default 'tr').",
                     },
                     "max_results": {
                         "type": "integer",
-                        "description": "Maximum results (default 6, max 10).",
+                        "description": "Maximum results (default 8, max 15).",
                     },
                 },
                 "required": ["query"],
@@ -195,7 +212,11 @@ LIBRARY_AND_WEB_AGENT_TOOLS = [
         "type": "function",
         "function": {
             "name": "fetch_webpage",
-            "description": "Fetch and read the clean text content of a public webpage URL returned by web_search or given by the user.",
+            "description": (
+                "Fetch and read the clean article text of a public webpage URL returned by web_search or fetch_rss_news. "
+                "Automatically resolves Google News wrapper URLs (news.google.com/rss/articles/...) to the real publisher page "
+                "and extracts clean article text (JSON-LD articleBody / <article>). Pass title_hint when reading a news headline."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -203,9 +224,17 @@ LIBRARY_AND_WEB_AGENT_TOOLS = [
                         "type": "string",
                         "description": "Public HTTP/HTTPS URL to read.",
                     },
+                    "title_hint": {
+                        "type": "string",
+                        "description": "Optional article headline (strongly recommended for Google News links so the real publisher article is resolved accurately).",
+                    },
+                    "source_domain": {
+                        "type": "string",
+                        "description": "Optional publisher domain/URL (e.g. from RSS source_url).",
+                    },
                     "max_chars": {
                         "type": "integer",
-                        "description": "Maximum text characters to return (default 10000).",
+                        "description": "Maximum text characters to return (default 12000).",
                     },
                 },
                 "required": ["url"],
@@ -217,7 +246,7 @@ LIBRARY_AND_WEB_AGENT_TOOLS = [
         "function": {
             "name": "web_deep_research",
             "description": (
-                "Perform multi-source deep internet research: searches the web, crawls top public pages in parallel, "
+                "Perform multi-source deep internet research: searches across SearXNG/DuckDuckGo/Bing, crawls top public pages in parallel, "
                 "and returns clean cited excerpts from multiple sources so you can synthesize an in-depth report with links."
             ),
             "parameters": {
@@ -235,14 +264,16 @@ LIBRARY_AND_WEB_AGENT_TOOLS = [
         "function": {
             "name": "fetch_rss_news",
             "description": (
-                "Fetch live breaking news, tech feeds (Hacker News, arXiv, Google News), or any custom RSS/Atom feed URL."
+                "Fetch live breaking news & tech feeds with real publisher URLs: supports topics ('teknoloji', 'yapay zeka', 'linux', 'gündem'), "
+                "direct clean feeds ('webtekno', 'technopat', 'shiftdelete', 'bbc', 'phoronix', 'arstechnica', 'hackernews', 'arxiv', 'reddit:linux'), "
+                "Google News, or any custom RSS/Atom URL."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "topic_or_url": {
                         "type": "string",
-                        "description": "Topic keyword (e.g. 'yapay zeka', 'linux', 'hackernews', 'arxiv') or direct RSS/Atom URL.",
+                        "description": "Topic keyword (e.g. 'teknoloji', 'yapay zeka', 'linux', 'webtekno', 'hackernews', 'arxiv') or direct RSS/Atom URL.",
                     },
                     "lang": {"type": "string", "description": "Language code ('tr' or 'en'). Default 'tr'."},
                     "limit": {"type": "integer", "description": "Max items (default 10)."},
@@ -464,117 +495,166 @@ def _decode_ddg_href(href: str) -> str:
     return h
 
 
-def web_search(query: str, max_results: int = 6, timeout: int = 12) -> dict:
+def web_search(
+    query: str,
+    max_results: int = 8,
+    timeout: int = 12,
+    category: str = "web",
+    engine: str = "auto",
+    lang: str = "tr",
+) -> dict:
     """
-    Canlı internet araması yapar (DuckDuckGo HTML + Wikipedia API yedeği — API anahtarı gerekmez).
+    Çok-motorlu canlı internet araması ve dikey uzman aramaları:
+      - category='web'      : SearXNG + DuckDuckGo (HTML/Lite) + Bing RSS + Wikipedia
+      - category='forums'   : Reddit, Hacker News, StackOverflow, Linux/TR forumları
+      - category='images'   : Openverse, Wikimedia Commons, SearXNG görsel araması
+      - category='videos'   : SearXNG video, YouTube video araması
+      - category='books'    : Open Library, Project Gutenberg, Internet Archive, arXiv
+      - category='torrents' : Internet Archive .torrent, Academic Torrents, FOSS & SearXNG files
     """
-    q = (query or "").strip()
-    if not q:
-        return {"ok": False, "error": "Boş arama sorgusu.", "results": []}
-    limit = max(1, min(10, int(max_results or 6)))
-    headers = {
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
-        "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
-    }
-    results = []
+    from core.web_search_engines import search_internet_vertical
+    return search_internet_vertical(
+        query=query,
+        category=category,
+        max_results=max_results,
+        lang=lang,
+        engine=engine,
+        timeout=timeout,
+    )
 
-    # 1) DuckDuckGo HTML arama
-    try:
-        r = requests.post(
-            "https://html.duckduckgo.com/html/",
-            data={"q": q, "kl": "wt-wt"},
-            headers=headers,
+
+def fetch_webpage(
+    url: str,
+    max_chars: int = 12000,
+    timeout: int = 12,
+    title_hint: str = "",
+    source_domain: str = "",
+) -> dict:
+    """
+    Genel bir web sayfasının temiz makale metnini okur (SSRF korumalı):
+      - Google News aracı linklerini (news.google.com/rss/articles/...) otomatik olarak gerçek yayıncı adresine çözer.
+      - JSON-LD articleBody / <article> / <main> öncelikli temiz içerik çıkarır.
+    """
+    from core.web_search_engines import (
+        DEFAULT_BROWSER_HEADERS,
+        extract_clean_article,
+        resolve_google_news_url,
+    )
+
+    target_url = (url or "").strip()
+    ok_u, err_u = _is_safe_public_url(target_url)
+    if not ok_u:
+        return {"ok": False, "url": target_url, "error": err_u}
+
+    # Google News sarmalayıcı linki ise önce gerçek yayıncı adresini çöz
+    resolved_from_gn = False
+    if "news.google.com" in (urlparse(target_url).hostname or "").lower():
+        real_u = resolve_google_news_url(
+            target_url,
+            title=title_hint,
+            source_domain=source_domain,
             timeout=timeout,
         )
-        if r.status_code == 200 and r.text:
-            link_pat = re.compile(r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', re.DOTALL | re.IGNORECASE)
-            snip_pat = re.compile(r'class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>', re.DOTALL | re.IGNORECASE)
-            links = link_pat.findall(r.text)
-            snips = snip_pat.findall(r.text)
-            for idx, (href, raw_title) in enumerate(links[:limit]):
-                title = html.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
-                url = _decode_ddg_href(href)
-                snip = html.unescape(re.sub(r"<[^>]+>", "", snips[idx])).strip() if idx < len(snips) else ""
-                if title and url.startswith(("http://", "https://")):
-                    results.append({"title": title, "url": url, "snippet": snip})
-    except Exception:
-        pass
+        if real_u:
+            ok_r, _ = _is_safe_public_url(real_u)
+            if ok_r:
+                target_url = real_u
+                resolved_from_gn = True
 
-    # 2) Yedek: Wikipedia OpenSearch API (DDG geçici yanıt vermezse)
-    if not results:
-        for lang in ("tr", "en"):
-            try:
-                rw = requests.get(
-                    f"https://{lang}.wikipedia.org/w/api.php",
-                    params={"action": "opensearch", "search": q, "limit": str(limit), "format": "json"},
-                    headers={"User-Agent": "Linux-AI-Studio/1.0"},
-                    timeout=8,
-                )
-                if rw.status_code == 200:
-                    data = rw.json()
-                    if isinstance(data, list) and len(data) >= 4:
-                        for t, d, u in zip(data[1], data[2], data[3]):
-                            results.append({"title": t, "url": u, "snippet": d})
-                if results:
-                    break
-            except Exception:
-                continue
-
-    return {"ok": True, "query": q, "count": len(results), "results": results[:limit]}
-
-
-def fetch_webpage(url: str, max_chars: int = 10000, timeout: int = 12) -> dict:
-    """Genel bir web sayfasının temiz metnini okur (SSRF korumalı)."""
-    ok_u, err_u = _is_safe_public_url(url)
-    if not ok_u:
-        return {"ok": False, "url": url, "error": err_u}
+    lim = max(1000, min(25000, int(max_chars or 12000)))
     try:
         r = requests.get(
-            url,
-            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"},
+            target_url,
+            headers=DEFAULT_BROWSER_HEADERS,
             timeout=timeout,
             allow_redirects=True,
         )
         r.raise_for_status()
-        raw = r.text[:250000]
-        tm = re.search(r"<title[^>]*>(.*?)</title>", raw, flags=re.DOTALL | re.IGNORECASE)
-        title = html.unescape(re.sub(r"\s+", " ", tm.group(1))).strip() if tm else url
-        cleaned = re.sub(r"<(script|style|noscript|svg|nav|footer|header)[^>]*>.*?</\1>", " ", raw, flags=re.DOTALL | re.IGNORECASE)
-        cleaned = re.sub(r"<(br|p|div|li|tr|h[1-6])[^>]*>", "\n", cleaned, flags=re.IGNORECASE)
-        cleaned = html.unescape(re.sub(r"<[^>]+>", " ", cleaned))
-        cleaned = re.sub(r"[ \t\r\f\v]+", " ", cleaned)
-        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
-        return {"ok": True, "url": r.url, "title": title, "content": cleaned[:max(1000, min(25000, int(max_chars or 10000)))]}
+        final_url = str(getattr(r, "url", "") or target_url)
+        if final_url != target_url:
+            ok_f, err_f = _is_safe_public_url(final_url)
+            if not ok_f:
+                return {"ok": False, "url": target_url, "error": err_f}
+
+        title, content = extract_clean_article(r.text, url=final_url, max_chars=lim)
+
+        # Hâlâ Google News kabuğu veya çok kısa JS duvarı döndüyse ve başlık ipucu varsa arama motorundan gerçek haberi çek
+        if (
+            (len(content) < 120 or "news.google.com" in final_url.lower() or title.lower() in ("google news", "google haberler"))
+            and title_hint
+            and not resolved_from_gn
+        ):
+            alt_u = resolve_google_news_url("", title=title_hint, source_domain=source_domain, timeout=timeout)
+            if alt_u and alt_u != final_url and _is_safe_public_url(alt_u)[0]:
+                r2 = requests.get(alt_u, headers=DEFAULT_BROWSER_HEADERS, timeout=timeout, allow_redirects=True)
+                if r2.status_code == 200 and r2.text:
+                    t2, c2 = extract_clean_article(r2.text, url=str(getattr(r2, "url", "") or alt_u), max_chars=lim)
+                    if len(c2) > len(content):
+                        title, content, final_url = t2, c2, str(getattr(r2, "url", "") or alt_u)
+                        resolved_from_gn = True
+
+        return {
+            "ok": True,
+            "url": final_url,
+            "resolved_from_google_news": resolved_from_gn,
+            "title": title,
+            "content": content,
+        }
     except Exception as e:
-        return {"ok": False, "url": url, "error": str(e)}
+        # Doğrudan erişim engellendiyse (ör. 403/timeout) ve başlık ipucu varsa alternatif kaynak ara
+        if title_hint and not resolved_from_gn:
+            alt_u = resolve_google_news_url("", title=title_hint, source_domain="", timeout=timeout)
+            if alt_u and alt_u != target_url and _is_safe_public_url(alt_u)[0]:
+                try:
+                    r2 = requests.get(alt_u, headers=DEFAULT_BROWSER_HEADERS, timeout=timeout, allow_redirects=True)
+                    r2.raise_for_status()
+                    t2, c2 = extract_clean_article(r2.text, url=str(getattr(r2, "url", "") or alt_u), max_chars=lim)
+                    if c2:
+                        return {
+                            "ok": True,
+                            "url": str(getattr(r2, "url", "") or alt_u),
+                            "resolved_from_google_news": True,
+                            "title": t2,
+                            "content": c2,
+                        }
+                except Exception:
+                    pass
+        return {"ok": False, "url": target_url, "error": str(e)}
 
 
 def web_deep_research(topic: str, max_sources: int = 4, timeout: int = 12) -> dict:
     """
     Çok kaynaklı derin internet araştırması:
-    Arama yapar, en iyi kamuya açık sayfaları paralel okur ve kaynakçalı özet dosya döndürür.
+    Çoklu arama motoruyla arar, en iyi kamuya açık sayfaları paralel okur ve kaynakçalı özet döndürür.
     """
     q = (topic or "").strip()
     if not q:
         return {"ok": False, "error": "Araştırma konusu boş.", "sources": []}
     n_src = max(2, min(5, int(max_sources or 4)))
-    sr = web_search(q, max_results=n_src + 2, timeout=timeout)
+    sr = web_search(q, max_results=n_src + 3, timeout=timeout)
     candidates = [r for r in (sr.get("results") or []) if r.get("url")][:n_src]
     if not candidates:
         return {"ok": False, "topic": q, "error": "İnternet araması sonuç döndürmedi.", "sources": []}
 
     def _crawl(item):
-        pg = fetch_webpage(item["url"], max_chars=4500, timeout=timeout)
+        pg = fetch_webpage(
+            item["url"],
+            max_chars=4500,
+            timeout=timeout,
+            title_hint=str(item.get("title") or ""),
+        )
         if pg.get("ok") and pg.get("content"):
             return {
                 "title": pg.get("title") or item.get("title", ""),
                 "url": pg.get("url") or item["url"],
+                "engine": item.get("engine", ""),
                 "snippet": item.get("snippet", ""),
                 "excerpt": pg["content"][:3800],
             }
         return {
             "title": item.get("title", ""),
             "url": item["url"],
+            "engine": item.get("engine", ""),
             "snippet": item.get("snippet", ""),
             "excerpt": item.get("snippet", ""),
         }
@@ -586,66 +666,88 @@ def web_deep_research(topic: str, max_sources: int = 4, timeout: int = 12) -> di
 
 
 def fetch_rss_news(topic_or_url: str, lang: str = "tr", limit: int = 10, timeout: int = 12) -> dict:
-    """Canlı RSS/Atom haberleri (Google News, Hacker News, arXiv veya özel RSS URL) çeker."""
+    """
+    Canlı RSS/Atom haberleri:
+      - Doğrudan temiz yayıncı akışları (Webtekno, Technopat, ShiftDelete, BBC Türkçe, Phoronix, Ars Technica, HN, arXiv, Reddit)
+      - Google News RSS (<source> yayıncı URL'si ve base64 link çözümleme destekli)
+      - Herhangi bir özel RSS/Atom adresi
+    """
+    from core.web_search_engines import DIRECT_RSS_PRESETS, NAMED_RSS_SHORTCUTS, parse_rss_feed_xml
+
     raw_in = (topic_or_url or "").strip()
     if not raw_in:
         return {"ok": False, "error": "Konu veya RSS adresi boş.", "items": []}
     lim = max(1, min(20, int(limit or 10)))
     low = raw_in.lower()
+    lg = (lang or "tr").lower()
+
+    # 1) Doğrudan URL, kısayol veya Reddit alt dizini
+    feed_targets = []  # [(source_label, feed_url)]
     if raw_in.startswith(("http://", "https://")):
         ok_u, err_u = _is_safe_public_url(raw_in)
         if not ok_u:
             return {"ok": False, "error": err_u, "items": []}
-        feed_url = raw_in
-    elif low in ("hn", "hackernews", "hacker news"):
-        feed_url = "https://hnrss.org/frontpage"
+        feed_targets.append(("", raw_in))
+    elif low in NAMED_RSS_SHORTCUTS:
+        feed_targets.append((raw_in, NAMED_RSS_SHORTCUTS[low]))
     elif low.startswith("arxiv"):
         cat = low.split(":", 1)[1].strip() if ":" in low else "cs.AI"
-        feed_url = f"https://rss.arxiv.org/rss/{quote_plus(cat)}"
+        feed_targets.append((f"arXiv:{cat}", f"https://rss.arxiv.org/rss/{quote_plus(cat)}"))
+    elif low.startswith("reddit:"):
+        sub = re.sub(r"[^a-zA-Z0-9_]+", "", raw_in.split(":", 1)[1].strip())
+        if sub:
+            feed_targets.append((f"r/{sub}", f"https://www.reddit.com/r/{sub}/.rss"))
     else:
-        lg = (lang or "tr").lower()
-        if lg.startswith("tr"):
-            feed_url = f"https://news.google.com/rss/search?q={quote_plus(raw_in)}&hl=tr&gl=TR&ceid=TR:tr"
-        else:
-            feed_url = f"https://news.google.com/rss/search?q={quote_plus(raw_in)}&hl=en-US&gl=US&ceid=US:en"
+        # Geniş teknoloji/gündem sorgularında Google News'e ek olarak gerçek yayıncı linkli doğrudan RSS kaynaklarını da ekle!
+        if any(k in low for k in ("teknoloji", "tech", "bilim", "yazılım", "yapay zeka")):
+            preset_key = "tr_tech" if lg.startswith("tr") else "en_tech"
+            feed_targets.extend(DIRECT_RSS_PRESETS[preset_key])
+        elif any(k in low for k in ("gündem", "son dakika", "dünya", "world news", "breaking")):
+            preset_key = "tr_news" if lg.startswith("tr") else "en_news"
+            feed_targets.extend(DIRECT_RSS_PRESETS[preset_key])
 
-    try:
+        if lg.startswith("tr"):
+            gn_url = f"https://news.google.com/rss/search?q={quote_plus(raw_in)}&hl=tr&gl=TR&ceid=TR:tr"
+        else:
+            gn_url = f"https://news.google.com/rss/search?q={quote_plus(raw_in)}&hl=en-US&gl=US&ceid=US:en"
+        feed_targets.append(("", gn_url))
+
+    primary_feed_url = feed_targets[0][1]
+    all_items = []
+    seen_titles = set()
+    last_err = ""
+
+    def _pull_one(src_lbl: str, f_url: str) -> list:
         r = requests.get(
-            feed_url,
-            headers={"User-Agent": "Linux-AI-Studio/1.0 (+RSS)"},
+            f_url,
+            headers={"User-Agent": "Linux-AI-Studio/2.0 (+RSS)"},
             timeout=timeout,
         )
         r.raise_for_status()
-        root = ET.fromstring(r.content)
-        items = []
-        # RSS <item> veya Atom <entry>
-        for el in root.iter():
-            tag = el.tag.split("}")[-1].lower()
-            if tag not in ("item", "entry"):
-                continue
-            title = ""
-            link = ""
-            pub = ""
-            desc = ""
-            for ch in el:
-                ct = ch.tag.split("}")[-1].lower()
-                if ct == "title" and (ch.text or "").strip():
-                    title = html.unescape(ch.text.strip())
-                elif ct == "link":
-                    href = ch.attrib.get("href", "").strip()
-                    link = href or (ch.text or "").strip()
-                elif ct in ("pubdate", "published", "updated") and (ch.text or "").strip():
-                    pub = ch.text.strip()[:32]
-                elif ct in ("description", "summary") and (ch.text or "").strip():
-                    desc = html.unescape(re.sub(r"<[^>]+>", " ", ch.text)).strip()
-                    desc = re.sub(r"\s+", " ", desc)[:240]
-            if title:
-                items.append({"title": title, "url": link, "published": pub, "summary": desc})
-            if len(items) >= lim:
-                break
-        return {"ok": True, "feed_url": feed_url, "count": len(items), "items": items}
-    except Exception as e:
-        return {"ok": False, "feed_url": feed_url, "error": str(e), "items": []}
+        return parse_rss_feed_xml(r.content, limit=lim, source_override=src_lbl)
+
+    if len(feed_targets) == 1:
+        try:
+            all_items = _pull_one(*feed_targets[0])
+        except Exception as e:
+            return {"ok": False, "feed_url": primary_feed_url, "error": str(e), "items": []}
+    else:
+        with ThreadPoolExecutor(max_workers=min(4, len(feed_targets))) as ex:
+            futs = [ex.submit(_pull_one, lbl, u) for lbl, u in feed_targets]
+            for fut in futs:
+                try:
+                    for it in fut.result(timeout=timeout + 2):
+                        tk = it["title"].lower()[:70]
+                        if tk not in seen_titles:
+                            seen_titles.add(tk)
+                            all_items.append(it)
+                except Exception as e:
+                    last_err = str(e)
+
+    if not all_items and last_err:
+        return {"ok": False, "feed_url": primary_feed_url, "error": last_err, "items": []}
+
+    return {"ok": True, "feed_url": primary_feed_url, "count": len(all_items[:lim]), "items": all_items[:lim]}
 
 
 def _vtt_or_srt_to_timestamped_lines(raw_text: str, max_chars: int = 24000) -> str:
