@@ -257,6 +257,22 @@ class SettingsView(QWidget):
             self.font_val_labels[region] = val_lbl
 
         fg.addLayout(f_grid)
+
+        ff_row = QHBoxLayout()
+        self.lbl_chat_font_family = QLabel()
+        self.chat_font_family_combo = QComboBox()
+        self.chat_font_family_combo.addItem("", "")
+        for fam in ("Inter", "Noto Sans", "Ubuntu", "DejaVu Sans", "Liberation Sans", "JetBrains Mono"):
+            self.chat_font_family_combo.addItem(fam, fam)
+        saved_ff = str(self.config.get("chat_font_family", "") or "")
+        ff_idx = self.chat_font_family_combo.findData(saved_ff)
+        self.chat_font_family_combo.setCurrentIndex(ff_idx if ff_idx >= 0 else 0)
+        self.chat_font_family_combo.currentIndexChanged.connect(self._on_chat_font_family_changed)
+        ff_row.addWidget(self.lbl_chat_font_family)
+        ff_row.addWidget(self.chat_font_family_combo)
+        ff_row.addStretch()
+        fg.addLayout(ff_row)
+
         layout.addWidget(font_group)
 
         # Canlı İnternet & Özel SearXNG Sunucusu
@@ -374,14 +390,34 @@ class SettingsView(QWidget):
         self.config.set("font_sizes", fs)
         self.on_appearance_changed(self.theme_combo.currentData(), fs)
 
+    def _on_chat_font_family_changed(self):
+        ff = str(self.chat_font_family_combo.currentData() or "")
+        self.config.set("chat_font_family", ff)
+        self.on_appearance_changed(self.theme_combo.currentData(), self._current_font_sizes())
+
+    def sync_chat_font_slider(self, size_px: int):
+        """Sohbette Ctrl+/Ctrl-/Ctrl+0 ile değiştirilen yazı boyutunu Ayarlar kaydırıcısına yansıtır."""
+        sl = self.font_sliders.get("chat")
+        vl = self.font_val_labels.get("chat")
+        if sl is not None and vl is not None:
+            clamped = max(sl.minimum(), min(sl.maximum(), int(size_px)))
+            sl.blockSignals(True)
+            sl.setValue(clamped)
+            vl.setText(f"{int(size_px)} px")
+            sl.blockSignals(False)
+
     def _reset_font_sizes(self):
         for region, default_val in DEFAULT_FONT_SIZES.items():
             self.font_sliders[region].blockSignals(True)
             self.font_sliders[region].setValue(default_val)
             self.font_val_labels[region].setText(f"{default_val} px")
             self.font_sliders[region].blockSignals(False)
+        self.chat_font_family_combo.blockSignals(True)
+        self.chat_font_family_combo.setCurrentIndex(0)
+        self.chat_font_family_combo.blockSignals(False)
         fs = self._current_font_sizes()
         self.config.set("font_sizes", fs)
+        self.config.set("chat_font_family", "")
         self.on_appearance_changed(self.theme_combo.currentData(), fs)
 
     def _create_hardware_allocation_tab(self) -> QWidget:
@@ -683,6 +719,10 @@ class SettingsView(QWidget):
 
         self.lbl_fonts_section.setText(i18n.tr("settings.fonts_section", "Bölgesel Yazı Boyutu Ayarları"))
         self.reset_fonts_btn.setText(i18n.tr("settings.font_reset", "Varsayılana Sıfırla"))
+        self.lbl_chat_font_family.setText(i18n.pick("Sohbet Yazı Tipi Ailesi:", "Chat Font Family:"))
+        self.chat_font_family_combo.blockSignals(True)
+        self.chat_font_family_combo.setItemText(0, i18n.pick("Sistem Varsayılanı", "System Default"))
+        self.chat_font_family_combo.blockSignals(False)
         for r in self.FONT_REGIONS:
             self.font_labels[r].setText(i18n.tr(f"settings.font_{r}", r))
 
@@ -722,6 +762,7 @@ class SettingsView(QWidget):
         self.config.set("language", self.lang_combo.currentData())
         self.config.set("theme", self.theme_combo.currentData())
         self.config.set("font_sizes", self._current_font_sizes())
+        self.config.set("chat_font_family", str(self.chat_font_family_combo.currentData() or ""))
         self.config.set("minimize_to_tray", self.tray_chk.isChecked())
         self.config.set("start_in_tray", self.start_in_tray_chk.isChecked())
         self.config.set("autostart", self.autostart_chk.isChecked())

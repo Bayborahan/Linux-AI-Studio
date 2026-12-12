@@ -17,11 +17,110 @@ import ipaddress
 import json
 import re
 import socket
+import threading
+import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
 import requests
+
+# ---------------------------------------------------------------------------
+# Oturum İçi Web Önbelleği (10 dk TTL) & Alan Adı Nazik Hız Sınırı (Polite Throttling)
+# ---------------------------------------------------------------------------
+_WEB_CACHE_LOCK = threading.Lock()
+_WEB_CACHE = {}           # key -> (ts_monotonic, value_dict)
+_WEB_CACHE_TTL = 600.0    # 10 dakika
+_WEB_CACHE_MAX = 160
+
+_DOMAIN_LOCK = threading.Lock()
+_DOMAIN_LAST_HIT = {}     # host -> monotonic timestamp
+_DOMAIN_MIN_GAP = 0.65    # Aynı alan adına peş peşe aşırı yüklenmeyi önleyen nazik bekleme (sn)
+
+
+def clear_web_cache() -> None:
+    """Oturum içi web önbelleğini temizler (testler veya manuel yenileme için)."""
+    with _WEB_CACHE_LOCK:
+        _WEB_CACHE.clear()
+
+
+def web_cache_get(key: str):
+    if not key:
+        return None
+    now = time.monotonic()
+    with _WEB_CACHE_LOCK:
+        entry = _WEB_CACHE.get(key)
+        if not entry:
+            return None
+        ts, val = entry
+        if (now - ts) > _WEB_CACHE_TTL:
+            _WEB_CACHE.pop(key, None)
+            return None
+        return dict(val) if isinstance(val, dict) else val
+
+
+def web_cache_set(key: str, val) -> None:
+    if not key:
+        return
+    now = time.monotonic()
+    with _WEB_CACHE_LOCK:
+        if len(_WEB_CACHE) >= _WEB_CACHE_MAX:
+            # En eski %25 girdiyi temizle
+            oldest = sorted(_WEB_CACHE.items(), key=lambda kv: kv[1][0])[: max(1, _WEB_CACHE_MAX // 4)]
+            for k_old, _ in oldest:
+                _WEB_CACHE.pop(k_old, None)
+        _WEB_CACHE[key] = (now, dict(val) if isinstance(val, dict) else val)
+
+
+def polite_domain_wait(url: str, min_gap: float = _DOMAIN_MIN_GAP) -> None:
+    """Aynı alan adına art arda hızlı istek atıp geçici 429/403 hız sınırı yememek için nazik bekleme."""
+    try:
+        host = (urlparse(url).hostname or "").strip().lower()
+    except Exception:
+        return
+    if not host or host in ("127.0.0.1", "localhost"):
+        return
+    sleep_for = 0.0
+    with _DOMAIN_LOCK:
+        now = time.monotonic()
+        last = _DOMAIN_LAST_HIT.get(host, 0.0)
+        elapsed = now - last
+        if elapsed < min_gap:
+            sleep_for = min_gap - elapsed
+            _DOMAIN_LAST_HIT[host] = now + sleep_for
+        else:
+            _DOMAIN_LAST_HIT[host] = now
+    if sleep_for > 0.0:
+        time.sleep(min(sleep_for, 1.5))
+
+
+def fetch_wayback_snapshot_url(target_url: str, timeout: int = 8) -> str:
+    """
+    Bir haber/makale sayfası geçici 403/429/503 döndürdüğünde Internet Archive
+    Wayback Machine kamuya açık arşiv kopyasının URL'sini (varsa) döndürür.
+    """
+    u = (target_url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return ""
+    try:
+        r = requests.get(
+            "https://archive.org/wayback/available",
+            params={"url": u},
+            headers=API_HEADERS,
+            timeout=timeout,
+        )
+        if r.status_code != 200:
+            return ""
+        data = r.json()
+        closest = ((data.get("archived_snapshots") or {}).get("closest") or {})
+        if closest.get("available") and closest.get("url"):
+            snap = str(closest["url"]).strip()
+            if snap.startswith("http://"):
+                snap = "https://" + snap[7:]
+            return snap
+    except Exception:
+        pass
+    return ""
 
 DEFAULT_BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",

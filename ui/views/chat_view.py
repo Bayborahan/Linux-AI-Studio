@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtGui import QPixmap, QKeySequence, QShortcut
 from PyQt6.QtCore import Qt, QSize, QTimer, QEvent, pyqtSlot, pyqtSignal, QThread
 from core.llama_engine import LlamaEngineManager
-from core.config_manager import ConfigManager
+from core.config_manager import ConfigManager, DEFAULT_FONT_SIZES
 from core.model_config_store import ModelConfigStore
 from core.rag_manager import RAGManager
 from core.i18n import i18n
@@ -77,6 +77,7 @@ from ui.widgets.chat_artifacts import (
     UserTurnWidget,
     AssistantTurnWidget
 )
+from ui.widgets.web_result_cards import InlineWebGalleryCard
 
 CHATS_DB_PATH = Path(os.path.expanduser("~/.config/linux_ai_studio/chats.json"))
 
@@ -529,6 +530,7 @@ class ChatView(QWidget):
     studio_log_received = pyqtSignal(str, str)                  # (category, log_line)
     play_library_music_requested = pyqtSignal(list, int)        # (tracks_list, start_idx)
     seek_library_music_requested = pyqtSignal(int)              # (seconds,)
+    chat_font_changed = pyqtSignal(dict)                        # font_sizes dict (Ctrl+/Ctrl-/Ctrl+0)
     _lib_web_tools_done = pyqtSignal(list, list)                # (tool_msgs, media_cards_to_open)
     _voice_done = pyqtSignal(dict)                              # (transcribe_result,)
     _council_step_done = pyqtSignal(object, str, str, bool)     # (card, role_key, text, finished_all)
@@ -820,6 +822,10 @@ class ChatView(QWidget):
         self._search_idx = -1
         QShortcut(QKeySequence("Ctrl+F"), self).activated.connect(self._open_chat_search)
         QShortcut(QKeySequence("Escape"), self.chat_search_bar).activated.connect(self._close_chat_search)
+        QShortcut(QKeySequence("Ctrl++"), self).activated.connect(lambda: self._adjust_chat_font(1))
+        QShortcut(QKeySequence("Ctrl+="), self).activated.connect(lambda: self._adjust_chat_font(1))
+        QShortcut(QKeySequence("Ctrl+-"), self).activated.connect(lambda: self._adjust_chat_font(-1))
+        QShortcut(QKeySequence("Ctrl+0"), self).activated.connect(lambda: self._adjust_chat_font(0))
 
         # Mesaj ve Etkileşimli Kart Akış Alanı
         self.scroll_area = QScrollArea()
@@ -2469,13 +2475,22 @@ class ChatView(QWidget):
                             res = {"ok": False, "error": f"Bilinmeyen action: {act}"}
 
                     elif fn_name == "web_search":
+                        q_ws = str(args.get("query") or "")
+                        cat_ws = str(args.get("category") or "web").strip().lower()
                         res = web_search(
-                            str(args.get("query") or ""),
+                            q_ws,
                             max_results=int(args.get("max_results") or 8),
-                            category=str(args.get("category") or "web"),
+                            category=cat_ws,
                             engine=str(args.get("engine") or "auto"),
                             lang=str(args.get("lang") or i18n.current_lang or "tr"),
                         )
+                        if cat_ws in ("images", "videos", "books", "torrents") and res.get("ok") and res.get("results"):
+                            media_cards.append({
+                                "media_type": "web_gallery",
+                                "category": cat_ws,
+                                "query": q_ws,
+                                "results": list(res["results"])[:6],
+                            })
 
                     elif fn_name == "fetch_webpage":
                         res = fetch_webpage(
@@ -2604,6 +2619,21 @@ class ChatView(QWidget):
             self._scroll_to_bottom()
             return
 
+        if mtype == "web_gallery":
+            card = InlineWebGalleryCard(
+                category=str(payload.get("category") or "web"),
+                query=str(payload.get("query") or ""),
+                results=payload.get("results") or [],
+                parent=self.messages_widget,
+            )
+            card.summarize_video_requested.connect(self._on_summarize_web_video)
+            h = QHBoxLayout()
+            h.addWidget(card, 92)
+            h.addStretch(8)
+            self.messages_layout.addLayout(h)
+            self._scroll_to_bottom()
+            return
+
         fp = str(payload.get("file_path") or "")
         if not fp or not os.path.exists(fp):
             return
@@ -2642,6 +2672,26 @@ class ChatView(QWidget):
             h.addStretch(8)
             self.messages_layout.addLayout(h)
             self._scroll_to_bottom()
+
+    def _on_summarize_web_video(self, url: str, title: str):
+        if not url:
+            return
+        prompt = i18n.pick(
+            f"Şu YouTube videosunun altyazısını çekip zaman damgalarıyla detaylı özetle: {title} ({url})",
+            f"Fetch the transcript of this YouTube video and summarize it with timestamps: {title} ({url})",
+        )
+        self.ask_about_library_item(prompt, {"url": url, "title": title})
+
+    def _adjust_chat_font(self, delta: int):
+        """Sohbet içinde Ctrl+/Ctrl-/Ctrl+0 ile anlık yazı boyutu yakınlaştırma (10..24 px)."""
+        fs = dict(self.config.get_font_sizes())
+        cur = int(fs.get("chat", DEFAULT_FONT_SIZES["chat"]))
+        new_sz = DEFAULT_FONT_SIZES["chat"] if delta == 0 else max(10, min(24, cur + int(delta)))
+        if new_sz == cur and delta != 0:
+            return
+        fs["chat"] = new_sz
+        self.config.set("font_sizes", fs)
+        self.chat_font_changed.emit(fs)
 
     def ask_about_library_item(self, prompt_text: str, item: dict):
         """Kütüphane sekmesindeki 'Sohbette Özetle' butonundan gelen istemi doğrudan sohbete iletir."""

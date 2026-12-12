@@ -1323,7 +1323,7 @@ class InlineDiffCard(QFrame):
             else:
                 html_lines.append(f'<div style="color:#cbd5e1;">{esc}</div>')
         view.setHtml(
-            '<pre style="margin:0; font-family:monospace; font-size:12px; white-space:pre-wrap;">'
+            '<pre style="margin:0; font-family:monospace; white-space:pre-wrap;">'
             + "".join(html_lines)
             + "</pre>"
         )
@@ -1377,10 +1377,10 @@ class InlineMathCard(QFrame):
                 return
 
         txt_lbl = QLabel(pretty_format_latex(self.raw_latex))
+        txt_lbl.setProperty("role", "math-body")
         txt_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         txt_lbl.setWordWrap(True)
         txt_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        txt_lbl.setStyleSheet("font-size: 16px; font-weight: 600; padding: 6px 8px; color: #f8fafc;")
         layout.addWidget(txt_lbl)
 
     def _copy(self):
@@ -1737,9 +1737,9 @@ class UserTurnWidget(QWidget):
             bf.addLayout(att_grid)
 
         txt_lbl = QLabel(display_text)
+        txt_lbl.setProperty("role", "user-chat-body")
         txt_lbl.setWordWrap(True)
         txt_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        txt_lbl.setStyleSheet("color: #ffffff; background: transparent;")
         bf.addWidget(txt_lbl)
         bubble_frame.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
 

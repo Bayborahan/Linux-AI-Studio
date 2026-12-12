@@ -239,6 +239,94 @@ class TestMultiEngineWebSearchAndNews(unittest.TestCase):
             finally:
                 ConfigManager._instance = prev
 
+    def test_web_session_cache_and_wayback_fallback(self):
+        from core.web_search_engines import clear_web_cache
+        clear_web_cache()
+        url_ok = "https://example.org/cached-article"
+        html_ok = "<html><head><title>Önbellek Test</title></head><body><article><p>" + ("Temiz içerik satırı. " * 20) + "</p></article></body></html>"
+        fake_r = MagicMock(status_code=200, text=html_ok, url=url_ok)
+        fake_r.raise_for_status = MagicMock()
+
+        with patch("core.web_tools.requests.get", return_value=fake_r) as m_get, \
+             patch("core.web_search_engines.polite_domain_wait"):
+            r1 = fetch_webpage(url_ok)
+            r2 = fetch_webpage(url_ok)
+        self.assertTrue(r1["ok"] and not r1.get("from_cache"))
+        self.assertTrue(r2["ok"] and r2.get("from_cache"))
+        self.assertEqual(m_get.call_count, 1)
+
+        # HTTP 403 alan bir sayfa için Wayback Machine açık arşiv yedeği devreye girmeli!
+        url_403 = "https://example.org/rate-limited-news"
+        snap_url = "https://web.archive.org/web/20261212/https://example.org/rate-limited-news"
+        snap_html = "<html><head><title>Arşiv Haber</title></head><body><article><p>" + ("Internet Archive yedek metni. " * 20) + "</p></article></body></html>"
+
+        def _fake_get_wb(u, **kw):
+            if u == url_403:
+                resp = MagicMock(status_code=403)
+                resp.raise_for_status.side_effect = RuntimeError("403 Forbidden")
+                return resp
+            if u == snap_url:
+                resp = MagicMock(status_code=200, text=snap_html, url=snap_url)
+                resp.raise_for_status = MagicMock()
+                return resp
+            raise RuntimeError("unexpected")
+
+        with patch("core.web_tools.requests.get", side_effect=_fake_get_wb), \
+             patch("core.web_search_engines.fetch_wayback_snapshot_url", return_value=snap_url), \
+             patch("core.web_search_engines.polite_domain_wait"):
+            r_wb = fetch_webpage(url_403)
+        self.assertTrue(r_wb["ok"])
+        self.assertTrue(r_wb.get("via_wayback"))
+        self.assertEqual(r_wb.get("archive_url"), snap_url)
+        self.assertIn("Internet Archive yedek metni", r_wb["content"])
+        clear_web_cache()
+
+    def test_chat_typography_scaling_and_inline_web_gallery_card(self):
+        from PyQt6.QtWidgets import QApplication
+        from ui.styles import get_stylesheet
+        from ui.widgets.web_result_cards import InlineWebGalleryCard
+
+        qss = get_stylesheet(theme="dark", font_sizes={"chat": 20}, chat_font_family="JetBrains Mono")
+        self.assertIn('QLabel[role="user-chat-body"]', qss)
+        self.assertIn("font-size: 20px;", qss)
+        self.assertIn("font-size: 18px;", qss)  # code-card proportional scaling (20 - 2)
+        self.assertIn("font-size: 23px;", qss)  # math-body proportional scaling (20 + 3)
+        self.assertIn('font-family: "JetBrains Mono"', qss)
+
+        app = QApplication.instance() or QApplication([])
+        vid_card = InlineWebGalleryCard(
+            category="videos",
+            query="linux vulkan",
+            results=[{
+                "title": "Linux Vulkan Guide",
+                "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "engine": "youtube-bing",
+            }],
+            fetch_thumbs=False,
+        )
+        emitted = []
+        vid_card.summarize_video_requested.connect(lambda u, t: emitted.append((u, t)))
+        vid_card.summarize_video_requested.emit("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "Linux Vulkan Guide")
+        self.assertEqual(len(emitted), 1)
+        vid_card.deleteLater()
+
+        tor_card = InlineWebGalleryCard(
+            category="torrents",
+            query="ubuntu",
+            results=[{
+                "title": "[AcademicTorrents] Open Dataset",
+                "url": "https://academictorrents.com/details/abc",
+                "torrent_url": "https://academictorrents.com/download/abc.torrent",
+                "magnet": "magnet:?xt=urn:btih:" + "a" * 40,
+                "size": "1.2 GB",
+                "seeders": 25,
+                "engine": "academictorrents",
+            }],
+            fetch_thumbs=False,
+        )
+        tor_card.deleteLater()
+        app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,6 @@
 from core.config_manager import DEFAULT_FONT_SIZES
 
-def get_stylesheet(theme: str = "dark", font_sizes: dict = None) -> str:
+def get_stylesheet(theme: str = "dark", font_sizes: dict = None, chat_font_family: str = "") -> str:
     is_dark = (theme != "light")
 
     fs = dict(DEFAULT_FONT_SIZES)
@@ -16,6 +16,9 @@ def get_stylesheet(theme: str = "dark", font_sizes: dict = None) -> str:
     fs_chat = fs["chat"]
     fs_models = fs["models"]
     fs_term = fs["terminal"]
+
+    safe_ff = (chat_font_family or "").replace('"', "").replace(";", "").replace("\n", "").strip()
+    chat_ff_css = f'font-family: "{safe_ff}", "Inter", "Noto Sans", sans-serif;' if safe_ff else ""
 
     if is_dark:
         bg_main = "#1a1b1e"
@@ -215,6 +218,7 @@ QScrollArea, QScrollArea > QWidget > QWidget {{
 
 QTextEdit#ChatInput {{
     font-size: {fs_chat}px;
+    {chat_ff_css}
 }}
 
 /* ---- MODEL LİSTESİ BÖLGESİ (Bölge: models) ---- */
@@ -244,6 +248,11 @@ QTextEdit, QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QListWidget {{
     border-radius: 6px;
     padding: 6px 10px;
     font-size: {fs_ui}px;
+}}
+
+QTextEdit#ChatInput {{
+    font-size: {fs_chat}px;
+    {chat_ff_css}
 }}
 
 QComboBox QAbstractItemView {{
@@ -361,6 +370,19 @@ QFrame[class="assistant-bubble-frame"] {{
 
 #ChatView QLabel[role="chat-body"] {{
     font-size: {fs_chat}px;
+    {chat_ff_css}
+    color: {text};
+}}
+
+#ChatView QFrame[class="code-card"] QTextEdit#TerminalBox,
+#ChatView QFrame[class="code-card"] QTextBrowser#TerminalBox {{
+    font-size: {max(fs_chat - 2, 11)}px;
+}}
+
+QLabel[role="math-body"] {{
+    font-size: {fs_chat + 3}px;
+    font-weight: 600;
+    padding: 6px 8px;
     color: {text};
 }}
 
@@ -818,6 +840,14 @@ QFrame[class="user-bubble-frame"] {{
     color: #ffffff;
     border-radius: 12px;
     margin: 4px 12px 2px 60px;
+}}
+
+QFrame[class="user-bubble-frame"] QLabel[role="user-chat-body"],
+#ChatView QLabel[role="user-chat-body"] {{
+    font-size: {fs_chat}px;
+    {chat_ff_css}
+    color: #ffffff;
+    background: transparent;
 }}
 
 

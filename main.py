@@ -235,6 +235,7 @@ class LinuxAIStudio(QMainWindow):
         self.models_view = ModelsView(llm_engine=self.llm_engine, download_manager=self.hf_view.dl_mgr)
         self.server_view = ServerView(llm_engine=self.llm_engine, gateway=self.api_gateway)
         self.settings_view = SettingsView(on_appearance_changed=self.apply_theme_and_font)
+        self.chat_view.chat_font_changed.connect(self._on_chat_font_zoomed)
 
         for v in (
             self.chat_view, self.library_view, self.music_view, self.photo_view, self.video_view,
@@ -640,12 +641,18 @@ class LinuxAIStudio(QMainWindow):
         self.tray_manager.tray_icon.hide()
         QApplication.instance().quit()
 
+    def _on_chat_font_zoomed(self, font_sizes: dict):
+        self.apply_theme_and_font(self.config.get("theme", "auto"), font_sizes)
+        if hasattr(self, "settings_view") and isinstance(font_sizes, dict) and "chat" in font_sizes:
+            self.settings_view.sync_chat_font_slider(int(font_sizes["chat"]))
+
     def apply_theme_and_font(self, theme: str, font_sizes):
         app = QApplication.instance()
         if not app:
             return
         resolved = detect_linux_theme(app) if theme == "auto" else theme
-        app.setStyleSheet(get_stylesheet(theme=resolved, font_sizes=font_sizes))
+        chat_ff = str(self.config.get("chat_font_family", "") or "")
+        app.setStyleSheet(get_stylesheet(theme=resolved, font_sizes=font_sizes, chat_font_family=chat_ff))
         for w in app.allWidgets():
             w.style().unpolish(w)
             w.style().polish(w)

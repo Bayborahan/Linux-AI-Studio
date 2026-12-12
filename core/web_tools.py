@@ -502,9 +502,10 @@ def web_search(
     category: str = "web",
     engine: str = "auto",
     lang: str = "tr",
+    use_cache: bool = True,
 ) -> dict:
     """
-    Çok-motorlu canlı internet araması ve dikey uzman aramaları:
+    Çok-motorlu canlı internet araması ve dikey uzman aramaları (10 dk oturum önbellekli):
       - category='web'      : SearXNG + DuckDuckGo (HTML/Lite) + Bing RSS + Wikipedia
       - category='forums'   : Reddit, Hacker News, StackOverflow, Linux/TR forumları
       - category='images'   : Openverse, Wikimedia Commons, SearXNG görsel araması
@@ -512,8 +513,17 @@ def web_search(
       - category='books'    : Open Library, Project Gutenberg, Internet Archive, arXiv
       - category='torrents' : Internet Archive .torrent, Academic Torrents, FOSS & SearXNG files
     """
-    from core.web_search_engines import search_internet_vertical
-    return search_internet_vertical(
+    from core.web_search_engines import search_internet_vertical, web_cache_get, web_cache_set
+
+    q_norm = (query or "").strip().lower()
+    ck = f"search::{(category or 'web').lower()}::{(engine or 'auto').lower()}::{(lang or 'tr').lower()}::{max_results}::{q_norm}"
+    if use_cache and q_norm:
+        cached = web_cache_get(ck)
+        if cached:
+            cached["from_cache"] = True
+            return cached
+
+    res = search_internet_vertical(
         query=query,
         category=category,
         max_results=max_results,
@@ -521,6 +531,9 @@ def web_search(
         engine=engine,
         timeout=timeout,
     )
+    if use_cache and q_norm and res.get("ok") and res.get("count", 0) > 0:
+        web_cache_set(ck, res)
+    return res
 
 
 def fetch_webpage(
@@ -529,22 +542,38 @@ def fetch_webpage(
     timeout: int = 12,
     title_hint: str = "",
     source_domain: str = "",
+    use_cache: bool = True,
 ) -> dict:
     """
     Genel bir web sayfasının temiz makale metnini okur (SSRF korumalı):
+      - Oturum içi 10 dakikalık önbellek & alan adı bazlı nazik hız sınırı uygular.
       - Google News aracı linklerini (news.google.com/rss/articles/...) otomatik olarak gerçek yayıncı adresine çözer.
       - JSON-LD articleBody / <article> / <main> öncelikli temiz içerik çıkarır.
+      - Geçici 403/429/503 veya erişim engeli durumunda Internet Archive Wayback Machine açık arşiv yedeğini
+        ve başlık ipucu varsa açık alternatif kaynağı otomatik dener.
     """
     from core.web_search_engines import (
         DEFAULT_BROWSER_HEADERS,
         extract_clean_article,
+        fetch_wayback_snapshot_url,
+        polite_domain_wait,
         resolve_google_news_url,
+        web_cache_get,
+        web_cache_set,
     )
 
     target_url = (url or "").strip()
     ok_u, err_u = _is_safe_public_url(target_url)
     if not ok_u:
         return {"ok": False, "url": target_url, "error": err_u}
+
+    lim = max(1000, min(25000, int(max_chars or 12000)))
+    cache_key = f"page::{target_url}::{lim}"
+    if use_cache:
+        cached = web_cache_get(cache_key)
+        if cached:
+            cached["from_cache"] = True
+            return cached
 
     # Google News sarmalayıcı linki ise önce gerçek yayıncı adresini çöz
     resolved_from_gn = False
@@ -561,8 +590,31 @@ def fetch_webpage(
                 target_url = real_u
                 resolved_from_gn = True
 
-    lim = max(1000, min(25000, int(max_chars or 12000)))
+    def _try_wayback(orig_u: str):
+        snap_u = fetch_wayback_snapshot_url(orig_u, timeout=min(8, timeout))
+        if not snap_u or not _is_safe_public_url(snap_u)[0]:
+            return None
+        try:
+            polite_domain_wait(snap_u)
+            rw = requests.get(snap_u, headers=DEFAULT_BROWSER_HEADERS, timeout=timeout, allow_redirects=True)
+            rw.raise_for_status()
+            tw, cw = extract_clean_article(rw.text, url=orig_u, max_chars=lim)
+            if cw and len(cw) >= 120:
+                return {
+                    "ok": True,
+                    "url": orig_u,
+                    "archive_url": snap_u,
+                    "via_wayback": True,
+                    "resolved_from_google_news": resolved_from_gn,
+                    "title": tw,
+                    "content": cw,
+                }
+        except Exception:
+            return None
+        return None
+
     try:
+        polite_domain_wait(target_url)
         r = requests.get(
             target_url,
             headers=DEFAULT_BROWSER_HEADERS,
@@ -578,45 +630,67 @@ def fetch_webpage(
 
         title, content = extract_clean_article(r.text, url=final_url, max_chars=lim)
 
-        # Hâlâ Google News kabuğu veya çok kısa JS duvarı döndüyse ve başlık ipucu varsa arama motorundan gerçek haberi çek
+        # Hâlâ Google News kabuğu veya çok kısa JS duvarı döndüyse başlık/Wayback yedeklerini dene
         if (
-            (len(content) < 120 or "news.google.com" in final_url.lower() or title.lower() in ("google news", "google haberler"))
-            and title_hint
-            and not resolved_from_gn
+            len(content) < 120
+            or "news.google.com" in final_url.lower()
+            or title.lower() in ("google news", "google haberler")
         ):
-            alt_u = resolve_google_news_url("", title=title_hint, source_domain=source_domain, timeout=timeout)
-            if alt_u and alt_u != final_url and _is_safe_public_url(alt_u)[0]:
-                r2 = requests.get(alt_u, headers=DEFAULT_BROWSER_HEADERS, timeout=timeout, allow_redirects=True)
-                if r2.status_code == 200 and r2.text:
-                    t2, c2 = extract_clean_article(r2.text, url=str(getattr(r2, "url", "") or alt_u), max_chars=lim)
-                    if len(c2) > len(content):
-                        title, content, final_url = t2, c2, str(getattr(r2, "url", "") or alt_u)
-                        resolved_from_gn = True
+            if title_hint and not resolved_from_gn:
+                alt_u = resolve_google_news_url("", title=title_hint, source_domain=source_domain, timeout=timeout)
+                if alt_u and alt_u != final_url and _is_safe_public_url(alt_u)[0]:
+                    polite_domain_wait(alt_u)
+                    r2 = requests.get(alt_u, headers=DEFAULT_BROWSER_HEADERS, timeout=timeout, allow_redirects=True)
+                    if r2.status_code == 200 and r2.text:
+                        t2, c2 = extract_clean_article(r2.text, url=str(getattr(r2, "url", "") or alt_u), max_chars=lim)
+                        if len(c2) > len(content):
+                            title, content, final_url = t2, c2, str(getattr(r2, "url", "") or alt_u)
+                            resolved_from_gn = True
+            if len(content) < 120:
+                wb = _try_wayback(final_url)
+                if wb:
+                    if use_cache:
+                        web_cache_set(cache_key, wb)
+                    return wb
 
-        return {
+        out = {
             "ok": True,
             "url": final_url,
             "resolved_from_google_news": resolved_from_gn,
             "title": title,
             "content": content,
         }
+        if use_cache and content:
+            web_cache_set(cache_key, out)
+        return out
     except Exception as e:
-        # Doğrudan erişim engellendiyse (ör. 403/timeout) ve başlık ipucu varsa alternatif kaynak ara
+        # 1) Geçici 403/429/503 durumunda Internet Archive Wayback Machine açık arşiv yedeğini dene
+        wb = _try_wayback(target_url)
+        if wb:
+            if use_cache:
+                web_cache_set(cache_key, wb)
+            return wb
+
+        # 2) Başlık ipucu varsa alternatif açık yayıncı kaynağı ara
         if title_hint and not resolved_from_gn:
             alt_u = resolve_google_news_url("", title=title_hint, source_domain="", timeout=timeout)
             if alt_u and alt_u != target_url and _is_safe_public_url(alt_u)[0]:
                 try:
+                    polite_domain_wait(alt_u)
                     r2 = requests.get(alt_u, headers=DEFAULT_BROWSER_HEADERS, timeout=timeout, allow_redirects=True)
                     r2.raise_for_status()
                     t2, c2 = extract_clean_article(r2.text, url=str(getattr(r2, "url", "") or alt_u), max_chars=lim)
                     if c2:
-                        return {
+                        out = {
                             "ok": True,
                             "url": str(getattr(r2, "url", "") or alt_u),
                             "resolved_from_google_news": True,
                             "title": t2,
                             "content": c2,
                         }
+                        if use_cache:
+                            web_cache_set(cache_key, out)
+                        return out
                 except Exception:
                     pass
         return {"ok": False, "url": target_url, "error": str(e)}
