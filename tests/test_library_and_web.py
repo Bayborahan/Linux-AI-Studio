@@ -376,13 +376,18 @@ class TestWebToolsAndFallbackParser(unittest.TestCase):
             self.assertTrue(bool(err))
 
     def test_web_search_and_fetch_webpage_mocked(self):
+        from core.web_search_engines import clear_web_cache
+        clear_web_cache()
         ddg_html = (
             '<a class="result__a" href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Flinux">Linux AI Guide</a>'
             '<a class="result__snippet">Open source local AI tooling on Linux.</a>'
         )
         fake_post = MagicMock(status_code=200, text=ddg_html)
-        with patch("core.web_tools.requests.post", return_value=fake_post):
-            sr = web_search("linux local ai", max_results=3)
+        fake_no_net = MagicMock(status_code=503, content=b"", text="")
+        with patch("core.web_tools.requests.post", return_value=fake_post), \
+             patch("core.web_search_engines.requests.get", return_value=fake_no_net), \
+             patch("core.web_search_engines.get_configured_searxng_urls", return_value=[]):
+            sr = web_search("linux local ai", max_results=3, use_cache=False)
         self.assertTrue(sr["ok"])
         self.assertEqual(sr["count"], 1)
         self.assertEqual(sr["results"][0]["url"], "https://example.org/linux")
@@ -394,8 +399,10 @@ class TestWebToolsAndFallbackParser(unittest.TestCase):
         )
         fake_get.raise_for_status = MagicMock()
         with patch("core.web_tools._is_safe_public_url", return_value=(True, "")), \
-             patch("core.web_tools.requests.get", return_value=fake_get):
-            pg = fetch_webpage("https://example.org/linux")
+             patch("core.web_tools.requests.get", return_value=fake_get), \
+             patch("core.web_search_engines.fetch_wayback_snapshot_url", return_value=""), \
+             patch("core.web_search_engines.polite_domain_wait"):
+            pg = fetch_webpage("https://example.org/linux", use_cache=False)
         self.assertTrue(pg["ok"])
         self.assertEqual(pg["title"], "Linux AI")
         self.assertIn("Temiz metin", pg["content"])
