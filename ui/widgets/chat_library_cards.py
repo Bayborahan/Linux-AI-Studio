@@ -38,6 +38,9 @@ def _fmt_hms(ms: int) -> str:
     return f"{h}:{m:02d}:{sec:02d}" if h > 0 else f"{m:02d}:{sec:02d}"
 
 
+_ACTIVE_SUB_WORKERS = set()
+
+
 class _InlineSubWorker(QThread):
     ready = pyqtSignal(dict)
 
@@ -157,19 +160,19 @@ class InlineLibraryVideoCard(QFrame):
         # Alt Aksiyon Satırı: Altyazı Çevir / CC / MPV-VLC
         act = QHBoxLayout()
         act.setSpacing(6)
-        self.cc_toggle_btn = QPushButton("CC: AÇIK")
+        self.cc_toggle_btn = QPushButton(i18n.pick("CC: AÇIK", "CC: ON"))
         self.cc_toggle_btn.setProperty("class", "mini-btn")
         self.cc_toggle_btn.setCheckable(True)
         self.cc_toggle_btn.setChecked(True)
         self.cc_toggle_btn.toggled.connect(self._toggle_cc)
         act.addWidget(self.cc_toggle_btn)
 
-        self.auto_sub_btn = QPushButton(f"💬 Altyazı Hazırla ({self.target_lang.upper()})")
+        self.auto_sub_btn = QPushButton(i18n.pick(f"💬 Altyazı Hazırla ({self.target_lang.upper()})", f"💬 Prepare Subtitles ({self.target_lang.upper()})"))
         self.auto_sub_btn.setProperty("class", "mini-btn")
         self.auto_sub_btn.clicked.connect(self._start_auto_subtitle)
         act.addWidget(self.auto_sub_btn)
 
-        self.ext_btn = QPushButton("🎬 MPV / VLC'de Aç")
+        self.ext_btn = QPushButton(i18n.pick("🎬 MPV / VLC'de Aç", "🎬 Open in MPV / VLC"))
         self.ext_btn.setProperty("class", "mini-btn")
         self.ext_btn.clicked.connect(self._open_external_with_sub)
         act.addWidget(self.ext_btn)
@@ -190,25 +193,29 @@ class InlineLibraryVideoCard(QFrame):
             self.sub_badge.style().unpolish(self.sub_badge)
             self.sub_badge.style().polish(self.sub_badge)
             self.cc_lbl.setVisible(self._cc_enabled)
-            self.sub_status_lbl.setText(f"✓ Altyazı yüklendi: {os.path.basename(sub_path)}")
+            self.sub_status_lbl.setText(i18n.pick(f"✓ Altyazı yüklendi: {os.path.basename(sub_path)}", f"✓ Subtitles loaded: {os.path.basename(sub_path)}"))
 
     def _start_auto_subtitle(self):
         if self._sub_worker and self._sub_worker.isRunning():
             return
         self.auto_sub_btn.setEnabled(False)
-        self.sub_status_lbl.setText(f"⏳ {self.target_lang.upper()} altyazı aranıyor / otomatik çevriliyor...")
-        self._sub_worker = _InlineSubWorker(self.video_path, self.target_lang, parent=self)
-        self._sub_worker.ready.connect(self._on_sub_ready, Qt.ConnectionType.QueuedConnection)
-        self._sub_worker.start()
+        self.sub_status_lbl.setText(i18n.pick(f"⏳ {self.target_lang.upper()} altyazı aranıyor / otomatik çevriliyor...", f"⏳ Finding / translating {self.target_lang.upper()} subtitles..."))
+        w = _InlineSubWorker(self.video_path, self.target_lang)
+        self._sub_worker = w
+        _ACTIVE_SUB_WORKERS.add(w)
+        w.ready.connect(self._on_sub_ready, Qt.ConnectionType.QueuedConnection)
+        w.finished.connect(lambda wk=w: (_ACTIVE_SUB_WORKERS.discard(wk), wk.deleteLater()))
+        self.destroyed.connect(lambda _=None, wk=w: wk.requestInterruption())
+        w.start()
 
     @pyqtSlot(dict)
     def _on_sub_ready(self, res: dict):
         self.auto_sub_btn.setEnabled(True)
         if res.get("ok") and res.get("subtitle_path"):
             self._load_subtitle(res["subtitle_path"])
-            self.sub_status_lbl.setText(f"✓ {res.get('message', 'Altyazı hazır')}")
+            self.sub_status_lbl.setText(f"✓ {res.get('message') or i18n.pick('Altyazı hazır', 'Subtitles ready')}")
         else:
-            self.sub_status_lbl.setText(f"ℹ {res.get('error', 'Altyazı bulunamadı')}")
+            self.sub_status_lbl.setText(f"ℹ {res.get('error') or i18n.pick('Altyazı bulunamadı', 'No subtitles found')}")
 
     def _toggle_play(self):
         if self._player is None:
@@ -221,7 +228,7 @@ class InlineLibraryVideoCard(QFrame):
 
     def _toggle_cc(self, checked: bool):
         self._cc_enabled = bool(checked)
-        self.cc_toggle_btn.setText("CC: AÇIK" if checked else "CC: KAPALI")
+        self.cc_toggle_btn.setText(i18n.pick("CC: AÇIK", "CC: ON") if checked else i18n.pick("CC: KAPALI", "CC: OFF"))
         self.cc_lbl.setVisible(checked and bool(self._cues))
 
     def _on_seek(self):
@@ -270,6 +277,22 @@ class InlineLibraryVideoCard(QFrame):
                 self._player.stop()
             except Exception:
                 pass
+        w = self._sub_worker
+        self._sub_worker = None
+        if w is not None:
+            try:
+                w.ready.disconnect(self._on_sub_ready)
+            except Exception:
+                pass
+            if w.isRunning():
+                w.requestInterruption()
+
+    def stop_all_media(self):
+        self.stop_media()
+
+    def closeEvent(self, event):
+        self.stop_media()
+        super().closeEvent(event)
 
     def seek_to_seconds(self, seconds: int):
         """Oynatıcıyı verilen saniyeye atlatır (tıklanabilir zaman damgası özetleri için)."""
@@ -306,13 +329,16 @@ class InlineLibraryFontCard(QFrame):
         tl.setProperty("role", "section-title")
         tl.setWordWrap(True)
         hdr.addWidget(tl, 1)
-        b_dir = QPushButton("📂 Klasör")
+        b_dir = QPushButton(i18n.pick("📂 Klasör", "📂 Folder"))
         b_dir.setProperty("class", "mini-btn")
         b_dir.clicked.connect(lambda: subprocess.Popen(["xdg-open", os.path.dirname(font_path)], start_new_session=True))
         hdr.addWidget(b_dir)
         lay.addLayout(hdr)
 
-        self.preview_input = QLineEdit("Pijamalı hasta yağız şoföre çabucak güvendi • Linux AI Studio 2026")
+        self.preview_input = QLineEdit(i18n.pick(
+            "Pijamalı hasta yağız şoföre çabucak güvendi • Linux AI Studio 2026",
+            "The quick brown fox jumps over the lazy dog • Linux AI Studio 2026",
+        ))
         self.preview_input.textChanged.connect(self._update_preview)
         lay.addWidget(self.preview_input)
 
@@ -349,12 +375,13 @@ class InlineLibraryMusicCard(QFrame):
         first = self.tracks[0] if self.tracks else {}
         t_name = first.get("title") or os.path.basename(first.get("path", ""))
         hdr = QHBoxLayout()
-        tl = QLabel(f"🎵 {t_name}" + (f"  (+{len(self.tracks) - 1} parça)" if len(self.tracks) > 1 else ""))
+        more_lbl = i18n.pick(f"  (+{len(self.tracks) - 1} parça)", f"  (+{len(self.tracks) - 1} tracks)") if len(self.tracks) > 1 else ""
+        tl = QLabel(f"🎵 {t_name}{more_lbl}")
         tl.setProperty("role", "section-title")
         tl.setWordWrap(True)
         hdr.addWidget(tl, 1)
 
-        b_play = QPushButton("▶ Çal (Mini Çalar)")
+        b_play = QPushButton(i18n.pick("▶ Çal (Mini Çalar)", "▶ Play (Mini Player)"))
         b_play.setProperty("class", "primary-btn")
         b_play.clicked.connect(lambda: self.play_requested.emit(self.tracks, 0))
         hdr.addWidget(b_play)

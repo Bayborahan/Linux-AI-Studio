@@ -607,6 +607,175 @@ class TestProStudiosAndMCP(unittest.TestCase):
                 self.assertTrue(vid_bin.is_file())
                 self.assertEqual(vid_bin.read_bytes(), b"\x7fELF_FAKE_SD_CLI")
 
+    def test_cortiq_asset_filter_direct_fallback_and_ltx_cmake_flags(self):
+        from core import engine_installer as ei
+
+        self.assertTrue(ei._is_cortiq_linux_asset("cortiq-x86_64-unknown-linux-gnu.tar.gz"))
+        self.assertFalse(ei._is_cortiq_linux_asset("cortiq-x86_64-unknown-linux-gnu.tar.gz.sha256"))
+        self.assertFalse(ei._is_cortiq_linux_asset("cortiq-x86_64-unknown-linux-gnu.tar.gz.asc"))
+        self.assertFalse(ei._is_cortiq_linux_asset("cortiq-aarch64-linux-android.tar.gz"))
+
+        # ltx.cpp GPU bayrakları (LTX_VULKAN / LTX_CUDA) dahil olmalı
+        self.assertIn("-DLTX_VULKAN=ON", ei._cmake_flags_for_backend("vulkan", "video_ltx"))
+        self.assertIn("-DLTX_CUDA=ON", ei._cmake_flags_for_backend("cuda", "video_ltx"))
+
+        # API boş dönse bile install_cortiq doğrudan URL / kaynak yedeğine düşmeli (çökmemeli)
+        with tempfile.TemporaryDirectory() as td:
+            eng_root = Path(td)
+            with mock.patch.object(ei, "ENGINES_ROOT", eng_root), \
+                 mock.patch.object(ei, "_fetch_github_releases", return_value=[]), \
+                 mock.patch.object(ei, "_fetch_latest_release_tag_via_redirect", return_value="v0.9.10"), \
+                 mock.patch.object(ei, "_download_file", side_effect=RuntimeError("offline")), \
+                 mock.patch.object(ei, "_build_cortiq_from_source", return_value=(True, "built")) as m_src:
+                ok, msg = ei.install_cortiq(log_cb=lambda _s: None)
+                self.assertTrue(ok, msg)
+                m_src.assert_called_once()
+
+    def test_mobile_remote_html_english_and_server_view_retranslate(self):
+        from core.i18n import i18n
+        from PyQt6.QtWidgets import QApplication
+        from ui.views.server_view import ServerView
+
+        html_en = render_mobile_remote_html(model_name="Qwen-Test", requires_key=True, lang="en")
+        self.assertIn('<html lang="en">', html_en)
+        self.assertIn("Local Chat", html_en)
+        self.assertIn("Search Library", html_en)
+        self.assertNotIn("innerHTML", html_en)
+
+        app = QApplication.instance() or QApplication([])
+        prev_lang = i18n.current_lang
+        sv = None
+        try:
+            i18n.set_language("tr")
+            llm = _DummyLLM()
+            llm.server_log = mock.MagicMock()
+            llm.state_changed = mock.MagicMock()
+            llm.is_loading = lambda: False
+            gw = APIGatewayServer(llm_engine=llm, port=0)
+            sv = ServerView(llm_engine=llm, gateway=gw)
+            self.assertIn("Telefon / Tablet", sv.remote_title.text())
+
+            i18n.set_language("en")
+            self.assertIn("Mobile Web Remote", sv.remote_title.text())
+            self.assertIn("Scan the QR code", sv.remote_desc.text())
+            self.assertIn("Open in Browser", sv.open_remote_btn.text())
+        finally:
+            if sv is not None:
+                try:
+                    i18n.language_changed.disconnect(sv.retranslate_ui)
+                except Exception:
+                    pass
+                sv.close()
+                sv.deleteLater()
+            i18n.set_language(prev_lang)
+
+    def test_app_updater_version_and_engine_updater_english_unreachable(self):
+        from core.app_updater import get_current_version, parse_version
+        from core.engine_updater import EngineUpdater
+        from core.i18n import i18n
+
+        self.assertGreaterEqual(parse_version(get_current_version()), (1, 1, 2))
+
+        prev_lang = i18n.current_lang
+        try:
+            i18n.set_language("en")
+            eu = EngineUpdater()
+            captured = {}
+            eu.version_checked.connect(lambda d: captured.update(d))
+            with mock.patch("core.engine_updater.is_engine_installed", return_value=True), \
+                 mock.patch("core.engine_updater.get_installed_version", return_value="b1234"), \
+                 mock.patch("core.engine_updater.get_raw_installed_version", return_value="b1234"), \
+                 mock.patch("core.engine_updater.fetch_latest_remote_version", return_value="Unreachable"):
+                eu.fetch_all_versions()
+            self.assertFalse(captured["llama_cpp"]["has_update"])
+        finally:
+            i18n.set_language(prev_lang)
+
+    def test_auto_build_dependency_mapping_prompt_and_sudo_flow(self):
+        from core import engine_installer as ei
+        from PyQt6.QtWidgets import QApplication
+        from ui.widgets.engine_setup_dialog import SystemDepsAuthDialog
+
+        self.assertEqual(
+            ei.map_tools_to_distro_packages(["cmake", "cxx", "glslc", "vulkan_dev", "cargo"], "apt"),
+            ["cmake", "g++", "glslc", "libvulkan-dev", "cargo"],
+        )
+        self.assertEqual(
+            ei.map_tools_to_distro_packages(["cmake", "cxx", "glslc", "vulkan_dev", "cargo"], "pacman"),
+            ["cmake", "gcc", "shaderc", "vulkan-headers", "rust"],
+        )
+        self.assertEqual(
+            ei.map_tools_to_distro_packages(["cmake", "cxx", "vulkan_dev"], "dnf"),
+            ["cmake", "gcc-c++", "vulkan-headers", "vulkan-loader-devel"],
+        )
+        self.assertEqual(
+            ei.build_pkg_install_command("apt", ["cmake", "g++"]),
+            ["apt-get", "install", "-y", "cmake", "g++"],
+        )
+
+        # Kullanıcı onaylarsa tek yetkili komut çalışıp başarılı dönmeli
+        ei.reset_dependency_prompt_state()
+        prev_prompter = ei._PRIVILEGE_PROMPTER
+        try:
+            ei.register_privilege_prompter(lambda pkgs, pm, has_pk: {"approved": True, "mode": "sudo", "password": "secret"})
+            missing_seq = [["cmake", "cxx"], []]
+            with mock.patch.object(ei, "get_missing_build_tools", side_effect=missing_seq), \
+                 mock.patch.object(ei, "detect_package_manager", return_value="apt"), \
+                 mock.patch.object(ei.os, "geteuid", return_value=1000), \
+                 mock.patch.object(ei, "_run_privileged_cmd", return_value=(True, "ok")) as m_priv:
+                ok, msg = ei.ensure_build_dependencies(backends=("cpu",), log_cb=lambda _s: None)
+                self.assertTrue(ok, msg)
+                m_priv.assert_called_once()
+                self.assertEqual(m_priv.call_args.kwargs["mode"], "sudo")
+
+            # Kullanıcı iptal ederse hata dönmeli ve soğuma süresinde tekrar sormamalı
+            ei.reset_dependency_prompt_state()
+            calls = []
+            ei.register_privilege_prompter(lambda pkgs, pm, has_pk: (calls.append(pkgs), {"approved": False})[1])
+            with mock.patch.object(ei, "get_missing_build_tools", return_value=["cmake"]), \
+                 mock.patch.object(ei, "detect_package_manager", return_value="apt"), \
+                 mock.patch.object(ei.os, "geteuid", return_value=1000):
+                ok1, _ = ei.ensure_build_dependencies(backends=("cpu",), log_cb=lambda _s: None)
+                ok2, _ = ei.ensure_build_dependencies(backends=("cpu",), log_cb=lambda _s: None)
+                self.assertFalse(ok1)
+                self.assertFalse(ok2)
+                self.assertEqual(len(calls), 1)
+        finally:
+            ei.register_privilege_prompter(prev_prompter)
+            ei.reset_dependency_prompt_state()
+
+        # GUI yetkilendirme diyaloğu duman testi
+        _app = QApplication.instance() or QApplication([])
+        dlg = SystemDepsAuthDialog(["cmake", "g++"], "apt", has_pkexec=True)
+        dlg.pw_edit.setText("testpw")
+        dlg._accept_sudo_or_pkexec()
+        self.assertTrue(dlg.auth_result["approved"])
+        self.assertEqual(dlg.auth_result["mode"], "sudo")
+        self.assertEqual(dlg.auth_result["password"], "testpw")
+        dlg.close()
+
+    def test_github_token_header_and_bump_version_validation(self):
+        from core import engine_installer as ei
+        from core.config_manager import ConfigManager
+        import importlib.util
+
+        cfg = ConfigManager()
+        prev_tok = cfg.get("github_token", "")
+        try:
+            cfg.data["github_token"] = "ghp_test_token_123"
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("GITHUB_TOKEN", None)
+                hdrs = ei._gh_headers()
+                self.assertEqual(hdrs.get("Authorization"), "Bearer ghp_test_token_123")
+        finally:
+            cfg.data["github_token"] = prev_tok
+
+        spec = importlib.util.spec_from_file_location("bump_version", Path(__file__).resolve().parent.parent / "packaging" / "bump_version.py")
+        bv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bv)
+        with self.assertRaises(ValueError):
+            bv.bump_version("not-a-version")
+
 
 if __name__ == "__main__":
     unittest.main()

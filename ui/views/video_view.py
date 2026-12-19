@@ -628,6 +628,10 @@ class VideoStudioView(QWidget):
         self.export_btn.setText(i18n.tr("video.export_menu", "Dışa Aktar ▾"))
         self.log_btn.setText(i18n.tr("video.logs", "Loglar"))
         self.imp_btn.setText(" " + i18n.tr("video.import_btn", "İçe Aktar"))
+        if hasattr(self, "director_btn"):
+            self.director_btn.setText(i18n.pick("🎬 Kısa Film Yönetmeni", "🎬 Short-Film Director"))
+        if hasattr(self, "queue_btn"):
+            self.queue_btn.setText(i18n.pick("📋 Kuyruk", "📋 Queue"))
 
     def sync_hardware_from_config(self):
         if hasattr(self, "model_drawer"):

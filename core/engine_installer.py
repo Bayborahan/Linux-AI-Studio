@@ -2,10 +2,12 @@ import os
 import sys
 import json
 import stat
+import time
 import shutil
 import tarfile
 import zipfile
 import tempfile
+import threading
 import subprocess
 from pathlib import Path
 import requests
@@ -148,12 +150,343 @@ MUSIC_ENGINE_IDS = ("ace_step", "yue2", "minimax_music", "levo2", "heartmula")
 VIDEO_ENGINE_IDS = ("video_sd", "video_ltx")
 
 
+_GH_CACHE_LOCK = threading.Lock()
+_GH_RELEASES_CACHE = {}   # (repo, per_page) -> (monotonic_ts, list)
+_GH_COMMIT_CACHE = {}     # repo -> (monotonic_ts, sha)
+_GH_CACHE_TTL = 300.0
+
+_PRIVILEGE_PROMPTER = None  # callable(packages: list, pkg_mgr: str, has_pkexec: bool) -> dict
+_DEP_DECLINED_TS = 0.0      # Kullanıcı iptal ederse 90 sn boyunca tekrar sorma
+
+
+def clear_github_cache():
+    """GitHub API sürüm/commit önbelleğini temizler (ör. yeni token girildiğinde)."""
+    with _GH_CACHE_LOCK:
+        _GH_RELEASES_CACHE.clear()
+        _GH_COMMIT_CACHE.clear()
+
+
+def register_privilege_prompter(callback):
+    """GUI (PyQt6) tarafının eksik sistem paketleri için şifre/yetkilendirme diyaloğu açmasını sağlar."""
+    global _PRIVILEGE_PROMPTER
+    _PRIVILEGE_PROMPTER = callback
+
+
+def reset_dependency_prompt_state():
+    """Yeni bir kullanıcı kurulum isteğinde önceki 'iptal edildi' soğumasını sıfırlar."""
+    global _DEP_DECLINED_TS
+    _DEP_DECLINED_TS = 0.0
+
+
+def _get_configured_github_token() -> str:
+    env_tok = (os.environ.get("GITHUB_TOKEN") or "").strip()
+    if env_tok:
+        return env_tok
+    try:
+        from core.config_manager import ConfigManager
+        return str(ConfigManager().get("github_token", "") or "").strip()
+    except Exception:
+        return ""
+
+
 def _gh_headers():
     h = {"Accept": "application/vnd.github+json", "User-Agent": "Linux-AI-Studio"}
-    tok = os.environ.get("GITHUB_TOKEN")
+    tok = _get_configured_github_token()
     if tok:
         h["Authorization"] = f"Bearer {tok}"
     return h
+
+
+# ---------------------------------------------------------------------------
+# Otomatik Sistem Derleme Bağımlılık Kurucusu (cmake, g++, glslc, vulkan, cargo)
+# ---------------------------------------------------------------------------
+_DISTRO_PKG_MAP = {
+    "apt": {
+        "git": ["git"],
+        "cmake": ["cmake"],
+        "cxx": ["g++"],
+        "glslc": ["glslc"],
+        "vulkan_dev": ["libvulkan-dev"],
+        "cargo": ["cargo"],
+    },
+    "dnf": {
+        "git": ["git"],
+        "cmake": ["cmake"],
+        "cxx": ["gcc-c++"],
+        "glslc": ["glslc"],
+        "vulkan_dev": ["vulkan-headers", "vulkan-loader-devel"],
+        "cargo": ["cargo"],
+    },
+    "pacman": {
+        "git": ["git"],
+        "cmake": ["cmake"],
+        "cxx": ["gcc"],
+        "glslc": ["shaderc"],
+        "vulkan_dev": ["vulkan-headers"],
+        "cargo": ["rust"],
+    },
+    "zypper": {
+        "git": ["git"],
+        "cmake": ["cmake"],
+        "cxx": ["gcc-c++"],
+        "glslc": ["shaderc"],
+        "vulkan_dev": ["vulkan-devel"],
+        "cargo": ["cargo"],
+    },
+}
+
+
+def detect_package_manager() -> str:
+    """Sistemdeki Linux paket yöneticisini (apt / dnf / pacman / zypper) tespit eder."""
+    for name, binary in (("apt", "apt-get"), ("dnf", "dnf"), ("pacman", "pacman"), ("zypper", "zypper")):
+        if shutil.which(binary):
+            return name
+    return ""
+
+
+def get_missing_build_tools(backends=ALL_BACKENDS, need_cargo: bool = False) -> list:
+    """Seçilen backend'ler ve motor türü için sistemde eksik derleme araçlarını listeler."""
+    bset = {str(b).lower() for b in (backends or ())}
+    missing = []
+    if not shutil.which("git"):
+        missing.append("git")
+    if bset & {"cpu", "vulkan", "cuda", "rocm"}:
+        if not shutil.which("cmake"):
+            missing.append("cmake")
+        if not (shutil.which("g++") or shutil.which("clang++")):
+            missing.append("cxx")
+    if "vulkan" in bset:
+        if not (shutil.which("glslc") or Path("/usr/bin/glslc").exists()):
+            missing.append("glslc")
+        if not Path("/usr/include/vulkan/vulkan.h").exists():
+            missing.append("vulkan_dev")
+    if need_cargo:
+        cargo_bin = shutil.which("cargo") or str(Path.home() / ".cargo" / "bin" / "cargo")
+        if not Path(cargo_bin).is_file():
+            missing.append("cargo")
+    return missing
+
+
+def map_tools_to_distro_packages(missing_tools: list, pkg_mgr: str) -> list:
+    """Eksik araç anahtarlarını hedef Linux dağıtımının paket adlarına çevirir."""
+    table = _DISTRO_PKG_MAP.get(pkg_mgr or "", {})
+    pkgs = []
+    for t in (missing_tools or []):
+        for p in table.get(t, []):
+            if p not in pkgs:
+                pkgs.append(p)
+    return pkgs
+
+
+def build_pkg_install_command(pkg_mgr: str, packages: list) -> list:
+    """Paket yöneticisi için güvenli, shell=False kurulum komut listesini üretir."""
+    pkgs = [str(p).strip() for p in (packages or []) if str(p).strip()]
+    if not pkgs:
+        return []
+    if pkg_mgr == "apt":
+        return ["apt-get", "install", "-y", *pkgs]
+    if pkg_mgr == "dnf":
+        return ["dnf", "install", "-y", *pkgs]
+    if pkg_mgr == "pacman":
+        return ["pacman", "-Sy", "--noconfirm", "--needed", *pkgs]
+    if pkg_mgr == "zypper":
+        return ["zypper", "--non-interactive", "install", *pkgs]
+    return []
+
+
+def _run_privileged_cmd(cmd: list, mode: str, password: str, log_cb, env_extra: dict = None) -> tuple:
+    """Yetkili komutu pkexec, sudo -S veya doğrudan root olarak çalıştırır (parola asla loglanmaz)."""
+    env = os.environ.copy()
+    if env_extra:
+        env.update(env_extra)
+    if os.geteuid() == 0:
+        full_cmd = list(cmd)
+        stdin_data = None
+    elif mode == "pkexec" and shutil.which("pkexec"):
+        full_cmd = ["pkexec", *cmd]
+        stdin_data = None
+    elif shutil.which("sudo"):
+        full_cmd = ["sudo", "-S", "-k", "-p", "", *cmd]
+        stdin_data = (password or "") + "\n"
+    else:
+        return False, i18n.pick("Sistemde sudo veya pkexec bulunamadı.", "Neither sudo nor pkexec was found on this system.")
+
+    try:
+        proc = subprocess.Popen(
+            full_cmd,
+            stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=env,
+        )
+        if stdin_data is not None and proc.stdin:
+            try:
+                proc.stdin.write(stdin_data)
+                proc.stdin.flush()
+                proc.stdin.close()
+            except Exception:
+                pass
+        lines = []
+        if proc.stdout:
+            for raw_ln in proc.stdout:
+                ln = raw_ln.rstrip("\r\n")
+                if ln:
+                    lines.append(ln)
+                    if callable(log_cb):
+                        log_cb(f"  [pkg] {ln}")
+        rc = proc.wait(timeout=600)
+        tail = "\n".join(lines[-5:]) if lines else ""
+        return (rc == 0), tail
+    except Exception as e:
+        return False, str(e)
+
+
+def ensure_build_dependencies(backends=ALL_BACKENDS, need_cargo: bool = False, log_cb=print) -> tuple:
+    """
+    Derleme için eksik sistem araçlarını (cmake, g++, glslc, libvulkan-dev, cargo) algılar;
+    GUI yetkilendirme diyaloğu (sudo parolası veya pkexec) aracılığıyla kullanıcı onayı alıp otomatik kurar.
+    """
+    global _DEP_DECLINED_TS
+    missing_tools = get_missing_build_tools(backends=backends, need_cargo=need_cargo)
+    if not missing_tools:
+        return True, "OK"
+
+    pkg_mgr = detect_package_manager()
+    packages = map_tools_to_distro_packages(missing_tools, pkg_mgr)
+    if not pkg_mgr or not packages:
+        return False, i18n.pick(
+            f"Eksik derleme araçları ({', '.join(missing_tools)}) otomatik kurulamadı: desteklenen paket yöneticisi bulunamadı.",
+            f"Missing build tools ({', '.join(missing_tools)}) could not be auto-installed: unsupported package manager.",
+        )
+
+    # Kullanıcı aynı kurulum oturumunda iptal ettiyse üst üste tekrar sorma
+    if (time.monotonic() - _DEP_DECLINED_TS) < 90.0:
+        return False, i18n.pick("Kullanıcı sistem paketi kurulumunu iptal etti.", "System package installation cancelled by user.")
+
+    if os.geteuid() == 0:
+        auth = {"approved": True, "mode": "root", "password": ""}
+    elif callable(_PRIVILEGE_PROMPTER):
+        has_pkexec = bool(shutil.which("pkexec") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")))
+        try:
+            auth = _PRIVILEGE_PROMPTER(packages, pkg_mgr, has_pkexec) or {}
+        except Exception as e:
+            return False, str(e)
+        if not auth.get("approved"):
+            _DEP_DECLINED_TS = time.monotonic()
+            if callable(log_cb):
+                log_cb(i18n.pick(
+                    f"[!] Eksik sistem paketleri ({', '.join(packages)}) kurulumu kullanıcı tarafından iptal edildi.",
+                    f"[!] Auto-install of missing system packages ({', '.join(packages)}) was cancelled by user.",
+                ))
+            return False, i18n.pick("İptal edildi.", "Cancelled.")
+    else:
+        return False, i18n.pick(
+            f"Eksik sistem paketleri: {', '.join(packages)} (kurmak için: sudo {' '.join(build_pkg_install_command(pkg_mgr, packages))})",
+            f"Missing system packages: {', '.join(packages)} (install via: sudo {' '.join(build_pkg_install_command(pkg_mgr, packages))})",
+        )
+
+    mode = str(auth.get("mode") or "pkexec")
+    password = str(auth.get("password") or "")
+    install_cmd = build_pkg_install_command(pkg_mgr, packages)
+    if callable(log_cb):
+        log_cb(i18n.pick(
+            f">>> Eksik derleme paketleri otomatik kuruluyor ({pkg_mgr}): {', '.join(packages)}",
+            f">>> Auto-installing missing build packages ({pkg_mgr}): {', '.join(packages)}",
+        ))
+
+    env_extra = {"DEBIAN_FRONTEND": "noninteractive"} if pkg_mgr == "apt" else None
+    if pkg_mgr == "apt":
+        # apt önbelleği boş/eski olabileceği için tek yetkili kabuk çağrısıyla update + install yap (pkexec iki kez şifre sormasın!)
+        ok, tail = _run_privileged_cmd(
+            ["sh", "-c", "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -- \"$@\"", "las-pkg", *packages],
+            mode=mode,
+            password=password,
+            log_cb=log_cb,
+            env_extra=env_extra,
+        )
+    else:
+        ok, tail = _run_privileged_cmd(install_cmd, mode=mode, password=password, log_cb=log_cb, env_extra=env_extra)
+
+    if not ok:
+        if callable(log_cb):
+            log_cb(i18n.pick(
+                f"[!] Sistem paketi kurulumu başarısız oldu: {tail[-180:] if tail else 'yetkilendirme/paket hatası'}",
+                f"[!] System package installation failed: {tail[-180:] if tail else 'auth/package error'}",
+            ))
+        return False, tail or "Package install failed"
+
+    still_missing = get_missing_build_tools(backends=backends, need_cargo=need_cargo)
+    if still_missing:
+        return False, i18n.pick(
+            f"Paket kurulumu sonrası hâlâ eksik araçlar var: {', '.join(still_missing)}",
+            f"Tools still missing after package install: {', '.join(still_missing)}",
+        )
+    if callable(log_cb):
+        log_cb(i18n.pick(
+            f"[✓] Eksik sistem paketleri kuruldu ({', '.join(packages)}), motor kurulumuna devam ediliyor!",
+            f"[✓] Missing system packages installed ({', '.join(packages)}), resuming engine setup!",
+        ))
+    return True, "OK"
+
+
+def _fetch_github_releases(repo: str, per_page: int = 12, timeout: int = 15) -> list:
+    """GitHub Releases API sonucunu 5 dk bellekte önbellekleyerek 60 istek/saat hız sınırını korur."""
+    if not repo:
+        return []
+    key = (repo.strip(), int(per_page))
+    now = time.monotonic()
+    with _GH_CACHE_LOCK:
+        hit = _GH_RELEASES_CACHE.get(key)
+        if hit and (now - hit[0]) < _GH_CACHE_TTL:
+            return hit[1]
+    try:
+        r = requests.get(
+            f"https://api.github.com/repos/{repo}/releases?per_page={int(per_page)}",
+            headers=_gh_headers(),
+            timeout=timeout,
+        )
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, list):
+                with _GH_CACHE_LOCK:
+                    _GH_RELEASES_CACHE[key] = (now, data)
+                return data
+    except Exception:
+        pass
+    return []
+
+
+def _fetch_latest_release_tag_via_redirect(repo: str, timeout: int = 8) -> str:
+    """GitHub API kotası dolduğunda (HTTP 403) sıfır kotalı /releases/latest yönlendirmesinden son etiketi okur."""
+    if not repo:
+        return ""
+    try:
+        r = requests.head(
+            f"https://github.com/{repo}/releases/latest",
+            headers={"User-Agent": "Linux-AI-Studio"},
+            allow_redirects=False,
+            timeout=timeout,
+        )
+        loc = r.headers.get("Location") or ""
+        if "/releases/tag/" in loc:
+            return loc.rsplit("/releases/tag/", 1)[-1].split("?", 1)[0].strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _is_cortiq_linux_asset(name: str) -> bool:
+    low = (name or "").lower()
+    bad_tokens = (
+        "win", "macos", "osx", "darwin", "apple", "android", "ios",
+        "arm64", "aarch64", "armv", "s390x", "ppc64",
+        ".sha256", ".sha512", ".sig", ".asc", ".minisig", ".sbom",
+        ".deb", ".rpm", ".appimage", ".txt", ".json", ".pub", ".msi", ".dmg",
+    )
+    if any(b in low for b in bad_tokens):
+        return False
+    return ("linux" in low) and any(a in low for a in ("x86_64", "x64", "amd64"))
 
 
 def load_saved_versions() -> dict:
@@ -252,12 +585,19 @@ def get_raw_installed_version(eng_id: str) -> str:
 
 
 def _fetch_latest_commit_sha(repo: str) -> str:
+    now = time.monotonic()
+    with _GH_CACHE_LOCK:
+        hit = _GH_COMMIT_CACHE.get(repo)
+        if hit and (now - hit[0]) < _GH_CACHE_TTL:
+            return hit[1]
     for branch in ("main", "master"):
         try:
             r2 = requests.get(f"https://api.github.com/repos/{repo}/commits/{branch}", headers=_gh_headers(), timeout=6)
             if r2.status_code == 200:
                 sha = (r2.json().get("sha") or "")[:7]
                 if sha:
+                    with _GH_CACHE_LOCK:
+                        _GH_COMMIT_CACHE[repo] = (now, sha)
                     return sha
         except Exception:
             pass
@@ -271,16 +611,17 @@ def fetch_latest_remote_version(repo: str, eng_id: str = "") -> str:
     try:
         # 1) Cortiq: Linux x64 cortiq arsivi iceren en son surum etiketi
         if eng_id == "cortiq":
-            r = requests.get(f"https://api.github.com/repos/{repo}/releases?per_page=6", headers=_gh_headers(), timeout=8)
-            if r.status_code == 200:
-                for rel in r.json():
-                    for a in rel.get("assets", []):
-                        low = (a.get("name") or "").lower()
-                        if "linux" in low and any(x in low for x in ("x86_64", "x64", "amd64")) and not any(b in low for b in ("sha256", "sig", "arm64", "aarch64")):
-                            return rel.get("tag_name") or "latest"
+            releases = _fetch_github_releases(repo, per_page=15, timeout=8)
+            for rel in releases:
+                for a in rel.get("assets", []):
+                    if _is_cortiq_linux_asset(a.get("name", "")):
+                        return rel.get("tag_name") or "latest"
+            redir_tag = _fetch_latest_release_tag_via_redirect(repo, timeout=8)
+            if redir_tag:
+                return redir_tag
 
         # 2) Linux x64 hazir arsivi olan surumler (llama_cpp, sd_cpp, video_sd, heartmula vb.)
-        assets = _find_release_assets_by_backend(repo, per_page=8)
+        assets = _find_release_assets_by_backend(repo, per_page=10)
         if assets:
             for pref_b in ("vulkan", "cpu", "cuda"):
                 if pref_b in assets:
@@ -291,6 +632,10 @@ def fetch_latest_remote_version(repo: str, eng_id: str = "") -> str:
         sha = _fetch_latest_commit_sha(repo)
         if sha:
             return sha
+
+        redir_tag = _fetch_latest_release_tag_via_redirect(repo, timeout=6)
+        if redir_tag:
+            return redir_tag
 
         r = requests.get(f"https://api.github.com/repos/{repo}/releases/latest", headers=_gh_headers(), timeout=6)
         if r.status_code == 200:
@@ -333,7 +678,7 @@ def _extract_archive(archive_path: Path, out_dir: Path):
 
 def _is_linux_x64_archive(name: str) -> bool:
     n = name.lower()
-    if any(bad in n for bad in ("win", "macos", "osx", "darwin", "android", "arm64", "aarch64", "armv", "s390x", "ppc64", "sha256", "sig", "xcframework", "cudart")):
+    if any(bad in n for bad in ("win", "macos", "osx", "darwin", "android", "arm64", "aarch64", "armv", "s390x", "ppc64", "sha256", "sha512", "sig", "asc", "minisig", "sbom", "xcframework", "cudart")):
         return False
     if not any(ok in n for ok in ("ubuntu", "linux", "debian")):
         return False
@@ -442,13 +787,7 @@ def _find_release_assets_by_backend(repo: str, per_page: int = 12) -> dict:
     found = {}
     if not repo:
         return found
-    try:
-        r = requests.get(f"https://api.github.com/repos/{repo}/releases?per_page={per_page}", headers=_gh_headers(), timeout=15)
-        if r.status_code != 200:
-            return found
-        releases = r.json()
-    except Exception:
-        return found
+    releases = _fetch_github_releases(repo, per_page=per_page, timeout=15)
 
     for rel in releases:
         tag = rel.get("tag_name", "")
@@ -464,7 +803,7 @@ def _find_release_assets_by_backend(repo: str, per_page: int = 12) -> dict:
                 found["cuda"] = (tag, name, url)
             elif not any(x in low for x in ("vulkan", "rocm", "hip", "cuda", "cu11", "cu12", "cu13", "cublas", "sycl", "opencl", "openvino", "musa", "kompute", "rpc")) and "cpu" not in found:
                 found["cpu"] = (tag, name, url)
-        if len(found) >= 4:
+        if len(found) >= 3:
             break
     return found
 
@@ -479,10 +818,14 @@ def _cmake_flags_for_backend(backend: str, eng_id: str = "") -> list:
         flags.append("-DGGML_VULKAN=ON")
         if eng_id == "heartmula":
             flags.append("-DENGINE_ENABLE_VULKAN=ON")
+        elif eng_id == "video_ltx":
+            flags.append("-DLTX_VULKAN=ON")
     elif b == "cuda":
         flags.append("-DGGML_CUDA=ON")
         if eng_id == "heartmula":
             flags.append("-DENGINE_ENABLE_CUDA=ON")
+        elif eng_id == "video_ltx":
+            flags.append("-DLTX_CUDA=ON")
     elif b == "rocm":
         flags.extend(["-DGGML_HIP=ON", "-DAMDGPU_TARGETS=gfx1030;gfx1032;gfx1100;gfx1103"])
         rocm_clang = Path("/opt/rocm/llvm/bin/clang")
@@ -669,6 +1012,10 @@ def _install_sd_to_base(base_dir: Path, ver_key: str, backends=ALL_BACKENDS, reu
 
             if not done_b:
                 ok_build, reason = _can_compile_backend(b)
+                if not ok_build and get_missing_build_tools(backends=(b,)):
+                    dep_ok, _ = ensure_build_dependencies(backends=(b,), log_cb=log_cb)
+                    if dep_ok:
+                        ok_build, reason = _can_compile_backend(b)
                 if ok_build:
                     try:
                         cnt2 = _compile_sd_cpp_backend(b, target_dir, ver_key, log_cb)
@@ -695,6 +1042,24 @@ def _install_sd_to_base(base_dir: Path, ver_key: str, backends=ALL_BACKENDS, reu
     return False, i18n.tr("logs.installer.no_package_found", key=ver_key)
 
 
+def _compile_llama_cpp_backend(backend: str, target_dir: Path, log_cb) -> int:
+    """ggml-org/llama.cpp kaynağını istenen backend için yerel CMake ile derler."""
+    with tempfile.TemporaryDirectory(prefix=f"llama_{backend}_native_") as btmp:
+        lsrc, lbld = Path(btmp) / "src", Path(btmp) / "build"
+        log_cb(f">>> [LLM / {backend.upper()}] llama.cpp kaynaktan derleniyor (CMake)...")
+        subprocess.run(
+            ["git", "clone", "--depth", "1", "https://github.com/ggml-org/llama.cpp.git", str(lsrc)],
+            check=True,
+        )
+        lflags = _cmake_flags_for_backend(backend, "llama_cpp")
+        subprocess.run(["cmake", "-S", str(lsrc), "-B", str(lbld), *lflags], check=True)
+        subprocess.run(
+            ["cmake", "--build", str(lbld), "--config", "Release", "--target", "llama-server", "llama-cli", "-j", str(os.cpu_count() or 4)],
+            check=True,
+        )
+        return _flatten_binaries(lbld, target_dir, ("llama-server", "llama-cli", "llama-mtmd-cli"))
+
+
 def install_llama_cpp(log_cb=print, backends=ALL_BACKENDS):
     log_cb(i18n.tr("logs.installer.llama_scanning"))
     found_assets = _find_release_assets_by_backend("ggml-org/llama.cpp", per_page=10)
@@ -703,21 +1068,46 @@ def install_llama_cpp(log_cb=print, backends=ALL_BACKENDS):
 
     for b in backends:
         target_dir = ENGINES_ROOT / "LLM" / b
+        done_b = False
         if b in found_assets:
             tag, name, url = found_assets[b]
             chosen_tag = chosen_tag or tag
             log_cb(f">>> [LLM / {b.upper()}] {tag} -> {name}")
-            with tempfile.TemporaryDirectory(prefix=f"llama_{b}_") as tmp:
-                arch = Path(tmp) / name
-                _download_file(url, arch, log_cb)
-                ext_dir = Path(tmp) / "ext"
-                ext_dir.mkdir()
-                _extract_archive(arch, ext_dir)
-                count = _flatten_binaries(ext_dir, target_dir, ("llama-server", "llama-cli", "llama-mtmd-cli"))
-                log_cb(i18n.tr("logs.installer.installed_files", key="LLM", backend=b.upper(), count=count, dst=target_dir))
-                installed_list.append(b)
-        else:
-            log_cb(i18n.tr("logs.installer.llama_skipped", backend=b.upper()))
+            try:
+                with tempfile.TemporaryDirectory(prefix=f"llama_{b}_") as tmp:
+                    arch = Path(tmp) / name
+                    _download_file(url, arch, log_cb)
+                    ext_dir = Path(tmp) / "ext"
+                    ext_dir.mkdir()
+                    _extract_archive(arch, ext_dir)
+                    count = _flatten_binaries(ext_dir, target_dir, ("llama-server", "llama-cli", "llama-mtmd-cli"))
+                    abi_ok, abi_msg = _check_dir_abi_compatible(target_dir, ("llama-server", "llama-cli"))
+                    if abi_ok:
+                        log_cb(i18n.tr("logs.installer.installed_files", key="LLM", backend=b.upper(), count=count, dst=target_dir))
+                        installed_list.append(b)
+                        done_b = True
+                    else:
+                        log_cb(i18n.tr("logs.installer.abi_mismatch_compile", key="LLM", backend=b.upper(), msg=abi_msg))
+            except Exception as dl_err:
+                log_cb(f"[!] [LLM / {b.upper()}] Hazır paket indirilemedi: {dl_err}")
+
+        if not done_b:
+            ok_build, reason = _can_compile_backend(b)
+            if not ok_build and get_missing_build_tools(backends=(b,)):
+                dep_ok, _ = ensure_build_dependencies(backends=(b,), log_cb=log_cb)
+                if dep_ok:
+                    ok_build, reason = _can_compile_backend(b)
+            if ok_build:
+                try:
+                    cnt2 = _compile_llama_cpp_backend(b, target_dir, log_cb)
+                    if cnt2 > 0:
+                        log_cb(i18n.tr("logs.installer.compiled_files", key="LLM", backend=b.upper(), count=cnt2, dst=target_dir))
+                        installed_list.append(b)
+                        done_b = True
+                except Exception as cmp_err:
+                    log_cb(f"[!] [LLM / {b.upper()}] Kaynak derleme başarısız: {cmp_err}")
+            else:
+                log_cb(i18n.tr("logs.installer.llama_skipped", backend=b.upper()))
 
     if installed_list:
         save_engine_version("llama_cpp", chosen_tag or "installed", {"backends": installed_list})
@@ -725,90 +1115,148 @@ def install_llama_cpp(log_cb=print, backends=ALL_BACKENDS):
     return False, i18n.tr("logs.installer.llama_no_pkg")
 
 
+def _build_cortiq_from_source(dst: Path, tag: str, log_cb) -> tuple:
+    """infosave2007/cmf kaynağını yerel Rust/Cargo ile derleyerek cortiq ikilisini üretir."""
+    cargo_bin = shutil.which("cargo") or str(Path.home() / ".cargo" / "bin" / "cargo")
+    if (not Path(cargo_bin).is_file()) or (not shutil.which("git")):
+        dep_ok, _ = ensure_build_dependencies(backends=(), need_cargo=True, log_cb=log_cb)
+        if dep_ok:
+            cargo_bin = shutil.which("cargo") or str(Path.home() / ".cargo" / "bin" / "cargo")
+    if not Path(cargo_bin).is_file():
+        return False, i18n.tr("logs.installer.cortiq_no_cargo")
+
+    log_cb(i18n.tr("logs.installer.cortiq_cargo_build"))
+    with tempfile.TemporaryDirectory(prefix="build_cortiq_") as btmp:
+        src = Path(btmp) / "src"
+        subprocess.run(["git", "clone", "--depth", "1", "https://github.com/infosave2007/cmf.git", str(src)], check=True)
+        sha = subprocess.check_output(["git", "-C", str(src), "rev-parse", "--short", "HEAD"], text=True).strip()
+        ver_tag = tag or sha or "native-build"
+        build_cmd = [cargo_bin, "build", "--release", "-p", "cortiq-cli"]
+        if shutil.which("nvcc"):
+            build_cmd.extend(["--features", "cuda"])
+        res = subprocess.run(build_cmd, cwd=str(src))
+        if res.returncode != 0:
+            # GPU/varsayılan özellikler eksik başlık yüzünden derlenemediyse yalnızca CPU profilini dene
+            subprocess.run(
+                [cargo_bin, "build", "--release", "-p", "cortiq-cli", "--no-default-features"],
+                cwd=str(src),
+                check=True,
+            )
+        built = None
+        for cand_name in ("cortiq", "cortiq-cli"):
+            c = src / "target" / "release" / cand_name
+            if c.is_file():
+                built = c
+                break
+        if built is None:
+            return False, i18n.tr("logs.installer.cortiq_no_bin")
+        shutil.copy2(built, dst)
+        dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        save_engine_version("cortiq", ver_tag, {"native_build": True})
+        log_cb(i18n.tr("logs.installer.cortiq_native_ok", tag=ver_tag, dst=dst))
+        return True, i18n.tr("logs.installer.cortiq_native_summary", tag=ver_tag)
+
+
 def install_cortiq(log_cb=print):
     log_cb(i18n.tr("logs.installer.cortiq_scanning"))
-    r = requests.get("https://api.github.com/repos/infosave2007/cmf/releases?per_page=5", headers=_gh_headers(), timeout=15)
-    r.raise_for_status()
-    releases = r.json()
+    releases = _fetch_github_releases("infosave2007/cmf", per_page=15, timeout=15)
 
+    # 1) API yanıtından Linux x86_64 arşivini (önce .tar.gz/.zip, yoksa çıplak ikili) seç
     chosen = None
+    fallback_raw = None
     for rel in releases:
         tag = rel.get("tag_name", "")
         for a in rel.get("assets", []):
             name = a.get("name", "")
             url = a.get("browser_download_url", "")
-            low = name.lower()
-            if any(bad in low for bad in ("win", "macos", "darwin", "apple", "android", "arm64", "aarch64", ".sha256", ".sig")):
+            if not _is_cortiq_linux_asset(name):
                 continue
-            if "linux" in low and any(arch in low for arch in ("x86_64", "x64", "amd64")):
+            low = name.lower()
+            if low.endswith((".tar.gz", ".tgz", ".tar.xz", ".zip")):
                 chosen = (tag, name, url)
                 break
+            if fallback_raw is None:
+                fallback_raw = (tag, name, url)
         if chosen:
             break
+    if not chosen and fallback_raw:
+        chosen = fallback_raw
 
-    if not chosen:
-        return False, i18n.tr("logs.installer.cortiq_no_linux")
+    # 2) GitHub API 403/hız sınırı veya boş liste durumunda doğrudan /releases/latest/download adreslerini dene
+    candidates = []
+    if chosen:
+        candidates.append(chosen)
+    redir_tag = _fetch_latest_release_tag_via_redirect("infosave2007/cmf", timeout=8) or "latest"
+    for direct_name in (
+        "cortiq-x86_64-unknown-linux-gnu.tar.gz",
+        "cortiq-linux-x86_64.tar.gz",
+        "cortiq-x86_64-unknown-linux-musl.tar.gz",
+    ):
+        direct_url = f"https://github.com/infosave2007/cmf/releases/latest/download/{direct_name}"
+        if not any(c[2] == direct_url for c in candidates):
+            candidates.append((redir_tag, direct_name, direct_url))
 
-    tag, name, url = chosen
     target_dir = ENGINES_ROOT / "Cortiq"
     target_dir.mkdir(parents=True, exist_ok=True)
-    log_cb(f">>> [CORTIQ CMF] {tag} -> {name}")
+    dst = target_dir / "cortiq"
 
-    with tempfile.TemporaryDirectory(prefix="cortiq_") as tmp:
-        dl = Path(tmp) / name
-        _download_file(url, dl, log_cb)
-        ext_dir = Path(tmp) / "ext"
-        ext_dir.mkdir()
-        _extract_archive(dl, ext_dir)
-
-        found_bin = None
-        for root, _, files in os.walk(ext_dir):
-            for fname in files:
-                if fname == "cortiq" or fname.startswith("cortiq-linux"):
-                    found_bin = Path(root) / fname
-                    break
-            if found_bin:
-                break
-
-        if not found_bin:
-            return False, i18n.tr("logs.installer.cortiq_no_bin")
-
-        dst = target_dir / "cortiq"
-        shutil.copy2(found_bin, dst)
-        dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-
-        # GLIBC uyumluluk testi: Hazır ikili bu Linux dağıtımında çalışıyor mu?
-        test_ok = False
+    last_tag = ""
+    for tag, name, url in candidates:
+        last_tag = tag or last_tag
+        log_cb(f">>> [CORTIQ CMF] {tag} -> {name}")
         try:
-            res = subprocess.run([str(dst), "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5)
-            test_ok = (res.returncode == 0)
-            if not test_ok:
-                log_cb(i18n.tr("logs.installer.cortiq_abi_mismatch", msg=(res.stdout or "").strip()[:160]))
-        except Exception as e:
-            log_cb(i18n.tr("logs.installer.cortiq_verify_err", err=e))
+            with tempfile.TemporaryDirectory(prefix="cortiq_") as tmp:
+                dl = Path(tmp) / name
+                _download_file(url, dl, log_cb)
+                ext_dir = Path(tmp) / "ext"
+                ext_dir.mkdir()
+                _extract_archive(dl, ext_dir)
 
-        if not test_ok:
-            cargo_bin = shutil.which("cargo") or str(Path.home() / ".cargo" / "bin" / "cargo")
-            if Path(cargo_bin).is_file():
-                log_cb(i18n.tr("logs.installer.cortiq_cargo_build"))
-                with tempfile.TemporaryDirectory(prefix="build_cortiq_") as btmp:
-                    src = Path(btmp) / "src"
-                    subprocess.run(["git", "clone", "--depth", "1", "https://github.com/infosave2007/cmf.git", str(src)], check=True)
-                    build_cmd = [cargo_bin, "build", "--release", "-p", "cortiq-cli"]
-                    if shutil.which("nvcc"):
-                        build_cmd.extend(["--features", "cuda"])
-                    subprocess.run(build_cmd, cwd=str(src), check=True)
-                    built = src / "target" / "release" / "cortiq"
-                    shutil.copy2(built, dst)
-                    dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-                    save_engine_version("cortiq", tag, {"native_build": True})
-                    log_cb(i18n.tr("logs.installer.cortiq_native_ok", tag=tag, dst=dst))
-                    return True, i18n.tr("logs.installer.cortiq_native_summary", tag=tag)
-            return False, i18n.tr("logs.installer.cortiq_no_cargo")
+                found_bin = None
+                for root, _, files in os.walk(ext_dir):
+                    for fname in files:
+                        sp = Path(root) / fname
+                        low = fname.lower()
+                        if low in ("cortiq", "cortiq-cli") or (
+                            low.startswith("cortiq")
+                            and not low.endswith((".tar.gz", ".tgz", ".zip", ".tar.xz", ".sha256", ".sig", ".txt", ".md", ".json"))
+                            and _is_elf_or_script(sp)
+                        ):
+                            found_bin = sp
+                            break
+                    if found_bin:
+                        break
 
-        save_engine_version("cortiq", tag)
-        log_cb(i18n.tr("logs.installer.cortiq_ok", tag=tag, dst=dst))
-        return True, i18n.tr("logs.installer.cortiq_summary", tag=tag)
+                if not found_bin:
+                    log_cb(i18n.tr("logs.installer.cortiq_no_bin"))
+                    continue
+
+                shutil.copy2(found_bin, dst)
+                dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+                # GLIBC uyumluluk testi: Hazır ikili bu Linux dağıtımında çalışıyor mu?
+                test_ok = False
+                try:
+                    res = subprocess.run([str(dst), "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5)
+                    test_ok = (res.returncode == 0)
+                    if not test_ok:
+                        log_cb(i18n.tr("logs.installer.cortiq_abi_mismatch", msg=(res.stdout or "").strip()[:160]))
+                except Exception as e:
+                    log_cb(i18n.tr("logs.installer.cortiq_verify_err", err=e))
+
+                if test_ok:
+                    save_engine_version("cortiq", tag or "latest")
+                    log_cb(i18n.tr("logs.installer.cortiq_ok", tag=tag or "latest", dst=dst))
+                    return True, i18n.tr("logs.installer.cortiq_summary", tag=tag or "latest")
+        except Exception as dl_err:
+            log_cb(f"[!] [CORTIQ CMF] {name}: {dl_err}")
+            continue
+
+    # 3) Hazır Linux x86_64 paketi indirilemediyse veya ABI uyuşmadıysa Cargo ile kaynaktan derle
+    ok_src, msg_src = _build_cortiq_from_source(dst, last_tag, log_cb)
+    if ok_src:
+        return True, msg_src
+    return False, msg_src or i18n.tr("logs.installer.cortiq_no_linux")
 
 
 def install_native_cmake_multi(eng_id: str, repo_slug: str, repo_url: str, base_target: Path, keep_prefixes: tuple, backends=ALL_BACKENDS, log_cb=print):
@@ -850,6 +1298,12 @@ def install_native_cmake_multi(eng_id: str, repo_slug: str, repo_url: str, base_
                 to_compile.append(b)
         else:
             to_compile.append(b)
+
+    if to_compile:
+        # Eksik derleme araçları (cmake, g++, git, glslc, libvulkan-dev) varsa tek şifre onayıyla otomatik kur
+        need_deps = any(not _can_compile_backend(b)[0] for b in to_compile) or (not shutil.which("git"))
+        if need_deps and get_missing_build_tools(backends=to_compile):
+            ensure_build_dependencies(backends=to_compile, log_cb=log_cb)
 
     buildable = []
     for b in to_compile:

@@ -11,8 +11,8 @@ from core.ui_translator import translate_log_text
 from ui.widgets.music.icons import load_svg_icon
 from core.hardware_detector import HardwareDetector
 from core.engine_updater import EngineUpdater
-from core.engine_installer import ENGINES_CATALOG
-from ui.widgets.engine_setup_dialog import EngineSetupDialog
+from core.engine_installer import ENGINES_CATALOG, clear_github_cache, reset_dependency_prompt_state
+from ui.widgets.engine_setup_dialog import EngineSetupDialog, ensure_gui_privilege_prompter
 from core.app_updater import get_current_version, detect_install_mode
 from ui.widgets.app_update_dialog import UpdateCheckThread, AppUpdateDialog
 
@@ -237,7 +237,7 @@ class SettingsView(QWidget):
         for row, region in enumerate(self.FONT_REGIONS):
             lbl = QLabel()
             slider = QSlider(Qt.Orientation.Horizontal)
-            slider.setRange(10, 22)
+            slider.setRange(10, 24)
             val = saved_fonts.get(region, DEFAULT_FONT_SIZES[region])
             slider.setValue(val)
             slider.setMinimumWidth(220)
@@ -585,6 +585,42 @@ class SettingsView(QWidget):
         top_bar.addWidget(self.check_all_btn)
         layout.addLayout(top_bar)
 
+        # İsteğe bağlı GitHub API Token (60/saat -> 5000/saat hız sınırı koruması)
+        gh_box = QFrame()
+        gh_box.setProperty("class", "settings-group")
+        gh_l = QVBoxLayout(gh_box)
+        gh_l.setContentsMargins(10, 8, 10, 8)
+        gh_l.setSpacing(6)
+        gh_row = QHBoxLayout()
+        gh_row.setSpacing(8)
+        self.lbl_gh_token = QLabel()
+        self.lbl_gh_token.setProperty("role", "section-title")
+        self.gh_token_edit = QLineEdit()
+        self.gh_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.gh_token_edit.setText(str(self.config.get("github_token", "") or ""))
+        self.gh_token_eye_btn = QPushButton("👁")
+        self.gh_token_eye_btn.setProperty("class", "mini-btn")
+        self.gh_token_eye_btn.setCheckable(True)
+        self.gh_token_eye_btn.setFixedWidth(34)
+        self.gh_token_eye_btn.toggled.connect(
+            lambda checked: self.gh_token_edit.setEchoMode(
+                QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+            )
+        )
+        self.gh_token_save_btn = QPushButton()
+        self.gh_token_save_btn.setProperty("class", "mini-btn")
+        self.gh_token_save_btn.clicked.connect(self._save_github_token)
+        gh_row.addWidget(self.lbl_gh_token)
+        gh_row.addWidget(self.gh_token_edit, 1)
+        gh_row.addWidget(self.gh_token_eye_btn)
+        gh_row.addWidget(self.gh_token_save_btn)
+        gh_l.addLayout(gh_row)
+        self.lbl_gh_token_hint = QLabel()
+        self.lbl_gh_token_hint.setProperty("role", "model-meta")
+        self.lbl_gh_token_hint.setWordWrap(True)
+        gh_l.addWidget(self.lbl_gh_token_hint)
+        layout.addWidget(gh_box)
+
         for eng_id, meta in ENGINES_CATALOG.items():
             card = EngineCard(eng_id, meta, self._update_engine_requested)
             layout.addWidget(card)
@@ -614,22 +650,41 @@ class SettingsView(QWidget):
         self.engine_log.append(i18n.tr("logs.installer.ui_checking_api"))
         threading.Thread(target=self.engine_updater.fetch_all_versions, daemon=True).start()
 
+    def _save_github_token(self):
+        tok = self.gh_token_edit.text().strip()
+        self.config.set("github_token", tok)
+        clear_github_cache()
+        self.engine_log.append(
+            i18n.pick(
+                "[✓] GitHub API Token kaydedildi ve sürüm önbelleği yenilendi." if tok else "[✓] GitHub API Token temizlendi.",
+                "[✓] GitHub API Token saved and version cache cleared." if tok else "[✓] GitHub API Token cleared.",
+            )
+        )
+
     def _install_core_all(self):
+        reset_dependency_prompt_state()
+        ensure_gui_privilege_prompter(self)
         self.install_core_btn.setEnabled(False)
         self.engine_log.append(i18n.tr("logs.installer.ui_installing_core"))
         threading.Thread(target=self.engine_updater.install_core_engines, daemon=True).start()
 
     def _install_video_all(self):
+        reset_dependency_prompt_state()
+        ensure_gui_privilege_prompter(self)
         self.install_video_btn.setEnabled(False)
         self.engine_log.append(i18n.tr("logs.installer.ui_installing_video"))
         threading.Thread(target=self.engine_updater.install_video_engines, daemon=True).start()
 
     def _install_music_all(self):
+        reset_dependency_prompt_state()
+        ensure_gui_privilege_prompter(self)
         self.install_music_btn.setEnabled(False)
         self.engine_log.append(i18n.tr("logs.installer.ui_installing_music"))
         threading.Thread(target=self.engine_updater.install_music_engines, daemon=True).start()
 
     def _update_engine_requested(self, eng_id: str):
+        reset_dependency_prompt_state()
+        ensure_gui_privilege_prompter(self)
         if eng_id in self.engine_cards:
             self.engine_cards[eng_id].action_btn.setEnabled(False)
         self.engine_log.append(i18n.tr("logs.installer.ui_started", eng_id=eng_id))
@@ -744,6 +799,14 @@ class SettingsView(QWidget):
         self.lbl_engines_title.setText(i18n.tr("settings.engines_title", "Kurulu Motorlar"))
         if hasattr(self, "wizard_btn"):
             self.wizard_btn.setText(i18n.pick("Kurulum Sihirbazı", "Setup Wizard"))
+        if hasattr(self, "lbl_gh_token"):
+            self.lbl_gh_token.setText(i18n.pick("🔑 GitHub Token (Opsiyonel):", "🔑 GitHub Token (Optional):"))
+            self.gh_token_edit.setPlaceholderText(i18n.pick("ghp_... (boş bırakılabilir)", "ghp_... (optional)"))
+            self.gh_token_save_btn.setText(i18n.pick("Kaydet", "Save"))
+            self.lbl_gh_token_hint.setText(i18n.pick(
+                "Opsiyonel: GitHub API 60 istek/saat hız sınırına takılmadan motor sürümlerini kontrol etmek ve indirmek için kişisel erişim belirteci (yetki gerektirmez, salt-okunur) girebilirsiniz.",
+                "Optional: Enter a read-only personal access token to avoid GitHub API's 60 req/hr unauthenticated rate limit during engine checks and installs.",
+            ))
         self.check_all_btn.setText(i18n.tr("settings.check_versions_btn", "Sürümleri Denetle"))
         self.install_core_btn.setText(i18n.tr("settings.install_core_btn", "Temel Motorları Kur"))
         self.install_video_btn.setText(i18n.tr("settings.install_video_btn", "Video Motorlarını Kur"))
@@ -768,6 +831,11 @@ class SettingsView(QWidget):
         self.config.set("autostart", self.autostart_chk.isChecked())
         self.config.set("auto_check_updates", self.auto_update_chk.isChecked())
         self.config.set("searxng_url", self.searxng_url_edit.text().strip())
+        if hasattr(self, "gh_token_edit"):
+            new_gh = self.gh_token_edit.text().strip()
+            if new_gh != str(self.config.get("github_token", "") or ""):
+                self.config.set("github_token", new_gh)
+                clear_github_cache()
         sync_autostart_entry(self.autostart_chk.isChecked(), self.start_in_tray_chk.isChecked())
 
         new_paths = {k: lbl.text() for k, lbl in self.path_inputs.items()}

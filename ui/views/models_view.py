@@ -213,6 +213,12 @@ class ModelsView(QWidget):
         self.refresh_btn.setText(i18n.tr("models.refresh", "Listeyi Yenile"))
         self.open_dir_btn.setText(i18n.tr("models.open_folder", "Klasörü Aç"))
         self.search_edit.setPlaceholderText(i18n.tr("models.search_placeholder", "Model, yayıncı veya quant ara..."))
+        if hasattr(self, "dedup_btn"):
+            self.dedup_btn.setText(i18n.pick("🔗 Ortak Havuz (Dedup)", "🔗 Shared Pool (Dedup)"))
+            self.dedup_btn.setToolTip(i18n.pick(
+                "Aynı T5/Qwen/CLIP/VAE dosyalarının yinelenen kopyalarını tarayıp symlink ile tekilleştirerek onlarca GB disk alanı kurtar",
+                "Scan duplicate T5/Qwen/CLIP/VAE files across folders and deduplicate via symlinks to reclaim tens of GB of disk space",
+            ))
         self._refresh_all_tabs(rescan=not bool(self._cached_by_cat))
 
     def _hard_refresh_all(self):

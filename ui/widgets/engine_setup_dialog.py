@@ -1,19 +1,205 @@
 import shutil
+import threading
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QCheckBox,
-    QFrame, QScrollArea, QWidget, QProgressBar, QTextEdit, QSizePolicy
+    QApplication, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QCheckBox,
+    QFrame, QScrollArea, QWidget, QProgressBar, QTextEdit, QSizePolicy, QLineEdit
 )
-from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import Qt, QObject, QThread, QTimer, pyqtSignal, pyqtSlot
 from core.config_manager import ConfigManager
 from core.i18n import i18n
 from core.hardware_detector import HardwareDetector
 from core.engine_installer import (
     ENGINES_CATALOG,
+    build_pkg_install_command,
     get_engines_root,
     is_engine_installed,
     install_engine,
+    register_privilege_prompter,
+    reset_dependency_prompt_state,
 )
 from core.ui_translator import translate_log_text
+
+
+class SystemDepsAuthDialog(QDialog):
+    """Eksik derleme paketleri (cmake, g++, glslc, libvulkan-dev, cargo) için sudo / pkexec yetkilendirme penceresi."""
+
+    def __init__(self, packages: list, pkg_mgr: str, has_pkexec: bool = True, parent=None):
+        super().__init__(parent)
+        self.packages = list(packages or [])
+        self.pkg_mgr = pkg_mgr or "apt"
+        self.has_pkexec = bool(has_pkexec)
+        self.auth_result = {"approved": False, "mode": "sudo", "password": ""}
+
+        self.setWindowTitle(i18n.pick(
+            "Eksik Derleme Paketleri — Otomatik Kurulum",
+            "Missing Build Packages — Automatic Install",
+        ))
+        self.setMinimumWidth(500)
+        self._init_ui()
+
+    def _init_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        title = QLabel(i18n.pick(
+            "🔧 Motor Derlemesi İçin Eksik Sistem Paketleri Tespit Edildi",
+            "🔧 Missing System Build Packages Detected",
+        ))
+        title.setProperty("role", "section-title")
+        title.setWordWrap(True)
+        root.addWidget(title)
+
+        desc = QLabel(i18n.pick(
+            "Seçtiğiniz motorun kaynak koddan derlenebilmesi için aşağıdaki sistem paketleri gerekiyor. "
+            "Şifrenizi girip onayladığınızda paketler otomatik kurulacak ve motor kurulumu kesintisiz devam edecektir:",
+            "The selected engine needs the following system packages to compile from source. "
+            "Once you authenticate below, they will be installed automatically and engine setup will continue:",
+        ))
+        desc.setProperty("role", "muted")
+        desc.setWordWrap(True)
+        root.addWidget(desc)
+
+        cmd_preview = "sudo " + " ".join(build_pkg_install_command(self.pkg_mgr, self.packages))
+        box = QFrame()
+        box.setProperty("class", "settings-group")
+        bl = QVBoxLayout(box)
+        bl.setContentsMargins(10, 8, 10, 8)
+        bl.setSpacing(4)
+        pkg_lbl = QLabel(f"<b>{i18n.pick('Paketler', 'Packages')} ({self.pkg_mgr}):</b> {', '.join(self.packages)}")
+        pkg_lbl.setWordWrap(True)
+        cmd_lbl = QLabel(cmd_preview)
+        cmd_lbl.setProperty("role", "mono-path")
+        cmd_lbl.setWordWrap(True)
+        cmd_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        bl.addWidget(pkg_lbl)
+        bl.addWidget(cmd_lbl)
+        root.addWidget(box)
+
+        pw_lbl = QLabel(i18n.pick(
+            "Yönetici (sudo) Şifresi (boş bırakırsanız sistem parola penceresi / pkexec açılır):"
+            if self.has_pkexec
+            else "Yönetici (sudo) Şifresi:",
+            "Administrator (sudo) Password (leave empty to use the system Polkit prompt / pkexec):"
+            if self.has_pkexec
+            else "Administrator (sudo) Password:",
+        ))
+        pw_lbl.setWordWrap(True)
+        root.addWidget(pw_lbl)
+
+        self.pw_edit = QLineEdit()
+        self.pw_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.pw_edit.setPlaceholderText(i18n.pick("sudo şifrenizi girin...", "Enter your sudo password..."))
+        self.pw_edit.returnPressed.connect(self._accept_sudo_or_pkexec)
+        root.addWidget(self.pw_edit)
+
+        note = QLabel(i18n.pick(
+            "🔒 Şifreniz hiçbir dosyaya kaydedilmez veya günlüğe yazılmaz; yalnızca tek seferlik paket kurulumu için kullanılır.",
+            "🔒 Your password is never saved to disk or logged; it is used once strictly for package installation.",
+        ))
+        note.setProperty("role", "model-meta")
+        note.setWordWrap(True)
+        root.addWidget(note)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        btns.addStretch()
+
+        b_cancel = QPushButton(i18n.pick("İptal", "Cancel"))
+        b_cancel.clicked.connect(self.reject)
+        btns.addWidget(b_cancel)
+
+        if self.has_pkexec:
+            b_pk = QPushButton(i18n.pick("🛡 Sistem Penceresi (pkexec)", "🛡 System Prompt (pkexec)"))
+            b_pk.clicked.connect(self._accept_pkexec)
+            btns.addWidget(b_pk)
+
+        b_ok = QPushButton(i18n.pick("🔐 Kur ve Devam Et", "🔐 Install & Continue"))
+        b_ok.setProperty("class", "primary-btn")
+        b_ok.clicked.connect(self._accept_sudo_or_pkexec)
+        btns.addWidget(b_ok)
+        root.addLayout(btns)
+
+    def _accept_pkexec(self):
+        self.auth_result = {"approved": True, "mode": "pkexec", "password": ""}
+        self.accept()
+
+    def _accept_sudo_or_pkexec(self):
+        pw = self.pw_edit.text()
+        if pw:
+            self.auth_result = {"approved": True, "mode": "sudo", "password": pw}
+            self.accept()
+        elif self.has_pkexec:
+            self._accept_pkexec()
+        else:
+            self.pw_edit.setFocus()
+
+
+class _GuiPrivilegeBridge(QObject):
+    """Arka plan motor kurulum iş parçacığından ana GUI thread'inde yetkilendirme penceresi açar."""
+    request_auth = pyqtSignal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._parent_widget = parent
+        self.request_auth.connect(self._on_request_auth, Qt.ConnectionType.QueuedConnection)
+
+    @pyqtSlot(object)
+    def _on_request_auth(self, payload: dict):
+        try:
+            parent_w = self._parent_widget
+            if parent_w is None:
+                app = QApplication.instance()
+                parent_w = app.activeWindow() if app else None
+            dlg = SystemDepsAuthDialog(
+                packages=payload.get("packages") or [],
+                pkg_mgr=payload.get("pkg_mgr") or "apt",
+                has_pkexec=bool(payload.get("has_pkexec")),
+                parent=parent_w,
+            )
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                payload["result"] = dict(dlg.auth_result)
+            else:
+                payload["result"] = {"approved": False, "mode": "sudo", "password": ""}
+        except Exception:
+            payload["result"] = {"approved": False, "mode": "sudo", "password": ""}
+        finally:
+            payload["event"].set()
+
+    def prompt(self, packages: list, pkg_mgr: str, has_pkexec: bool) -> dict:
+        app = QApplication.instance()
+        if app is None:
+            return {"approved": False, "mode": "sudo", "password": ""}
+        payload = {
+            "packages": list(packages or []),
+            "pkg_mgr": pkg_mgr,
+            "has_pkexec": bool(has_pkexec),
+            "event": threading.Event(),
+            "result": {"approved": False, "mode": "sudo", "password": ""},
+        }
+        if QThread.currentThread() == app.thread():
+            self._on_request_auth(payload)
+            return payload["result"]
+        self.request_auth.emit(payload)
+        payload["event"].wait(timeout=300.0)
+        return payload["result"]
+
+
+_GUI_PRIV_BRIDGE = None
+
+
+def ensure_gui_privilege_prompter(parent=None):
+    """Ana Qt thread'inde tekil yetkilendirme köprüsünü kurup engine_installer'a kaydeder."""
+    global _GUI_PRIV_BRIDGE
+    app = QApplication.instance()
+    if app is None:
+        return None
+    if _GUI_PRIV_BRIDGE is None:
+        _GUI_PRIV_BRIDGE = _GuiPrivilegeBridge(parent=parent)
+        register_privilege_prompter(_GUI_PRIV_BRIDGE.prompt)
+    elif parent is not None and _GUI_PRIV_BRIDGE._parent_widget is None:
+        _GUI_PRIV_BRIDGE._parent_widget = parent
+    return _GUI_PRIV_BRIDGE
 
 
 ENGINE_GROUPS = [
@@ -89,6 +275,7 @@ class EngineSetupDialog(QDialog):
             else i18n.pick("Linux AI Studio — Motor Kurulum Sihirbazı", "Linux AI Studio — Engine Setup Wizard")
         )
         self.resize(720, 620)
+        ensure_gui_privilege_prompter(self)
         self._init_ui()
 
         if self._auto_engines:
@@ -284,6 +471,8 @@ class EngineSetupDialog(QDialog):
             return
 
         self._installing = True
+        reset_dependency_prompt_state()
+        ensure_gui_privilege_prompter(self)
         self.log_box.setVisible(True)
         self.log_box.clear()
         self.install_btn.setEnabled(False)

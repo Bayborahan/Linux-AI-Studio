@@ -33,12 +33,33 @@ def is_newer_version(latest: str, current: str) -> bool:
 
 
 def get_current_version() -> str:
-    """Kurulu uygulamanın sürümünü (VERSION dosyası -> dpkg/rpm -> git tag) sırasıyla okur."""
+    """Kurulu uygulamanın sürümünü (git tag / VERSION dosyası -> dpkg/rpm) sırasıyla okur."""
+    file_ver = ""
     ver_file = PROJECT_ROOT / "VERSION"
     if ver_file.is_file():
-        txt = ver_file.read_text(encoding="utf-8").strip().lstrip("vV")
-        if txt:
-            return txt
+        try:
+            file_ver = ver_file.read_text(encoding="utf-8").strip().lstrip("vV")
+        except Exception:
+            file_ver = ""
+
+    git_ver = ""
+    if os.access(PROJECT_ROOT, os.W_OK) and (PROJECT_ROOT / ".git").exists() and shutil.which("git"):
+        try:
+            r = subprocess.run(
+                ["git", "-C", str(PROJECT_ROOT), "describe", "--tags", "--abbrev=0"],
+                capture_output=True, text=True, timeout=3
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                git_ver = r.stdout.strip().lstrip("vV")
+        except Exception:
+            pass
+
+    if git_ver and file_ver:
+        return git_ver if is_newer_version(git_ver, file_ver) else file_ver
+    if file_ver:
+        return file_ver
+    if git_ver:
+        return git_ver
 
     if not os.access(PROJECT_ROOT, os.W_OK):
         if shutil.which("dpkg-query"):
@@ -61,17 +82,6 @@ def get_current_version() -> str:
                     return r.stdout.strip().lstrip("vV")
             except Exception:
                 pass
-
-    if (PROJECT_ROOT / ".git").exists() and shutil.which("git"):
-        try:
-            r = subprocess.run(
-                ["git", "-C", str(PROJECT_ROOT), "describe", "--tags", "--abbrev=0"],
-                capture_output=True, text=True, timeout=3
-            )
-            if r.returncode == 0 and r.stdout.strip():
-                return r.stdout.strip().lstrip("vV")
-        except Exception:
-            pass
 
     return "1.0.0"
 

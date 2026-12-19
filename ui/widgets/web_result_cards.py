@@ -21,6 +21,9 @@ from core.i18n import i18n
 from core.web_search_engines import DEFAULT_BROWSER_HEADERS, is_safe_public_url
 
 
+_ACTIVE_THUMB_WORKERS = set()
+
+
 class _ThumbFetchWorker(QThread):
     """Görsel/video küçük resimlerini ana arayüzü dondurmadan arka planda indirir (SSRF korumalı)."""
     loaded = pyqtSignal(int, bytes)
@@ -227,9 +230,13 @@ class InlineWebGalleryCard(QFrame):
                 root.addWidget(row)
 
         if fetch_thumbs and any(thumb_urls):
-            self._thumb_worker = _ThumbFetchWorker(thumb_urls, parent=self)
-            self._thumb_worker.loaded.connect(self._on_thumb_loaded)
-            self._thumb_worker.start()
+            w = _ThumbFetchWorker(thumb_urls)
+            self._thumb_worker = w
+            _ACTIVE_THUMB_WORKERS.add(w)
+            w.loaded.connect(self._on_thumb_loaded)
+            w.finished.connect(lambda wk=w: (_ACTIVE_THUMB_WORKERS.discard(wk), wk.deleteLater()))
+            self.destroyed.connect(lambda _=None, wk=w: wk.requestInterruption())
+            w.start()
 
     def _on_thumb_loaded(self, idx: int, data: bytes):
         lbl = self._thumb_labels.get(idx)
@@ -252,8 +259,17 @@ class InlineWebGalleryCard(QFrame):
         if txt:
             QApplication.clipboard().setText(txt)
 
+    def stop_all_media(self):
+        w = self._thumb_worker
+        self._thumb_worker = None
+        if w is not None:
+            try:
+                w.loaded.disconnect(self._on_thumb_loaded)
+            except Exception:
+                pass
+            if w.isRunning():
+                w.requestInterruption()
+
     def closeEvent(self, event):
-        if self._thumb_worker and self._thumb_worker.isRunning():
-            self._thumb_worker.requestInterruption()
-            self._thumb_worker.wait(300)
+        self.stop_all_media()
         super().closeEvent(event)

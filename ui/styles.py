@@ -216,11 +216,6 @@ QScrollArea, QScrollArea > QWidget > QWidget {{
     font-size: {fs_chat}px;
 }}
 
-QTextEdit#ChatInput {{
-    font-size: {fs_chat}px;
-    {chat_ff_css}
-}}
-
 /* ---- MODEL LİSTESİ BÖLGESİ (Bölge: models) ---- */
 #ModelsView QLabel[role="card-title"] {{
     font-size: {fs_models + 2}px;

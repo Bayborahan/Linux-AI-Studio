@@ -1,4 +1,5 @@
 from PyQt6.QtCore import QObject, pyqtSignal
+from core.i18n import i18n
 from core.engine_installer import (
     ENGINES_CATALOG,
     MUSIC_ENGINE_IDS,
@@ -18,13 +19,22 @@ class EngineUpdater(QObject):
 
     def fetch_all_versions(self):
         results = {}
+        non_versions = {
+            "",
+            "Erişilemedi",
+            "Yerel",
+            "Unreachable",
+            "Local",
+            i18n.tr("logs.installer.unreachable"),
+            i18n.tr("logs.installer.local"),
+        }
         for eng_id, meta in ENGINES_CATALOG.items():
             installed = is_engine_installed(eng_id)
             local_display = get_installed_version(eng_id) if installed else ""
             local_raw = get_raw_installed_version(eng_id) if installed else ""
             remote_ver = fetch_latest_remote_version(meta.get("repo", ""), eng_id=eng_id)
             has_update = (not installed) or (
-                remote_ver not in ("Erişilemedi", "Yerel", "") and local_raw.removesuffix("-native") != remote_ver
+                remote_ver not in non_versions and local_raw.removesuffix("-native") != remote_ver
             )
             results[eng_id] = {
                 "name": meta["name"],

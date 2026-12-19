@@ -17,13 +17,17 @@ class ConfigManager:
 
     def __new__(cls):
         if cls._instance is None:
-            cls._instance = super(ConfigManager, cls).__new__(cls)
-            cls._instance._init()
+            inst = super(ConfigManager, cls).__new__(cls)
+            inst._init()
+            cls._instance = inst
         return cls._instance
 
     def _init(self):
         self.config_file = Path(DEFAULT_CONFIG_PATH)
-        self.config_file.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self.config_file.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
         self.default_models_base = self._get_default_documents_path()
         self.data = self._get_defaults()
         self.load()
@@ -36,7 +40,10 @@ class ConfigManager:
                 docs = tr_docs
         base = os.path.join(docs, "LinuxAIStudio", "Models")
         for sub in ["LLM", "Photo", "Video", "Music_TTS", "Cortiq"]:
-            os.makedirs(os.path.join(base, sub), exist_ok=True)
+            try:
+                os.makedirs(os.path.join(base, sub), exist_ok=True)
+            except OSError:
+                pass
         return base
 
     def _get_defaults(self):
@@ -50,6 +57,7 @@ class ConfigManager:
             "start_in_tray": False,
             "auto_check_updates": True,
             "skipped_update_version": "",
+            "github_token": "",
             "paths": {
                 "llm": os.path.join(base, "LLM"),
                 "photo": os.path.join(base, "Photo"),

@@ -712,6 +712,14 @@ class PhotoStudioView(QWidget, PhotoControlsMixin, PhotoCanvasGalleryMixin):
         self.tool_tabs.setTabText(1, i18n.tr("photo.tab_size", "Boyut"))
         self.tool_tabs.setTabText(2, i18n.tr("photo.tab_filters", "Filtreler"))
         self.tool_tabs.setTabText(3, i18n.tr("photo.tab_file", "Dosya"))
+        if hasattr(self, "pro_tools_btn"):
+            self.pro_tools_btn.setText(i18n.pick("✨ Pro Araçlar ▾", "✨ Pro Tools ▾"))
+        if hasattr(self, "outpaint_btn"):
+            self.outpaint_btn.setText(i18n.pick("Genişlet ▾", "Outpaint ▾"))
+            self.outpaint_btn.setToolTip(i18n.pick(
+                "Outpainting: Tuvali seçtiğiniz yöne doğru genişletir ve otomatik maske hazırlar",
+                "Outpainting: Expand canvas in chosen direction with an automatic mask",
+            ))
         if hasattr(self, "style_clr_btn"):
             self.style_clr_btn.setText(i18n.tr("photo.clear", "Temizle"))
         if not self._selected_styles and hasattr(self, "sel_styles_lbl"):

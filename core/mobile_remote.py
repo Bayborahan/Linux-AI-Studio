@@ -239,15 +239,41 @@ def generate_qr_svg(text: str, module_px: int = 5, border: int = 3) -> str:
 # 2) MOBİL / TABLET UYUMLU KARANLIK TEMALI WEB UZAKTAN KUMANDA (/app)
 # ---------------------------------------------------------------------------
 
-def render_mobile_remote_html(model_name: str = "", requires_key: bool = False) -> str:
-    m_safe = _html.escape(model_name or "Model Yüklenmedi")
+def render_mobile_remote_html(model_name: str = "", requires_key: bool = False, lang: str = None) -> str:
+    if lang is None:
+        try:
+            from core.i18n import i18n
+            lang = i18n.current_lang or "tr"
+        except Exception:
+            lang = "tr"
+    is_en = str(lang).lower().startswith("en")
+    t = (lambda tr_s, en_s: en_s if is_en else tr_s)
+    m_safe = _html.escape(model_name or t("Model Yüklenmedi", "No Model Loaded"))
     key_vis = "flex" if requires_key else "none"
+    html_lang = "en" if is_en else "tr"
+    page_title = t("Linux AI Studio — Mobil Uzaktan Kumanda", "Linux AI Studio — Mobile Web Remote")
+    tab_chat = t("💬 Yerel Sohbet", "💬 Local Chat")
+    tab_lib = t("📚 Kütüphane Ara", "📚 Search Library")
+    ph_key = t("API Anahtarı (Bearer)...", "API Key (Bearer)...")
+    welcome = t(
+        "Merhaba! Evdeki Linux AI Studio GPU sunucuna bağlandın. Doğrudan mesaj yazıp sohbet edebilirsin.",
+        "Hello! You are connected to your local Linux AI Studio GPU server. Type a message below to start chatting.",
+    )
+    ph_lib = t("Kitap, şarkı, film, dizi, belge ara...", "Search books, music, movies, series, docs...")
+    btn_search = t("Ara", "Search")
+    ph_msg = t("Mesaj yaz...", "Type a message...")
+    btn_send = t("Gönder", "Send")
+    js_err_http = t("Hata: HTTP ", "Error: HTTP ")
+    js_err_conn = t("Bağlantı hatası: ", "Connection error: ")
+    js_searching = t("Aranıyor...", "Searching...")
+    js_err_pref = t("Hata: ", "Error: ")
+    js_no_res = t("Sonuç bulunamadı.", "No results found.")
     return f"""<!DOCTYPE html>
-<html lang="tr">
+<html lang="{html_lang}">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
-<title>Linux AI Studio — Mobil Uzaktan Kumanda</title>
+<title>{page_title}</title>
 <style>
   :root {{ --bg:#0d1117; --card:#161b22; --bdr:#30363d; --acc:#38bdf8; --txt:#e6edf3; --mut:#8b949e; }}
   * {{ box-sizing:border-box; }}
@@ -277,25 +303,25 @@ def render_mobile_remote_html(model_name: str = "", requires_key: bool = False) 
   <div class="badge" id="mdlBadge">{m_safe}</div>
 </header>
 <div class="tabs">
-  <button class="tab active" onclick="switchTab('chat', this)">💬 Yerel Sohbet</button>
-  <button class="tab" onclick="switchTab('lib', this)">📚 Kütüphane Ara</button>
+  <button class="tab active" onclick="switchTab('chat', this)">{tab_chat}</button>
+  <button class="tab" onclick="switchTab('lib', this)">{tab_lib}</button>
 </div>
 <div id="keyBar">
-  <input id="apiKeyInput" type="password" placeholder="API Anahtarı (Bearer)..." onchange="localStorage.setItem('las_key', this.value)"/>
+  <input id="apiKeyInput" type="password" placeholder="{ph_key}" onchange="localStorage.setItem('las_key', this.value)"/>
 </div>
 <main id="chatPane">
-  <div class="msg ai">Merhaba! Evdeki Linux AI Studio GPU sunucuna bağlandın. Doğrudan mesaj yazıp sohbet edebilirsin.</div>
+  <div class="msg ai">{welcome}</div>
 </main>
 <main id="libPane" style="display:none;">
   <div style="display:flex;gap:8px;">
-    <input id="libQ" style="flex:1;padding:10px;border-radius:10px;border:1px solid var(--bdr);background:var(--card);color:var(--txt);" placeholder="Kitap, şarkı, film, dizi, belge ara..."/>
-    <button class="btn" onclick="searchLib()">Ara</button>
+    <input id="libQ" style="flex:1;padding:10px;border-radius:10px;border:1px solid var(--bdr);background:var(--card);color:var(--txt);" placeholder="{ph_lib}"/>
+    <button class="btn" onclick="searchLib()">{btn_search}</button>
   </div>
   <div id="libRes" style="display:flex;flex-direction:column;gap:8px;"></div>
 </main>
 <div class="composer" id="composerBar">
-  <textarea id="promptBox" placeholder="Mesaj yaz..." onkeydown="if(event.key==='Enter'&&!event.shiftKey){{event.preventDefault();sendMsg();}}"></textarea>
-  <button class="btn" id="sendBtn" onclick="sendMsg()">Gönder</button>
+  <textarea id="promptBox" placeholder="{ph_msg}" onkeydown="if(event.key==='Enter'&&!event.shiftKey){{event.preventDefault();sendMsg();}}"></textarea>
+  <button class="btn" id="sendBtn" onclick="sendMsg()">{btn_send}</button>
 </div>
 <script>
 const historyMsgs = [];
@@ -336,7 +362,7 @@ async function sendMsg() {{
       headers:authHeaders(),
       body:JSON.stringify({{model:'local', messages:historyMsgs, stream:true}})
     }});
-    if (!r.ok) {{ aiDiv.textContent = 'Hata: HTTP ' + r.status; return; }}
+    if (!r.ok) {{ aiDiv.textContent = '{js_err_http}' + r.status; return; }}
     const reader = r.body.getReader();
     const dec = new TextDecoder();
     let acc = '', buf = '';
@@ -359,26 +385,39 @@ async function sendMsg() {{
     }}
     historyMsgs.push({{role:'assistant', content:acc}});
   }} catch(e) {{
-    aiDiv.textContent = 'Bağlantı hatası: ' + e;
+    aiDiv.textContent = '{js_err_conn}' + e;
   }}
+}}
+function setLibStatus(box, msg) {{
+  box.textContent = '';
+  const m = document.createElement('div');
+  m.className = 'lib-meta';
+  m.textContent = msg;
+  box.appendChild(m);
 }}
 async function searchLib() {{
   const q = document.getElementById('libQ').value.trim();
   const box = document.getElementById('libRes');
-  box.innerHTML = '<div class="lib-meta">Aranıyor...</div>';
+  setLibStatus(box, '{js_searching}');
   try {{
     const r = await fetch('/api/remote/library?q=' + encodeURIComponent(q), {{headers:authHeaders()}});
     const d = await r.json();
-    if (!r.ok) {{ box.innerHTML = '<div class="lib-meta">Hata: ' + (d.error?.message || r.status) + '</div>'; return; }}
-    box.innerHTML = '';
+    if (!r.ok) {{ setLibStatus(box, '{js_err_pref}' + (d.error?.message || r.status)); return; }}
+    box.textContent = '';
     (d.items || []).forEach(it => {{
       const el = document.createElement('div');
       el.className = 'lib-item';
-      el.innerHTML = '<b>[' + (it.category||'').toUpperCase() + '] ' + (it.title||it.name) + '</b><div class="lib-meta">' + (it.path||'') + '</div>';
+      const titleEl = document.createElement('b');
+      titleEl.textContent = '[' + (it.category||'').toUpperCase() + '] ' + (it.title||it.name||'');
+      const metaEl = document.createElement('div');
+      metaEl.className = 'lib-meta';
+      metaEl.textContent = it.path || '';
+      el.appendChild(titleEl);
+      el.appendChild(metaEl);
       box.appendChild(el);
     }});
-    if (!(d.items || []).length) box.innerHTML = '<div class="lib-meta">Sonuç bulunamadı.</div>';
-  }} catch(e) {{ box.innerHTML = '<div class="lib-meta">Hata: ' + e + '</div>'; }}
+    if (!(d.items || []).length) setLibStatus(box, '{js_no_res}');
+  }} catch(e) {{ setLibStatus(box, '{js_err_pref}' + e); }}
 }}
 </script>
 </body>

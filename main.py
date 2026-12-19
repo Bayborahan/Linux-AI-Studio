@@ -52,7 +52,7 @@ from core.ui_translator import UIAutoTranslator
 from core.tray_manager import TrayManager
 from core.hardware_detector import HardwareDetector
 from core.engine_installer import has_any_engine_installed, get_missing_engines_for_task, ENGINES_CATALOG
-from ui.widgets.engine_setup_dialog import EngineSetupDialog
+from ui.widgets.engine_setup_dialog import EngineSetupDialog, ensure_gui_privilege_prompter
 from ui.widgets.app_update_dialog import UpdateCheckThread, AppUpdateDialog
 
 
@@ -112,6 +112,7 @@ class LinuxAIStudio(QMainWindow):
         self.api_gateway.library_manager = self.library_mgr
 
         self._init_ui()
+        ensure_gui_privilege_prompter(self)
         self.tray_manager = TrayManager(self)
 
         # Sistem tepsisi durumu (🔴 idle / 🟢 loaded / 🟣 active) — %100 GUI thread güvenli
@@ -609,6 +610,19 @@ class LinuxAIStudio(QMainWindow):
         elif category == "photo" and hasattr(self.photo_view, "select_model_by_path"):
             self.photo_view.select_model_by_path(model_path)
 
+    def _shutdown_services(self):
+        self.models_view.flush_pending_saves()
+        if hasattr(self, "chat_view") and hasattr(self.chat_view, "mcp_mgr") and self.chat_view.mcp_mgr:
+            self.chat_view.mcp_mgr.shutdown_all()
+        if hasattr(self, "mini_player_bar"):
+            self.mini_player_bar.stop_and_hide()
+        if hasattr(self, "hf_view"):
+            self.hf_view.shutdown()
+        self.api_gateway.stop()
+        self.llm_engine.stop_server()
+        self.llm_engine.shutdown_poller()
+        self.tray_manager.tray_icon.hide()
+
     def closeEvent(self, event):
         self.models_view.flush_pending_saves()
         if self.config.get("minimize_to_tray", True):
@@ -616,30 +630,25 @@ class LinuxAIStudio(QMainWindow):
             self.hide()
             self.tray_manager.tray_icon.showMessage(
                 "Linux AI Studio",
-                "Uygulama ve yerel API sunucusu sistem tepsisinde çalışmaya devam ediyor.",
+                i18n.pick(
+                    "Uygulama ve yerel API sunucusu sistem tepsisinde çalışmaya devam ediyor.",
+                    "Application and local API server continue running in the system tray.",
+                ),
                 self.tray_manager.tray_icon.MessageIcon.Information,
                 2000
             )
         else:
-            if hasattr(self, "mini_player_bar"):
-                self.mini_player_bar.stop_and_hide()
-            self.api_gateway.stop()
-            self.llm_engine.stop_server()
-            self.tray_manager.tray_icon.hide()
+            self._shutdown_services()
             event.accept()
+            app = QApplication.instance()
+            if app:
+                app.quit()
 
     def _force_quit(self):
-        self.models_view.flush_pending_saves()
-        if hasattr(self, "chat_view") and hasattr(self.chat_view, "mcp_mgr") and self.chat_view.mcp_mgr:
-            self.chat_view.mcp_mgr.shutdown_all()
-        if hasattr(self, "mini_player_bar"):
-            self.mini_player_bar.stop_and_hide()
-        self.hf_view.shutdown()
-        self.api_gateway.stop()
-        self.llm_engine.stop_server()
-        self.llm_engine.shutdown_poller()
-        self.tray_manager.tray_icon.hide()
-        QApplication.instance().quit()
+        self._shutdown_services()
+        app = QApplication.instance()
+        if app:
+            app.quit()
 
     def _on_chat_font_zoomed(self, font_sizes: dict):
         self.apply_theme_and_font(self.config.get("theme", "auto"), font_sizes)

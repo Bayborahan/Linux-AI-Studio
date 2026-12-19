@@ -1368,6 +1368,16 @@ class ChatView(QWidget):
             self.chat_search_input.setPlaceholderText(i18n.tr("chat.search_placeholder", "Sohbette ara (Ctrl+F)..."))
         if hasattr(self, "screen_btn"):
             self.screen_btn.setToolTip(i18n.tr("chat.screen_capture_tip", "Masaüstü Ekran Görüntüsü Yakala → Vision LLM'e Ekle"))
+        if hasattr(self, "mcp_btn"):
+            self.mcp_btn.setToolTip(i18n.pick(
+                "Evrensel MCP Sunucuları — harici JSON-RPC araçlarını (SQLite, Git, Obsidian, GitHub vb.) yerel sohbete bağla",
+                "Universal MCP Servers — connect external JSON-RPC tools (SQLite, Git, Obsidian, GitHub, etc.) to local chat",
+            ))
+        if hasattr(self, "attach_btn"):
+            self.attach_btn.setToolTip(i18n.pick(
+                "Görsel, Belge, Kod, Video veya Ses/Podcast Ekle (Sürükle-bırak destekli)",
+                "Attach Image, Document, Code, Video, or Audio/Podcast (Drag & Drop supported)",
+            ))
         st_now = "loaded" if self.llm_engine.is_running() else ("loading" if self.llm_engine.is_loading() else "idle")
         self._on_engine_state(st_now)
 
@@ -2813,11 +2823,10 @@ class ChatView(QWidget):
         if self._jarvis_reply_speak:
             self._jarvis_reply_speak = False
             try:
-                from core.chat_renderers import strip_markdown_for_speech
-                from core.local_tts import LocalTTSEngine
+                from core.local_tts import LocalTTSSpeaker, strip_markdown_for_speech
                 clean_s = strip_markdown_for_speech(answer_text)[:1500]
                 if clean_s:
-                    LocalTTSEngine.instance().speak(clean_s, lang=i18n.current_lang or "tr")
+                    LocalTTSSpeaker.speak(clean_s, lang=i18n.current_lang or "tr")
             except Exception:
                 pass
 

@@ -538,7 +538,10 @@ class LibraryView(QWidget):
                 fams = QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
                 self._loaded_font_ids[fp] = fams[0] if fams else ""
             fam = self._loaded_font_ids.get(fp, "")
-            sample = QLabel("Pijamalı hasta yağız şoföre çabucak güvendi • 0123456789")
+            sample = QLabel(i18n.pick(
+                "Pijamalı hasta yağız şoföre çabucak güvendi • 0123456789",
+                "The quick brown fox jumps over the lazy dog • 0123456789",
+            ))
             if fam:
                 sample.setFont(QFont(fam, 13))
             left.addWidget(sample)
@@ -564,7 +567,7 @@ class LibraryView(QWidget):
             if langs:
                 info_parts.append("CC: " + ",".join(l.upper() for l in langs[:5]))
         if cat == "torrents" and meta.get("file_count"):
-            info_parts.append(f"{meta['file_count']} dosya")
+            info_parts.append(i18n.pick(f"{meta['file_count']} dosya", f"{meta['file_count']} files"))
 
         ml = QLabel(" • ".join(p for p in info_parts if p))
         ml.setProperty("role", "model-meta")
@@ -581,15 +584,15 @@ class LibraryView(QWidget):
         btns.setSpacing(5)
 
         if cat == "music":
-            b_play = QPushButton("▶ Çal")
+            b_play = QPushButton(i18n.pick("▶ Çal", "▶ Play"))
             b_play.setProperty("class", "primary-btn")
             b_play.clicked.connect(lambda _c, lst=all_items, i=idx: self.play_music_requested.emit(lst, i))
             btns.addWidget(b_play)
         elif cat in ("movies", "series"):
-            b_watch = QPushButton("▶ Sohbette İzle")
+            b_watch = QPushButton(i18n.pick("▶ Sohbette İzle", "▶ Watch in Chat"))
             b_watch.setProperty("class", "primary-btn")
             b_watch.clicked.connect(lambda _c, it=item: self.open_media_in_chat.emit({"media_type": it["category"], "file_path": it["path"], "auto_subtitle": True, "target_lang": i18n.current_lang}))
-            b_sub = QPushButton("💬 Altyazı Hazırla")
+            b_sub = QPushButton(i18n.pick("💬 Altyazı Hazırla", "💬 Prepare Subtitles"))
             b_sub.setProperty("class", "mini-btn")
             b_sub.clicked.connect(lambda _c, p=fp: self._prepare_sub_from_view(p))
             b_ext = QPushButton("MPV/VLC ↗")
@@ -598,15 +601,18 @@ class LibraryView(QWidget):
             for wb in (b_watch, b_sub, b_ext):
                 btns.addWidget(wb)
         elif cat in ("ebooks", "office", "projects", "torrents"):
-            b_ask = QPushButton("💬 Sohbette Özetle")
+            b_ask = QPushButton(i18n.pick("💬 Sohbette Özetle", "💬 Summarize in Chat"))
             b_ask.setProperty("class", "primary-btn")
             b_ask.clicked.connect(lambda _c, it=item: self.ask_chat_with_item.emit(
-                f"Kütüphanemdeki '{it['title']}' ({it['path']}) öğesini oku, kapsamlı şekilde özetle ve önemli noktaları raporla.",
+                i18n.pick(
+                    f"Kütüphanemdeki '{it['title']}' ({it['path']}) öğesini oku, kapsamlı şekilde özetle ve önemli noktaları raporla.",
+                    f"Read '{it['title']}' ({it['path']}) from my Library, summarize it thoroughly, and highlight the key points.",
+                ),
                 it,
             ))
             btns.addWidget(b_ask)
         elif cat == "images":
-            b_ed = QPushButton("🎨 Düzenle")
+            b_ed = QPushButton(i18n.pick("🎨 Düzenle", "🎨 Edit"))
             b_ed.setProperty("class", "mini-btn")
             b_ed.clicked.connect(lambda _c, p=fp: self.send_image_to_photo.emit(p))
             b_vid = QPushButton("🎬 Video I2V")
@@ -615,7 +621,7 @@ class LibraryView(QWidget):
             btns.addWidget(b_ed)
             btns.addWidget(b_vid)
         elif cat == "fonts":
-            b_fp = QPushButton("💬 Sohbette Önizle")
+            b_fp = QPushButton(i18n.pick("💬 Sohbette Önizle", "💬 Preview in Chat"))
             b_fp.setProperty("class", "mini-btn")
             b_fp.clicked.connect(lambda _c, it=item: self.open_media_in_chat.emit({"media_type": "fonts", "file_path": it["path"]}))
             btns.addWidget(b_fp)

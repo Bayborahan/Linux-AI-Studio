@@ -32,14 +32,13 @@ class ServerView(QWidget):
         self.llm_engine = llm_engine
         self.gateway = gateway
 
+        self._init_ui()
         self.gateway.log_received.connect(self._append_console_log, Qt.ConnectionType.QueuedConnection)
         self.gateway.status_changed.connect(self._on_gateway_status, Qt.ConnectionType.QueuedConnection)
         self.llm_engine.server_log.connect(self._append_console_log, Qt.ConnectionType.QueuedConnection)
         self.llm_engine.state_changed.connect(self._refresh_active_model_badge, Qt.ConnectionType.QueuedConnection)
         self.ping_finished.connect(self._on_ping_finished)
         i18n.language_changed.connect(self.retranslate_ui)
-
-        self._init_ui()
         self._refresh_endpoints()
         self.retranslate_ui()
 
@@ -185,7 +184,10 @@ class ServerView(QWidget):
         self.console_output.setObjectName("TerminalBox")
         self.console_output.setReadOnly(True)
         self.console_output.setPlaceholderText(
-            "Sunucu otomatik olarak çalışır. Gelen tüm yerel/ağ HTTP talepleri, model olayları ve hatalar burada anlık listelenir..."
+            i18n.pick(
+                "Sunucu otomatik olarak çalışır. Gelen tüm yerel/ağ HTTP talepleri, model olayları ve hatalar burada anlık listelenir...",
+                "Server starts automatically. All incoming local/LAN HTTP requests, model events, and errors appear here live...",
+            )
         )
 
         c_hdr = QHBoxLayout()
@@ -330,6 +332,32 @@ class ServerView(QWidget):
         self.autoscroll_chk.setText(i18n.tr("server.autoscroll", "Otomatik Kaydır"))
         self.copy_log_btn.setText(i18n.tr("server.copy_log", "Log Kopyala"))
         self.clear_log_btn.setText(i18n.tr("server.clear_log", "Temizle"))
+        self.console_output.setPlaceholderText(
+            i18n.pick(
+                "Sunucu otomatik olarak çalışır. Gelen tüm yerel/ağ HTTP talepleri, model olayları ve hatalar burada anlık listelenir...",
+                "Server starts automatically. All incoming local/LAN HTTP requests, model events, and errors appear here live...",
+            )
+        )
+        if hasattr(self, "remote_title"):
+            self.remote_title.setText(
+                i18n.pick("📱 Telefon / Tablet Uzaktan Kumanda (Web UI)", "📱 Phone / Tablet Mobile Web Remote")
+            )
+        if hasattr(self, "remote_desc"):
+            self.remote_desc.setText(
+                i18n.pick(
+                    "Aynı Wi-Fi ağındaki telefon veya tabletinizle QR kodu okutarak yerel GPU sunucunuzla sohbet edebilir ve Kütüphanenizde arama yapabilirsiniz. (Ev ağı erişimi için yukarıdan 'Yerel Ağda Sun' kutusunu işaretleyin.)",
+                    "Scan the QR code from any phone or tablet on your Wi-Fi to chat with your local GPU and search your Library. (Enable 'Expose on LAN' above for Wi-Fi access.)",
+                )
+            )
+        if hasattr(self, "open_remote_btn"):
+            self.open_remote_btn.setText(i18n.pick("🌐 Tarayıcıda Aç", "🌐 Open in Browser"))
         self._refresh_endpoints()
+        gw_running = bool(getattr(self.gateway, "_httpd", None))
+        gw_host = self.gateway.bind_host() if hasattr(self.gateway, "bind_host") else "127.0.0.1"
+        gw_port = getattr(self.gateway, "port", self.port_spin.value())
+        if gw_running:
+            self._on_gateway_status(True, gw_host, gw_port)
+        else:
+            self.status_badge.setText(i18n.pick("● Sunucu Aktif", "● Server Active"))
         st_now = "loaded" if self.llm_engine.is_running() else ("loading" if self.llm_engine.is_loading() else "idle")
         self._refresh_active_model_badge(st_now)
