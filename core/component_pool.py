@@ -51,6 +51,7 @@ _MISSING_KEY_TO_ROLE = {
     "sdxl_vae": "vae",
     "wan_vae": "vae",
     "hunyuan_vae": "vae",
+    "ace_music_decoder": "audio_codec",
     "ace_step_vae": "audio_codec",
     "yue2_vae": "audio_codec",
     "music_codec": "audio_codec",
@@ -66,6 +67,7 @@ _MISSING_KEY_TO_ROLE = {
     "qwen3_vl_8b_enc": "vlm_encoder",
     "hunyuan_llm_enc": "vlm_encoder",
     "ace_step_emb": "text_embedding",
+    "ace_music_lm": "music_lm",
     "music_lm": "music_lm",
 }
 

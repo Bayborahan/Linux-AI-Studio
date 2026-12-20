@@ -13,7 +13,7 @@ from PIL import Image, ImageFilter
 from PIL.PngImagePlugin import PngInfo
 from PyQt6.QtCore import QObject, pyqtSignal
 from core.config_manager import ConfigManager
-from core.hardware_detector import HardwareDetector
+from core.hardware_detector import HardwareDetector, build_ld_library_path
 from core.photo.library import get_photo_output_dir, STYLE_PROMPT_MAP
 from core.media_header_inspector import inspect_media_header
 from core.model_detective import check_tensor_math_compatibility
@@ -454,6 +454,14 @@ class PhotoEngineManager(QObject):
             self.generation_finished.emit(False, i18n.tr("logs.photo.engine_missing", path=bin_path))
             return
 
+        if (not is_cmf) and req_backend in ("vulkan", "cuda") and active_backend != req_backend:
+            self.log_received.emit(i18n.pick(
+                f"[!] UYARI: Görsel motoru için {req_backend.upper()} ikilisi kurulu değil; {active_backend.upper()} ikilisine ({bin_path}) düşüldü! "
+                f"Ayarlar → Motor Yönetimi'nden yeniden kurabilirsiniz.",
+                f"[!] WARNING: {req_backend.upper()} photo engine binary is not installed; falling back to {active_backend.upper()} ({bin_path})! "
+                f"Reinstall from Settings → Engine Management for GPU acceleration.",
+            ))
+
         raw_prompt = (params.get("prompt") or "").strip()
         neg_prompt = (params.get("negative_prompt") or "").strip()
         styles = params.get("styles") or []
@@ -495,7 +503,7 @@ class PhotoEngineManager(QObject):
 
         out_dir = get_photo_output_dir()
         env = os.environ.copy()
-        env["LD_LIBRARY_PATH"] = f"{bin_path.parent}:{env.get('LD_LIBRARY_PATH', '')}"
+        env["LD_LIBRARY_PATH"] = build_ld_library_path(bin_path.parent, active_backend, env)
 
         self.stage_changed.emit(1, i18n.tr("logs.photo.stage_prep"))
         self.generation_progress.emit(5, i18n.tr("logs.photo.preparing", backend=active_backend.upper()))
@@ -918,7 +926,7 @@ class PhotoEngineManager(QObject):
             bin_path, active_backend = self.resolve_binary(preferred_backend=backend, is_cmf=False)
             if bin_path.is_file():
                 env = os.environ.copy()
-                env["LD_LIBRARY_PATH"] = f"{bin_path.parent}:{env.get('LD_LIBRARY_PATH', '')}"
+                env["LD_LIBRARY_PATH"] = build_ld_library_path(bin_path.parent, active_backend, env)
                 dev = self._resolve_sd_device(active_backend, dit_gpu)
                 cmd = [str(bin_path), "-M", "upscale", "--upscale-model", upscale_model, "-i", src_image, "-o", str(dst)]
                 if dev:

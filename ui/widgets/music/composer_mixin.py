@@ -260,8 +260,8 @@ class MusicComposerMixin:
         raw_on = self.raw_prompt_chk.isChecked()
         self._rebuild_duration_options(eng)
 
-        # BPM: ACE-Step'te yerel JSON alanı (Ham modda bile çalışır); diğerlerinde prompta eklenir
-        bpm_enabled = (eng == "ace_step") or (not raw_on)
+        # BPM: ACE-Step / ACE Music V1 Flash'ta yerel JSON alanı (Ham modda bile çalışır); diğerlerinde prompta eklenir
+        bpm_enabled = (eng in ("ace_step", "ace_music")) or (not raw_on)
         self.bpm_spin.setEnabled(bpm_enabled)
         self.bpm_lbl.setEnabled(bpm_enabled)
         if not bpm_enabled:
@@ -269,14 +269,14 @@ class MusicComposerMixin:
                 "Ham (Raw) mod açıkken prompta otomatik BPM eklenmez.",
                 "Automatic BPM injection is disabled while Raw mode is active."
             ))
-        elif eng == "ace_step":
-            self.bpm_spin.setToolTip(i18n.pick("ACE-Step yerel BPM parametresi (0 = Otomatik).", "ACE-Step native BPM parameter (0 = Auto)."))
+        elif eng in ("ace_step", "ace_music"):
+            self.bpm_spin.setToolTip(i18n.pick("ACE yerel BPM parametresi (0 = Otomatik).", "ACE native BPM parameter (0 = Auto)."))
         else:
             self.bpm_spin.setToolTip(i18n.pick("Hedef tempo — prompta otomatik eklenir (0 = Otomatik).", "Target tempo — added to prompt automatically (0 = Auto)."))
 
-        # Müzikal Ton: LeVo 2 ve HeartMuLa'da desteklenmez; ACE-Step'te yerel JSON; diğerlerinde prompta eklenir
+        # Müzikal Ton: LeVo 2 ve HeartMuLa'da desteklenmez; ACE-Step/ACE Music'te yerel JSON; diğerlerinde prompta eklenir
         key_supported = eng not in ("levo2", "heartmula")
-        key_enabled = key_supported and ((eng == "ace_step") or (not raw_on))
+        key_enabled = key_supported and ((eng in ("ace_step", "ace_music")) or (not raw_on))
         self.key_combo.setEnabled(key_enabled)
         self.key_lbl.setEnabled(key_enabled)
         if not key_supported:
@@ -289,8 +289,8 @@ class MusicComposerMixin:
                 "Ham (Raw) mod açıkken prompta otomatik müzikal ton eklenmez.",
                 "Automatic musical key injection is disabled while Raw mode is active."
             ))
-        elif eng == "ace_step":
-            self.key_combo.setToolTip(i18n.pick("ACE-Step yerel müzikal ton (keyscale) parametresi.", "ACE-Step native musical key (keyscale) parameter."))
+        elif eng in ("ace_step", "ace_music"):
+            self.key_combo.setToolTip(i18n.pick("ACE yerel müzikal ton (keyscale) parametresi.", "ACE native musical key (keyscale) parameter."))
         else:
             self.key_combo.setToolTip(i18n.pick("Hedef müzikal ton — prompta otomatik eklenir.", "Target musical key — added to prompt automatically."))
 
@@ -311,7 +311,7 @@ class MusicComposerMixin:
 
         # Negatif İstem: Yalnızca ikilinin gerçekten okuduğu motorlarda aktif
         if hasattr(self, "neg_prompt_edit"):
-            neg_en = eng in ("ace_step",)
+            neg_en = eng in ("ace_step", "ace_music")
             self.neg_prompt_edit.setEnabled(neg_en)
             if not neg_en:
                 self.neg_prompt_edit.setToolTip(i18n.pick(
@@ -324,16 +324,16 @@ class MusicComposerMixin:
                     "Comma-separated instruments, vocals, or styles to exclude."
                 ))
 
-        # Ölçü (Time Signature): Yalnızca ACE-Step 1.5'te yerel JSON alanı
+        # Ölçü (Time Signature): ACE-Step 1.5 ve ACE Music V1 Flash'ta yerel JSON alanı
         if hasattr(self.model_panel, "timesig_combo"):
-            ts_en = (eng == "ace_step")
+            ts_en = eng in ("ace_step", "ace_music")
             self.model_panel.timesig_combo.setEnabled(ts_en)
             if hasattr(self.model_panel, "timesig_lbl"):
                 self.model_panel.timesig_lbl.setEnabled(ts_en)
 
-        # Çift Seed (Beste LM Seed): ACE-Step 1.5, YuE 2 ve MiniMax 3 destekler
+        # Çift Seed (Beste LM Seed): ACE Music V1 Flash, ACE-Step 1.5, YuE 2 ve MiniMax 3 destekler
         if hasattr(self.model_panel, "lm_seed_spin"):
-            lms_en = eng in ("ace_step", "yue2", "minimax_music")
+            lms_en = eng in ("ace_music", "ace_step", "yue2", "minimax_music")
             self.model_panel.lm_seed_spin.setEnabled(lms_en)
             if hasattr(self.model_panel, "lm_seed_lbl"):
                 self.model_panel.lm_seed_lbl.setEnabled(lms_en)

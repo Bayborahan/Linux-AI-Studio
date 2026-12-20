@@ -279,6 +279,7 @@ _PHOTO_FAMILY_PRIORITY = {
 _PHOTO_EDIT_FAMILIES = {"qwen_image_edit", "qwen_image_edit_turbo", "flux_kontext", "flux3_klein"}
 
 _MUSIC_ENGINE_PRIORITY = {
+    "ace_music": 98,
     "ace_step": 95,
     "heartmula": 88,
     "minimax_music": 84,

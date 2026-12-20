@@ -10,7 +10,7 @@ from pathlib import Path
 from core.engine_installer import get_engines_root
 from PyQt6.QtCore import QObject, pyqtSignal
 from core.config_manager import ConfigManager
-from core.hardware_detector import HardwareDetector
+from core.hardware_detector import HardwareDetector, build_ld_library_path
 from core.i18n import i18n
 from core.video.library import (
     get_video_output_dir,
@@ -75,7 +75,7 @@ class VideoEngineManager(QObject):
         out = ""
         try:
             env = os.environ.copy()
-            env["LD_LIBRARY_PATH"] = f"{bin_path.parent}:{env.get('LD_LIBRARY_PATH', '')}"
+            env["LD_LIBRARY_PATH"] = build_ld_library_path(bin_path.parent, bin_path.parent.name, env)
             res = subprocess.run([str(bin_path), "--help"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=4)
             out = (res.stdout or "").lower()
         except Exception:
@@ -234,6 +234,14 @@ class VideoEngineManager(QObject):
             self.generation_finished.emit(False, i18n.tr("logs.video.engine_missing", engine=engine_key, path=bin_path))
             return
 
+        if engine_key != "cortiq" and req_backend in ("vulkan", "cuda") and active_backend != req_backend:
+            self.log_received.emit(i18n.pick(
+                f"[!] UYARI: '{engine_key}' video motoru için {req_backend.upper()} ikilisi kurulu değil; {active_backend.upper()} ikilisine ({bin_path}) düşüldü! "
+                f"Ayarlar → Motor Yönetimi'nden yeniden kurabilirsiniz.",
+                f"[!] WARNING: {req_backend.upper()} binary for '{engine_key}' is not installed; falling back to {active_backend.upper()} ({bin_path})! "
+                f"Reinstall from Settings → Engine Management for GPU acceleration.",
+            ))
+
         raw_prompt = (params.get("prompt") or "").strip()
         neg_prompt = (params.get("negative_prompt") or "").strip()
         styles = params.get("styles") or []
@@ -264,7 +272,7 @@ class VideoEngineManager(QObject):
         final_dst = self._build_output_path(out_dir, raw_prompt, out_fmt, name_mode)
 
         env = os.environ.copy()
-        env["LD_LIBRARY_PATH"] = f"{bin_path.parent}:{env.get('LD_LIBRARY_PATH', '')}"
+        env["LD_LIBRARY_PATH"] = build_ld_library_path(bin_path.parent, active_backend, env)
 
         self.stage_changed.emit(1, i18n.tr("logs.video.stage_prep"))
         self.generation_progress.emit(5, i18n.tr("logs.video.preparing", engine=engine_key, backend=active_backend.upper()))

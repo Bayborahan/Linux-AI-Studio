@@ -205,7 +205,7 @@ def ensure_gui_privilege_prompter(parent=None):
 ENGINE_GROUPS = [
     ("core", "Temel Motorlar (Önerilen)", "Core Engines (Recommended)", ["llama_cpp", "sd_cpp", "cortiq"]),
     ("video", "Video Motorları", "Video Engines", ["video_sd", "video_ltx"]),
-    ("music", "Müzik & Ses Motorları", "Music & Audio Engines", ["ace_step", "yue2", "minimax_music", "levo2", "heartmula", "whisper_cpp"]),
+    ("music", "Müzik & Ses Motorları", "Music & Audio Engines", ["ace_music", "ace_step", "yue2", "minimax_music", "levo2", "heartmula", "whisper_cpp"]),
 ]
 
 

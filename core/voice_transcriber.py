@@ -181,7 +181,11 @@ def transcribe_audio_wav(wav_path: str, lang: str = "tr", max_chars: int = 24000
                     "-osrt",
                     "-of", out_base,
                 ]
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+                from core.hardware_detector import build_ld_library_path
+                wh_dir = Path(be["binary"]).parent
+                wh_env = os.environ.copy()
+                wh_env["LD_LIBRARY_PATH"] = build_ld_library_path(wh_dir, wh_dir.name, wh_env)
+                r = subprocess.run(cmd, env=wh_env, capture_output=True, text=True, timeout=180)
                 srt_p = Path(out_base + ".srt")
                 if srt_p.is_file():
                     raw = srt_p.read_text(encoding="utf-8", errors="ignore")

@@ -6,6 +6,16 @@ LeVo 2, HeartMuLa ve Cortiq (.cmf) için sade, müdahalesiz ve resmi parametrele
 import re
 
 ENGINE_CAPABILITIES = {
+    "ace_music": {
+        "name": "ACE Music V1 Flash",
+        "min_sec": 30,
+        "max_sec": 600,
+        "ideal_steps": 30,
+        "ideal_fidelity": 50,
+        "ideal_creativity": 50,
+        "ref_modes": ("cover", "style"),
+        "ref_hint": "✓ ACE Music V1 Flash: Looped Qwen3.5-2B LM + 2B DiT + 48 kHz Decoder (SheetSage2 ile Cover destekler).",
+    },
     "ace_step": {
         "name": "ACE-Step 1.5",
         "min_sec": 30,
@@ -506,7 +516,7 @@ def resolve_autonomous_duration(prompt: str, lyrics: str, requested_dur: int, cr
     # Prompt içinde kullanıcı açıkça "5 dk" / "300 sec" yazmadıysa ve motor otonom süreyi destekliyorsa 0 (modelin kararı) bırak
     p_low_chk = (prompt or "").lower()
     has_explicit_dur = bool(re.search(r"\b\d{1,3}\s*(?:dakika|dk|minute|minutes|min|saniye|sn|second|seconds|sec)\b", p_low_chk))
-    if not has_explicit_dur and engine_key in ("ace_step", "yue2", "minimax_music"):
+    if not has_explicit_dur and engine_key in ("ace_music", "ace_step", "yue2", "minimax_music"):
         return 0
 
     p_low = (prompt or "").lower()
@@ -584,6 +594,16 @@ def _compute_sampling_numbers(engine_key: str, fidelity: int, creativity: int, m
             "cover_strength": round(0.55 + 0.30 * a, 2),
         }
 
+    if engine_key == "ace_music":
+        return {
+            "cfg_lm": round(1.20 + 0.60 * a, 2),      # %50 -> 1.50 (Resmi acemusic.cpp guidance)
+            "cfg_dit": round(3.50 + 2.00 * a, 2),     # %50 -> 4.50 (Resmi acemusic.cpp cfg)
+            "temperature": round(0.75 + 0.20 * c, 2),  # %50 -> 0.85
+            "top_p": 0.92,
+            "top_k": 50,
+            "cover_strength": round(0.55 + 0.30 * a, 2),
+        }
+
     if engine_key == "minimax_music":
         return {
             "cfg_lm": round(1.50 + 1.00 * a, 2),    # %50 -> 2.00
@@ -633,6 +653,8 @@ def compute_calibrated_params(engine_key: str, fidelity: int = 50, creativity: i
 def describe_engine_params(engine_key: str, fidelity: int, creativity: int, model_name: str = "") -> str:
     """Sol panelde seçili motor için o an gönderilecek resmi kalibreli değerlerin canlı özetini döndürür."""
     s = _compute_sampling_numbers(engine_key, fidelity, creativity, model_name=model_name)
+    if engine_key == "ace_music":
+        return f"ACE Music Flash • CFG {s['cfg_dit']} • Guidance {s['cfg_lm']} • Temp {s['temperature']} • TopK {s['top_k']}"
     if engine_key == "ace_step":
         return f"ACE-Step • DiT_CFG {s['cfg_dit']} • Shift {s['shift']} • LM_CFG {s['cfg_lm']} • Temp {s['temperature']} • TopK 0"
     if engine_key == "yue2":
@@ -690,7 +712,7 @@ def compile_prompt_for_engine(engine_key: str, params: dict) -> dict:
     has_user_spoken = _has_spoken_lyric_lines(raw_lyrics)
     user_struct_tags_only = (not has_user_spoken) and bool(re.search(r"\[[^\]]+\]", raw_lyrics or ""))
 
-    if ek == "ace_step":
+    if ek in ("ace_step", "ace_music"):
         if is_inst:
             if user_struct_tags_only:
                 compiled_lyrics = raw_lyrics if raw_mode else sanitize_structured_lyrics(raw_lyrics, lowercase=False, preserve_directives=True)

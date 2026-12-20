@@ -94,7 +94,8 @@ _PHOTO_KEYS = (
 
 
 _MUSIC_KEYS = (
-    "text-to-audio", "text-to-speech", "audio-to-audio", "ace-step", "acestep", "yue-", "yue2",
+    "text-to-audio", "text-to-speech", "audio-to-audio", "ace-music", "acemusic", "v1-flash",
+    "ace-step", "acestep", "yue-", "yue2",
     "heartmula", "levo2", "levo-", "minimax-music", "minimaxmusic", "kokoro", "chatterbox",
     "f5-tts", "orpheus-tts", "bark", "musicgen", "audioldm", "riffusion", "stable-audio",
     "whisper", "parler-tts", "cosyvoice", "fish-speech", "dia-1.6b", "spark-tts", "sesame-csm",

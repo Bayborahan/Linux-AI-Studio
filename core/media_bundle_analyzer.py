@@ -223,6 +223,36 @@ COMPANION_VARIATIONS = {
             {"label": "Hyper-FLUX.1-dev-8steps-lora.safetensors (8-Step Turbo)", "quant": "FP16", "format": "SafeTensors", "size": "1.37 GB", "repo_id": "ByteDance/Hyper-SD", "rpath": "Hyper-FLUX.1-dev-8steps-lora.safetensors"},
         ]
     },
+    "ace_music_dit": {
+        "role_group": "main",
+        "role_label": "ACE Music V1 Flash DiT (Ana Sentez)",
+        "desc_en": "Required 2B Flow-Matching Diffusion Transformer (DiT) for ACE Music V1 Flash (acemusic.cpp).",
+        "variations": [
+            {"label": "ACE-Music-V1-Flash-dit-Q8_0.gguf (Official Recommended)", "quant": "Q8_0", "format": "GGUF", "size": "3.20 GB", "repo_id": "Serveurperso/ACE-Music-V1-Flash-GGUF", "rpath": "ACE-Music-V1-Flash-dit-Q8_0.gguf"},
+            {"label": "ACE-Music-V1-Flash-dit-Q6_K.gguf (Balanced)", "quant": "Q6_K", "format": "GGUF", "size": "2.48 GB", "repo_id": "Serveurperso/ACE-Music-V1-Flash-GGUF", "rpath": "ACE-Music-V1-Flash-dit-Q6_K.gguf"},
+            {"label": "ACE-Music-V1-Flash-dit-Q5_K_M.gguf (Light)", "quant": "Q5_K_M", "format": "GGUF", "size": "2.15 GB", "repo_id": "Serveurperso/ACE-Music-V1-Flash-GGUF", "rpath": "ACE-Music-V1-Flash-dit-Q5_K_M.gguf"},
+            {"label": "ACE-Music-V1-Flash-dit-BF16.gguf (Full BF16)", "quant": "BF16", "format": "GGUF", "size": "6.01 GB", "repo_id": "Serveurperso/ACE-Music-V1-Flash-GGUF", "rpath": "ACE-Music-V1-Flash-dit-BF16.gguf"},
+        ]
+    },
+    "ace_music_lm": {
+        "role_group": "encoder",
+        "role_label": "ACE Music V1 Flash Planner LM (Looped Qwen3.5-2B)",
+        "desc_en": "Required Looped Language Model for ACE Music V1 Flash song planning, ABC score, and token generation.",
+        "variations": [
+            {"label": "ACE-Music-V1-Flash-lm-Q8_0.gguf (Official Recommended)", "quant": "Q8_0", "format": "GGUF", "size": "2.09 GB", "repo_id": "Serveurperso/ACE-Music-V1-Flash-GGUF", "rpath": "ACE-Music-V1-Flash-lm-Q8_0.gguf"},
+            {"label": "ACE-Music-V1-Flash-lm-Q6_K.gguf (Balanced)", "quant": "Q6_K", "format": "GGUF", "size": "1.64 GB", "repo_id": "Serveurperso/ACE-Music-V1-Flash-GGUF", "rpath": "ACE-Music-V1-Flash-lm-Q6_K.gguf"},
+            {"label": "ACE-Music-V1-Flash-lm-Q5_K_M.gguf (Light)", "quant": "Q5_K_M", "format": "GGUF", "size": "1.42 GB", "repo_id": "Serveurperso/ACE-Music-V1-Flash-GGUF", "rpath": "ACE-Music-V1-Flash-lm-Q5_K_M.gguf"},
+            {"label": "ACE-Music-V1-Flash-lm-BF16.gguf (Full BF16)", "quant": "BF16", "format": "GGUF", "size": "3.92 GB", "repo_id": "Serveurperso/ACE-Music-V1-Flash-GGUF", "rpath": "ACE-Music-V1-Flash-lm-BF16.gguf"},
+        ]
+    },
+    "ace_music_decoder": {
+        "role_group": "vae",
+        "role_label": "ACE Music V1 Flash Audio Decoder (48 kHz Stereo)",
+        "desc_en": "Required 48 kHz convolutional audio waveform decoder (ACE-Music-V1-Flash-decoder-F32.gguf) for acemusic.cpp.",
+        "variations": [
+            {"label": "ACE-Music-V1-Flash-decoder-F32.gguf (Official F32)", "quant": "F32", "format": "GGUF", "size": "724 MB", "repo_id": "Serveurperso/ACE-Music-V1-Flash-GGUF", "rpath": "ACE-Music-V1-Flash-decoder-F32.gguf"},
+        ]
+    },
     "ace_step_vae": {
         "role_group": "vae",
         "role_label": "ACE-Step 1.5 Audio VAE",
@@ -360,6 +390,8 @@ def get_recommended_companions_for_repo(
         comp_keys = ["hunyuan_llm_enc", "clip_l", "hunyuan_vae"]
     elif family_id == "ltx":
         comp_keys = ["t5_xxl"]
+    elif family_id == "ace_music":
+        comp_keys = ["ace_music_lm", "ace_music_decoder"]
     elif family_id == "ace_step":
         comp_keys = ["ace_step_emb", "ace_step_vae"]
     elif family_id == "yue2":
@@ -416,7 +448,7 @@ def classify_cortiq_cmf_category(filepath: str) -> str:
         return "video"
     if any(k in low for k in ("flux", "sdxl", "sd3", "qwen-image", "qwen_image", "z-image", "z_image", "chroma", "imagine", "image", "photo")):
         return "photo"
-    if any(k in low for k in ("ace-step", "acestep", "yue", "heartmula", "levo", "music", "audio", "tts", "whisper", "kokoro")):
+    if any(k in low for k in ("ace-music", "acemusic", "v1-flash", "ace-step", "acestep", "yue", "heartmula", "levo", "music", "audio", "tts", "whisper", "kokoro")):
         return "music"
     return "llm"
 
@@ -497,10 +529,10 @@ def classify_media_file(filepath: str, size_bytes: int, category: str) -> dict:
         role_key = "vlm_encoder"
         role_label = "LLM / VLM Text Encoder"
         desc_en = "LLM / VLM text encoder responsible for parsing complex prompts, spatial layout, and rendered text."
-    elif category == "music" and (any(k in low for k in ("codec", "vocoder", "xcodec", "encodec", "mimi", "dac", "bigvgan", "hifigan", "mp3-codec", "neural-codec")) or rel_parent in ("codec", "vocoder", "neural_codec")):
+    elif category == "music" and (any(k in low for k in ("codec", "vocoder", "decoder", "xcodec", "encodec", "mimi", "dac", "bigvgan", "hifigan", "mp3-codec", "neural-codec")) or rel_parent in ("codec", "vocoder", "decoder", "neural_codec")):
         role_key = "audio_codec"
-        role_label = "Audio Codec / Vocoder"
-        desc_en = "Neural audio codec / vocoder that reconstructs discrete acoustic tokens into high-fidelity WAV audio."
+        role_label = "Audio Decoder / Codec"
+        desc_en = "Neural audio decoder / codec / vocoder that reconstructs acoustic latents or tokens into high-fidelity 48 kHz stereo audio."
     elif category == "music" and any(k in low for k in ("embedding", "qwen3-emb", "condition_encoder", "mert", "sheetsage", "tokenizer")):
         role_key = "text_embedding"
         role_label = "Text / Audio Encoder"
@@ -649,6 +681,8 @@ def detect_media_family(folder_name: str, filenames: list, category: str) -> tup
         return "Video Diffusion", "sd.cpp Video", "generic_video"
 
     if category == "music":
+        if any(k in blob for k in ("ace-music", "acemusic", "ace_music", "v1-flash", "v1_flash")):
+            return "ACE Music V1 Flash", "acemusic.cpp", "ace_music"
         if "ace-step" in blob or "acestep" in blob or "ace_step" in blob:
             return "ACE-Step 1.5", "acestep.cpp", "ace_step"
         if "yue" in blob:
@@ -903,20 +937,26 @@ def validate_companion_compatibility(family_id: str, category: str, file_info: d
             return False, _msg("LTX-Video bu kodlayıcıyla uyumsuz — T5-XXL veya Gemma gerektirir.", "Incompatible encoder for LTX-Video — requires T5-XXL or Gemma.")
 
     # ---- MÜZİK AİLELERİ ----
+    elif family_id == "ace_music":
+        if any(bad in fn for bad in ("acestep", "ace-step", "ace_step", "5hz-lm", "qwen3-emb", "vae-bf16", "yue", "levo", "minimax", "heartmula", "qwen_image", "sdxl", "flux", "wan")):
+            return False, _msg(
+                "ACE Music V1 Flash başka bir model ailesinin (örn. ACE-Step 1.5) dosyasını kullanamaz.",
+                "File belongs to a different model family (e.g. ACE-Step 1.5) and is incompatible with ACE Music V1 Flash.",
+            )
     elif family_id == "ace_step":
-        if any(bad in fn for bad in ("yue", "levo", "minimax", "heartmula", "qwen_image", "sdxl", "flux", "wan")):
+        if any(bad in fn for bad in ("acemusic", "ace-music", "ace_music", "v1-flash", "v1_flash", "yue", "levo", "minimax", "heartmula", "qwen_image", "sdxl", "flux", "wan")):
             return False, _msg("ACE-Step 1.5 başka bir model ailesinin ek dosyasını kullanamaz.", "File belongs to a different model family (incompatible with ACE-Step 1.5).")
     elif family_id == "yue2":
-        if any(bad in fn for bad in ("acestep", "ace-step", "levo", "minimax", "heartmula", "qwen")):
+        if any(bad in fn for bad in ("acemusic", "ace-music", "ace_music", "v1-flash", "acestep", "ace-step", "levo", "minimax", "heartmula", "qwen")):
             return False, _msg("YuE 2 başka bir model ailesinin ek dosyasını kullanamaz.", "File belongs to a different model family (incompatible with YuE 2).")
     elif family_id == "minimax_music":
-        if any(bad in fn for bad in ("acestep", "ace-step", "yue", "levo", "heartmula", "qwen")):
+        if any(bad in fn for bad in ("acemusic", "ace-music", "ace_music", "v1-flash", "acestep", "ace-step", "yue", "levo", "heartmula", "qwen")):
             return False, _msg("MiniMax Music 3 başka bir model ailesinin ek dosyasını kullanamaz.", "File belongs to a different model family (incompatible with MiniMax Music 3).")
     elif family_id == "levo2":
-        if any(bad in fn for bad in ("acestep", "ace-step", "yue", "minimax", "heartmula", "qwen")):
+        if any(bad in fn for bad in ("acemusic", "ace-music", "ace_music", "v1-flash", "acestep", "ace-step", "yue", "minimax", "heartmula", "qwen")):
             return False, _msg("LeVo 2 başka bir model ailesinin ek dosyasını kullanamaz.", "File belongs to a different model family (incompatible with LeVo 2).")
     elif family_id == "heartmula":
-        if any(bad in fn for bad in ("acestep", "ace-step", "yue", "levo", "minimax", "qwen")):
+        if any(bad in fn for bad in ("acemusic", "ace-music", "ace_music", "v1-flash", "acestep", "ace-step", "yue", "levo", "minimax", "qwen")):
             return False, _msg("HeartMuLa başka bir model ailesinin ek dosyasını kullanamaz.", "File belongs to a different model family (incompatible with HeartMuLa).")
 
     return True, ""
@@ -1004,6 +1044,14 @@ def _compute_missing_components(family_id: str, category: str, classified_files:
             missing_keys.append("hunyuan_llm_enc")
         if "clip_l" not in roles:
             missing_keys.append("clip_l")
+
+    elif family_id == "ace_music":
+        if "main_music" not in roles:
+            missing_keys.append("ace_music_dit")
+        if "music_lm" not in roles:
+            missing_keys.append("ace_music_lm")
+        if "audio_codec" not in roles and "vae" not in roles:
+            missing_keys.append("ace_music_decoder")
 
     elif family_id == "ace_step":
         if "vae" not in roles and "audio_codec" not in roles:

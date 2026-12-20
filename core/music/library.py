@@ -11,6 +11,7 @@ from core.music.audio_utils import (
 )
 
 ENGINE_SPEC_META = {
+    "ace_music": {"label": "ACE Music V1 Flash", "max_sec": 600, "min_vram_gb": 8, "default_steps": 30, "dur_presets": [30, 60, 120, 180, 240, 300, 360, 480, 600]},
     "ace_step": {"label": "ACE-Step 1.5", "max_sec": 600, "min_vram_gb": 6, "default_steps": 8, "dur_presets": [30, 60, 120, 180, 240, 300, 360, 480, 600]},
     "yue2": {"label": "YuE 2", "max_sec": 420, "min_vram_gb": 8, "default_steps": 32, "dur_presets": [30, 60, 120, 180, 240, 300, 360, 420]},
     "levo2": {"label": "LeVo 2", "max_sec": 270, "min_vram_gb": 8, "default_steps": 20, "dur_presets": [30, 60, 120, 180, 240, 270]},
@@ -23,7 +24,7 @@ MUSIC_LIBRARY_DB = Path(os.path.expanduser("~/.config/linux_ai_studio/music_libr
 
 _LORA_KEYS = ("lora", "lycoris", "dora", "adapter")
 _CODEC_KEYS = (
-    "vae", "dcae", "codec", "vocoder", "xcodec", "encodec", "mimi", "dac",
+    "vae", "dcae", "codec", "vocoder", "decoder", "xcodec", "encodec", "mimi", "dac",
     "bigvgan", "hifigan", "heartcodec", "detokenizer", "soundstream", "wavtokenizer",
     "mp3-codec", "neural-codec", "audio_tok", "flow_", "-flow-", "rvq_depth"
 )
@@ -49,11 +50,13 @@ def inspect_music_bundle(bundle: dict) -> dict:
 
     if bundle.get("format") == "CMF" or fam_id == "cortiq_cmf":
         eng_key = "cortiq"
-    elif fam_id in ("ace_step", "yue2", "levo2", "heartmula", "minimax_music"):
+    elif fam_id in ("ace_music", "ace_step", "yue2", "levo2", "heartmula", "minimax_music"):
         eng_key = fam_id
     else:
         low_name = (bundle.get("name", "") + " " + bundle.get("path", "")).lower()
-        if "ace" in low_name:
+        if any(k in low_name for k in ("ace-music", "acemusic", "ace_music", "v1-flash", "v1_flash")):
+            eng_key = "ace_music"
+        elif "ace" in low_name:
             eng_key = "ace_step"
         elif "yue" in low_name:
             eng_key = "yue2"
@@ -247,6 +250,7 @@ class MusicAIPromptWorker(QThread):
                 "levo2": "Output ONLY concise comma-separated English style tags for genre, mood, instruments, vocal timbre, and tempo ending with 'the bpm is <BPM>'. No prose sentences.",
                 "yue2": "Output a rich, natural English production prompt covering genre, BPM, key/mood, specific instruments, rhythm groove, and dynamic arrangement progression.",
                 "minimax_music": "Output a cohesive English MiniMax Music 3 style caption in 3 brief parts: (1) Genre, BPM, Key & Mood; (2) Lead Instruments or Vocal Timbre; (3) Section-by-section Arrangement progression from Intro to Outro.",
+                "ace_music": "Output a rich English ACE Music V1 Flash caption specifying genre, BPM, key, vocal timbre (or instrumental), core instruments, mood, and mix/production clarity.",
                 "ace_step": "Output a vivid, multi-dimensional English music caption covering genre, BPM, key, core instruments, synth/drum timbre, mood, and production texture.",
             }
             rule = eng_rules.get(self.target_engine, eng_rules["ace_step"])

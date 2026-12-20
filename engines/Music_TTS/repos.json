@@ -1,4 +1,9 @@
 {
+  "ace_music": {
+    "repo": "ServeurpersoCom/acemusic.cpp",
+    "repo_url": "https://github.com/ServeurpersoCom/acemusic.cpp.git",
+    "keep_prefixes": ["am-synth", "am-server", "am-plan", "am-lm", "am-transcribe", "mp3-codec", "neural-codec", "quantize"]
+  },
   "ace_step": {
     "repo": "ServeurpersoCom/acestep.cpp",
     "repo_url": "https://github.com/ServeurpersoCom/acestep.cpp.git",

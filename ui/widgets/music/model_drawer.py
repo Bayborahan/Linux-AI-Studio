@@ -129,6 +129,7 @@ class MusicModelDropdownPanel(QFrame):
         eng_row.addWidget(QLabel("Müzik Motoru:"))
         self.engine_override_combo = QComboBox()
         self.engine_override_combo.addItem("Otomatik (Paketten Algıla)", "auto")
+        self.engine_override_combo.addItem("ACE Music V1 Flash", "ace_music")
         self.engine_override_combo.addItem("ACE-Step 1.5", "ace_step")
         self.engine_override_combo.addItem("YuE 2", "yue2")
         self.engine_override_combo.addItem("HeartMuLa / audio.cpp", "heartmula")

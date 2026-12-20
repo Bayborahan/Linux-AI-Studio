@@ -11,7 +11,7 @@ from pathlib import Path
 from core.engine_installer import get_engines_root
 from PyQt6.QtCore import QObject, pyqtSignal
 from core.config_manager import ConfigManager
-from core.hardware_detector import HardwareDetector
+from core.hardware_detector import HardwareDetector, build_ld_library_path
 from core.i18n import i18n
 from core.music.audio_utils import (
     WAVEFORM_BARS,
@@ -20,6 +20,7 @@ from core.music.audio_utils import (
     eliminate_mid_track_silent_gaps
 )
 from core.music.runners import (
+    AceMusicRunnerMixin,
     AceStepRunnerMixin,
     Yue2RunnerMixin,
     MiniMaxRunnerMixin,
@@ -33,6 +34,7 @@ from core.music.prompt_adapter import (
 )
 
 NATIVE_MUSIC_BINS = {
+    "ace_music": ("ace_music", ("am-synth", "am-server", "am-plan")),
     "ace_step": ("ace_step", ("ace-synth", "ace-server", "ace-lm")),
     "yue2": ("yue2", ("yue-synth", "yue-server", "yue-plan")),
     "levo2": ("levo2", ("levo-cli", "levo-render", "levo-cantor")),
@@ -43,6 +45,7 @@ NATIVE_MUSIC_BINS = {
 
 class MusicEngineManager(
     QObject,
+    AceMusicRunnerMixin,
     AceStepRunnerMixin,
     Yue2RunnerMixin,
     MiniMaxRunnerMixin,
@@ -50,7 +53,7 @@ class MusicEngineManager(
     HeartMuLaRunnerMixin,
     CortiqRunnerMixin,
 ):
-    """5 Yerel C++/Rust Müzik Motoru Yöneticisi (ACE-Step 1.5, YuE 2, MiniMax Music 3, LeVo 2, HeartMuLa/MuLaCover)."""
+    """Yerel C++/Rust Müzik Motoru Yöneticisi (ACE Music V1 Flash, ACE-Step 1.5, YuE 2, MiniMax Music 3, LeVo 2, HeartMuLa/MuLaCover, Cortiq)."""
     generation_progress = pyqtSignal(int, str)
     stage_changed = pyqtSignal(int, str)
     log_received = pyqtSignal(str)
@@ -104,7 +107,7 @@ class MusicEngineManager(
         out = ""
         try:
             env = os.environ.copy()
-            env["LD_LIBRARY_PATH"] = f"{bin_path.parent}:{env.get('LD_LIBRARY_PATH', '')}"
+            env["LD_LIBRARY_PATH"] = build_ld_library_path(bin_path.parent, bin_path.parent.name, env)
             res = subprocess.run([str(bin_path), "--help"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=4)
             out = (res.stdout or "").lower()
         except Exception:
@@ -168,7 +171,7 @@ class MusicEngineManager(
 
     def _build_env_for_gpu(self, backend: str, gpu_key: str, eng_dir: Path) -> dict:
         env = os.environ.copy()
-        env["LD_LIBRARY_PATH"] = f"{eng_dir}:{env.get('LD_LIBRARY_PATH', '')}"
+        env["LD_LIBRARY_PATH"] = build_ld_library_path(eng_dir, backend, env)
         all_gpus = HardwareDetector.get_gpu_details()
         if gpu_key.startswith("gpu_"):
             try:
@@ -383,6 +386,14 @@ class MusicEngineManager(
             self.generation_finished.emit(False, msg)
             return
 
+        if req_backend in ("vulkan", "cuda") and active_backend != req_backend and engine_key != "cortiq":
+            self.log_received.emit(i18n.pick(
+                f"[!] UYARI: '{engine_key}' için {req_backend.upper()} ikilisi kurulu değil; mevcut {active_backend.upper()} ikilisine ({bin_path}) düşüldü! "
+                f"GPU hızlandırma için Ayarlar → Motor Yönetimi'nden bu motoru yeniden kurun.",
+                f"[!] WARNING: {req_backend.upper()} binary for '{engine_key}' is not installed; falling back to {active_backend.upper()} ({bin_path})! "
+                f"Reinstall this engine from Settings → Engine Management for GPU acceleration.",
+            ))
+
         if not model_path or not os.path.isfile(model_path):
             msg = i18n.tr("logs.music.model_missing")
             self.log_received.emit(f"[!] {msg}")
@@ -390,6 +401,7 @@ class MusicEngineManager(
             return
 
         runners = {
+            "ace_music": self._run_acemusic_pipeline,
             "ace_step": self._run_acestep_request_pipeline,
             "yue2": self._run_yue2_request_pipeline,
             "minimax_music": self._run_minimax_pipeline,

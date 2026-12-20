@@ -84,12 +84,89 @@ def get_drm_card_map() -> dict:
     return card_map
 
 
-def read_drm_vram_used_gb(card_idx: int, is_igpu: bool = None) -> float:
-    """Tray-AI yöntemi: iGPU'da VRAM+GTT (paylaşımlı UMA), ayrık GPU'da fiziksel VRAM kullanımını GB olarak okur."""
+def _query_nvidia_smi_gpus() -> list:
+    """NVIDIA sürücüsü yüklüyse nvidia-smi üzerinden GPU adı, toplam ve kullanılan VRAM (GB) bilgisini okur."""
+    if not shutil.which("nvidia-smi"):
+        return []
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,memory.total,memory.used",
+                "--format=csv,noheader,nounits",
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+        )
+        gpus = []
+        for raw_ln in out.splitlines():
+            parts = [p.strip() for p in raw_ln.split(",")]
+            if len(parts) < 4:
+                continue
+            try:
+                idx = int(parts[0])
+                name = parts[1]
+                tot_gb = round(float(parts[2]) / 1024.0, 2)
+                used_gb = round(float(parts[3]) / 1024.0, 2)
+                gpus.append({"nv_index": idx, "name": name, "vram_total_gb": tot_gb, "vram_used_gb": used_gb})
+            except Exception:
+                continue
+        return gpus
+    except Exception:
+        return []
+
+
+def get_cuda_lib_dirs() -> list:
+    """Sistemde kurulu CUDA çalışma zamanı kütüphane dizinlerini (lib64) bulur."""
+    cands = []
+    for env_k in ("CUDA_HOME", "CUDA_PATH"):
+        v = (os.environ.get(env_k) or "").strip()
+        if v:
+            cands.append(Path(v) / "lib64")
+            cands.append(Path(v) / "lib")
+    cands.extend([
+        Path("/usr/local/cuda/lib64"),
+        Path("/opt/cuda/lib64"),
+        Path("/opt/cuda/targets/x86_64-linux/lib"),
+    ])
+    for ver_dir in sorted(Path("/usr/local").glob("cuda-*"), reverse=True):
+        cands.append(ver_dir / "lib64")
+    found = []
+    seen = set()
+    for p in cands:
+        try:
+            rp = str(p.resolve()) if p.exists() else ""
+        except Exception:
+            rp = ""
+        if rp and os.path.isdir(rp) and rp not in seen:
+            seen.add(rp)
+            found.append(rp)
+    return found
+
+
+def build_ld_library_path(primary_dir, backend: str = "", base_env: dict = None) -> str:
+    """Motor dizini + (CUDA ise) sistem CUDA lib64 yollarını mevcut LD_LIBRARY_PATH önüne ekler."""
+    parts = []
+    if primary_dir:
+        parts.append(str(primary_dir))
+    if str(backend or "").lower() == "cuda":
+        for d in get_cuda_lib_dirs():
+            if d not in parts:
+                parts.append(d)
+    existing = ((base_env if base_env is not None else os.environ).get("LD_LIBRARY_PATH") or "").strip()
+    if existing:
+        parts.append(existing)
+    return ":".join(p for p in parts if p)
+
+
+def read_drm_vram_used_gb(card_idx: int = 0, is_igpu: bool = None) -> float:
+    """Tray-AI yöntemi: iGPU'da VRAM+GTT (paylaşımlı UMA), ayrık AMD/NVIDIA GPU'da fiziksel VRAM kullanımını GB olarak okur."""
     dev_dir = f"/sys/class/drm/card{card_idx}/device"
     vram_used_b = 0
     gtt_used_b = 0
     vram_tot_b = 0
+    has_sysfs_mem = False
 
     for fname, target in (
         ("mem_info_vram_used", "vu"),
@@ -98,6 +175,7 @@ def read_drm_vram_used_gb(card_idx: int, is_igpu: bool = None) -> float:
     ):
         p = f"{dev_dir}/{fname}"
         if os.path.exists(p):
+            has_sysfs_mem = True
             try:
                 val = int(Path(p).read_text().strip())
                 if target == "vu":
@@ -108,6 +186,16 @@ def read_drm_vram_used_gb(card_idx: int, is_igpu: bool = None) -> float:
                     vram_tot_b = val
             except Exception:
                 pass
+
+    if not has_sysfs_mem and not is_igpu:
+        nv_list = _query_nvidia_smi_gpus()
+        if nv_list:
+            try:
+                ci = int(card_idx)
+            except Exception:
+                ci = 0
+            pick = next((x for x in nv_list if x["nv_index"] == ci), nv_list[0])
+            return round(float(pick.get("vram_used_gb") or 0.0), 2)
 
     if is_igpu is None:
         is_igpu = (vram_tot_b > 0 and vram_tot_b < 4 * (1024 ** 3))
@@ -241,20 +329,46 @@ class HardwareDetector:
 
         # Fallback: llama-server henüz kurulmadıysa DRM sysfs + nvidia-smi kullan
         if not gpus:
+            nv_gpus = _query_nvidia_smi_gpus()
+            nv_cursor = 0
             for c_idx, c_info in drm_cards.items():
-                eff_gb = c_info["gtt_total_gb"] if (c_info["is_igpu"] and c_info["gtt_total_gb"] > 0) else c_info["vram_total_gb"]
+                v_tot = c_info["vram_total_gb"]
+                g_name = c_info["name"]
+                if c_info["vendor"] == "nvidia" and v_tot <= 0.0 and nv_cursor < len(nv_gpus):
+                    v_tot = nv_gpus[nv_cursor]["vram_total_gb"]
+                    if nv_gpus[nv_cursor].get("name"):
+                        g_name = nv_gpus[nv_cursor]["name"]
+                    nv_cursor += 1
+                eff_gb = c_info["gtt_total_gb"] if (c_info["is_igpu"] and c_info["gtt_total_gb"] > 0) else v_tot
                 gpus.append({
                     "index": len(gpus),
                     "vk_index": c_idx,
                     "drm_card": c_idx,
                     "is_igpu": c_info["is_igpu"],
                     "vendor": c_info["vendor"],
-                    "backend": "GPU",
+                    "backend": "CUDA" if c_info["vendor"] == "nvidia" and shutil.which("nvidia-smi") else "GPU",
                     "vulkan_device": "",
-                    "name": cls._short_gpu_name(c_info["name"]),
-                    "vram_total_gb": c_info["vram_total_gb"],
+                    "name": cls._short_gpu_name(g_name),
+                    "vram_total_gb": v_tot,
                     "gtt_total_gb": c_info["gtt_total_gb"],
                     "effective_vram_gb": round(eff_gb, 2)
+                })
+            # DRM kartı görünmeyen headless/konteyner NVIDIA GPU'ları da ekle
+            while nv_cursor < len(nv_gpus):
+                nv = nv_gpus[nv_cursor]
+                nv_cursor += 1
+                gpus.append({
+                    "index": len(gpus),
+                    "vk_index": nv["nv_index"],
+                    "drm_card": nv["nv_index"],
+                    "is_igpu": False,
+                    "vendor": "nvidia",
+                    "backend": "CUDA",
+                    "vulkan_device": f"CUDA{nv['nv_index']}",
+                    "name": cls._short_gpu_name(nv["name"]),
+                    "vram_total_gb": nv["vram_total_gb"],
+                    "gtt_total_gb": 0.0,
+                    "effective_vram_gb": nv["vram_total_gb"],
                 })
 
         for i, g in enumerate(gpus):

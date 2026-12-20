@@ -8,7 +8,7 @@ import shutil
 import tempfile
 import subprocess
 from pathlib import Path
-from core.hardware_detector import HardwareDetector
+from core.hardware_detector import HardwareDetector, build_ld_library_path
 from core.i18n import i18n
 from core.music.audio_utils import (
     get_music_output_dir,
@@ -84,7 +84,7 @@ class LeVo2RunnerMixin:
 
         out_dir = get_music_output_dir()
         env = os.environ.copy()
-        env["LD_LIBRARY_PATH"] = f"{cli_bin.parent}:{env.get('LD_LIBRARY_PATH', '')}"
+        env["LD_LIBRARY_PATH"] = build_ld_library_path(cli_bin.parent, active_backend, env)
 
         self.stage_changed.emit(1, i18n.tr("logs.music.stage_prep"))
         self.generation_progress.emit(5, i18n.tr("logs.music.preparing", engine="LeVo 2", backend=active_backend.upper()))

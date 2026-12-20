@@ -96,6 +96,14 @@ ENGINES_CATALOG = {
         "kind": "cortiq_release",
         "check_any": ["engines/Cortiq/cortiq"]
     },
+    "ace_music": {
+        "name": "ACE Music V1 Flash Native (CPU / Vulkan / CUDA)",
+        "desc": "ServeurpersoCom/acemusic.cpp — Saf C++/GGML (am-server, am-synth, am-plan, am-transcribe).",
+        "repo": "ServeurpersoCom/acemusic.cpp",
+        "kind": "native_music",
+        "target_dir": "engines/Music_TTS/ace_music",
+        "check_any": _sub_check_paths("engines/Music_TTS/ace_music", ("am-server", "am-synth", "am-plan"))
+    },
     "ace_step": {
         "name": "ACE-Step 1.5 Native (CPU / Vulkan / CUDA)",
         "desc": "ServeurpersoCom/acestep.cpp — Saf C++/GGML (ace-server, ace-synth, ace-lm).",
@@ -146,7 +154,7 @@ ENGINES_CATALOG = {
     },
 }
 
-MUSIC_ENGINE_IDS = ("ace_step", "yue2", "minimax_music", "levo2", "heartmula")
+MUSIC_ENGINE_IDS = ("ace_music", "ace_step", "yue2", "minimax_music", "levo2", "heartmula")
 VIDEO_ENGINE_IDS = ("video_sd", "video_ltx")
 
 
@@ -207,6 +215,8 @@ _DISTRO_PKG_MAP = {
         "cxx": ["g++"],
         "glslc": ["glslc"],
         "vulkan_dev": ["libvulkan-dev"],
+        "spirv_headers": ["spirv-headers"],
+        "cuda_toolkit": ["nvidia-cuda-toolkit"],
         "cargo": ["cargo"],
     },
     "dnf": {
@@ -215,6 +225,7 @@ _DISTRO_PKG_MAP = {
         "cxx": ["gcc-c++"],
         "glslc": ["glslc"],
         "vulkan_dev": ["vulkan-headers", "vulkan-loader-devel"],
+        "spirv_headers": ["spirv-headers-devel"],
         "cargo": ["cargo"],
     },
     "pacman": {
@@ -223,6 +234,8 @@ _DISTRO_PKG_MAP = {
         "cxx": ["gcc"],
         "glslc": ["shaderc"],
         "vulkan_dev": ["vulkan-headers"],
+        "spirv_headers": ["spirv-headers"],
+        "cuda_toolkit": ["cuda"],
         "cargo": ["rust"],
     },
     "zypper": {
@@ -231,9 +244,186 @@ _DISTRO_PKG_MAP = {
         "cxx": ["gcc-c++"],
         "glslc": ["shaderc"],
         "vulkan_dev": ["vulkan-devel"],
+        "spirv_headers": ["spirv-headers"],
         "cargo": ["cargo"],
     },
 }
+
+
+def _find_nvcc() -> str:
+    """Sistemdeki CUDA derleyicisini (nvcc) PATH ve standart /usr/local/cuda / /opt/cuda yollarında arar."""
+    hit = shutil.which("nvcc")
+    if hit:
+        return hit
+    cands = []
+    for env_k in ("CUDA_HOME", "CUDA_PATH"):
+        v = (os.environ.get(env_k) or "").strip()
+        if v:
+            cands.append(Path(v) / "bin" / "nvcc")
+    cands.extend([
+        Path("/usr/local/cuda/bin/nvcc"),
+        Path("/opt/cuda/bin/nvcc"),
+    ])
+    for ver_dir in sorted(Path("/usr/local").glob("cuda-*"), reverse=True):
+        cands.append(ver_dir / "bin" / "nvcc")
+    for p in cands:
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    return ""
+
+
+def _cuda_lib_dirs() -> list:
+    """CUDA çalışma zamanı kütüphane (lib64) yollarını döndürür."""
+    cands = []
+    nvcc = _find_nvcc()
+    if nvcc:
+        root = Path(nvcc).resolve().parent.parent
+        cands.extend([root / "lib64", root / "lib", root / "targets" / "x86_64-linux" / "lib"])
+    for env_k in ("CUDA_HOME", "CUDA_PATH"):
+        v = (os.environ.get(env_k) or "").strip()
+        if v:
+            cands.extend([Path(v) / "lib64", Path(v) / "lib"])
+    cands.extend([Path("/usr/local/cuda/lib64"), Path("/opt/cuda/lib64")])
+    for ver_dir in sorted(Path("/usr/local").glob("cuda-*"), reverse=True):
+        cands.append(ver_dir / "lib64")
+    out, seen = [], set()
+    for p in cands:
+        try:
+            rp = str(p.resolve()) if p.exists() else ""
+        except Exception:
+            rp = ""
+        if rp and os.path.isdir(rp) and rp not in seen:
+            seen.add(rp)
+            out.append(rp)
+    return out
+
+
+def _find_spirv_headers_dir() -> str:
+    """CMake find_package(SPIRV-Headers CONFIG) için SPIRV-HeadersConfig.cmake dizinini bulur."""
+    cands = []
+    vk_sdk = (os.environ.get("VULKAN_SDK") or "").strip()
+    if vk_sdk:
+        cands.append(Path(vk_sdk) / "share" / "cmake" / "SPIRV-Headers")
+        cands.append(Path(vk_sdk) / "lib" / "cmake" / "SPIRV-Headers")
+    local_dep = get_engines_root() / ".build_deps" / "spirv-headers"
+    cands.extend([
+        Path("/usr/share/cmake/SPIRV-Headers"),
+        Path("/usr/lib/cmake/SPIRV-Headers"),
+        Path("/usr/lib64/cmake/SPIRV-Headers"),
+        Path("/usr/lib/x86_64-linux-gnu/cmake/SPIRV-Headers"),
+        Path("/usr/local/share/cmake/SPIRV-Headers"),
+        local_dep / "share" / "cmake" / "SPIRV-Headers",
+        local_dep / "lib" / "cmake" / "SPIRV-Headers",
+    ])
+    for d in cands:
+        if (d / "SPIRV-HeadersConfig.cmake").is_file() or (d / "spirv-headers-config.cmake").is_file():
+            return str(d)
+    return ""
+
+
+def _has_spirv_headers() -> bool:
+    return bool(_find_spirv_headers_dir())
+
+
+def _ensure_spirv_headers_prefix(log_cb=print) -> str:
+    """
+    Sistemde spirv-headers paketi yoksa (ör. kullanıcı sudo adımını atladıysa veya dağıtımda paket eskiyse)
+    KhronosGroup/SPIRV-Headers başlıklarını sudo gerektirmeden engines/.build_deps/spirv-headers altına kurar.
+    """
+    existing = _find_spirv_headers_dir()
+    if existing:
+        return existing
+    if not (shutil.which("git") and shutil.which("cmake")):
+        return ""
+    prefix = get_engines_root() / ".build_deps" / "spirv-headers"
+    try:
+        prefix.mkdir(parents=True, exist_ok=True)
+        if callable(log_cb):
+            log_cb(i18n.pick(
+                ">>> [Vulkan] SPIRV-Headers sistemde bulunamadı; başlık dosyaları yerel önbelleğe kuruluyor (sudo gerekmez)...",
+                ">>> [Vulkan] SPIRV-Headers not found on system; installing header-only package to local cache (no sudo needed)...",
+            ))
+        with tempfile.TemporaryDirectory(prefix="spirv_hdrs_") as tmp:
+            src = Path(tmp) / "src"
+            bld = Path(tmp) / "bld"
+            subprocess.run(
+                ["git", "clone", "--depth", "1", "https://github.com/KhronosGroup/SPIRV-Headers.git", str(src)],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            subprocess.run(
+                ["cmake", "-S", str(src), "-B", str(bld), f"-DCMAKE_INSTALL_PREFIX={prefix}"],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            subprocess.run(
+                ["cmake", "--install", str(bld)],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+        found = _find_spirv_headers_dir()
+        if found and callable(log_cb):
+            log_cb(i18n.pick(
+                f"[✓] SPIRV-Headers yerel önbelleğe kuruldu: {found}",
+                f"[✓] SPIRV-Headers installed to local cache: {found}",
+            ))
+        return found
+    except Exception as e:
+        if callable(log_cb):
+            log_cb(f"[!] SPIRV-Headers yerel kurulumu başarısız: {e}")
+        return ""
+
+
+def _build_env_for_backend(backend: str) -> dict:
+    """Derleme (CMake / Cargo) sırasında CUDA veya Vulkan araçlarının PATH ve LD_LIBRARY_PATH içinde görünmesini sağlar."""
+    env = os.environ.copy()
+    b = (backend or "").lower()
+    if b == "cuda":
+        nvcc = _find_nvcc()
+        if nvcc:
+            nv_bin = str(Path(nvcc).resolve().parent)
+            nv_root = str(Path(nvcc).resolve().parent.parent)
+            env["PATH"] = f"{nv_bin}:{env.get('PATH', '')}"
+            env.setdefault("CUDA_HOME", nv_root)
+            env.setdefault("CUDAToolkit_ROOT", nv_root)
+        c_libs = _cuda_lib_dirs()
+        if c_libs:
+            existing = env.get("LD_LIBRARY_PATH", "")
+            env["LD_LIBRARY_PATH"] = ":".join(c_libs + ([existing] if existing else []))
+    return env
+
+
+def _run_build_cmd(cmd: list, log_cb=print, cwd=None, env=None, label: str = ""):
+    """CMake/Cargo derleme komutunu çalıştırır; hata durumunda son anlamlı hata satırlarını log_cb'ye yazar."""
+    res = subprocess.run(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    if res.returncode != 0:
+        out = res.stdout or ""
+        lines = [ln.rstrip() for ln in out.splitlines() if ln.strip()]
+        err_lines = [
+            ln for ln in lines
+            if any(k in ln.lower() for k in ("cmake error", "error:", "fatal error", "could not find", "undefined reference", "nvcc fatal", "failed:"))
+        ]
+        excerpt = (err_lines[-10:] if err_lines else lines[-12:])
+        if callable(log_cb) and excerpt:
+            hdr = f"[!] {label} hata detayı:" if label else "[!] Derleme hata detayı:"
+            log_cb(hdr)
+            for ln in excerpt:
+                log_cb(f"    {ln[:220]}")
+        raise subprocess.CalledProcessError(res.returncode, cmd, output=out)
+    return res
 
 
 def detect_package_manager() -> str:
@@ -260,6 +450,10 @@ def get_missing_build_tools(backends=ALL_BACKENDS, need_cargo: bool = False) -> 
             missing.append("glslc")
         if not Path("/usr/include/vulkan/vulkan.h").exists():
             missing.append("vulkan_dev")
+        if not _has_spirv_headers():
+            missing.append("spirv_headers")
+    if "cuda" in bset and shutil.which("nvidia-smi") and not _find_nvcc():
+        missing.append("cuda_toolkit")
     if need_cargo:
         cargo_bin = shutil.which("cargo") or str(Path.home() / ".cargo" / "bin" / "cargo")
         if not Path(cargo_bin).is_file():
@@ -540,6 +734,8 @@ def infer_required_engines_for_model(category: str, repo_id: str = "", file_name
     if cat == "video":
         return ["video_sd"]
     if cat == "music":
+        if any(k in blob for k in ("ace-music", "acemusic", "ace_music", "v1-flash", "v1_flash")):
+            return ["ace_music"]
         if any(k in blob for k in ("ace-step", "acestep", "ace_step")):
             return ["ace_step"]
         if any(k in blob for k in ("yue2", "yue-", "yue_", "sheetsage")):
@@ -734,8 +930,8 @@ def _flatten_binaries(extracted_dir: Path, target_dir: Path, keep_names: tuple):
     return copied
 
 
-def _check_dir_abi_compatible(target_dir: Path, keep_prefixes: tuple) -> tuple:
-    """İndirilen hazır ikilinin mevcut Linux sisteminin GLIBC/libstdc++ sürümüyle çalışıp çalışmadığını test eder."""
+def _check_dir_abi_compatible(target_dir: Path, keep_prefixes: tuple, backend: str = "") -> tuple:
+    """İndirilen hazır ikilinin mevcut Linux sisteminin GLIBC/libstdc++/CUDA sürümüyle çalışıp çalışmadığını test eder."""
     cand = None
     for k in keep_prefixes:
         p = target_dir / k
@@ -746,7 +942,12 @@ def _check_dir_abi_compatible(target_dir: Path, keep_prefixes: tuple) -> tuple:
         return False, i18n.tr("logs.installer.target_bin_missing")
     try:
         env = os.environ.copy()
-        env["LD_LIBRARY_PATH"] = f"{target_dir}:{env.get('LD_LIBRARY_PATH', '')}"
+        ld_parts = [str(target_dir)]
+        if str(backend or "").lower() == "cuda" or target_dir.name.lower() == "cuda":
+            ld_parts.extend(_cuda_lib_dirs())
+        if env.get("LD_LIBRARY_PATH"):
+            ld_parts.append(env["LD_LIBRARY_PATH"])
+        env["LD_LIBRARY_PATH"] = ":".join(ld_parts)
         res = subprocess.run([str(cand), "--help"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=6)
         out = res.stdout or ""
         for marker in ("GLIBC_", "GLIBCXX_", "CXXABI_", "cannot open shared object", "not found (required by"):
@@ -777,10 +978,55 @@ def _can_compile_backend(backend: str) -> tuple:
             return True, "OK"
         return False, i18n.tr("logs.installer.rocm_missing")
     if b == "cuda":
-        if shutil.which("nvcc") or Path("/usr/local/cuda/bin/nvcc").exists():
+        if _find_nvcc():
             return True, "OK"
         return False, i18n.tr("logs.installer.cuda_missing")
     return False, i18n.tr("logs.installer.unknown_backend", backend=b)
+
+
+def _is_linux_x64_cudart_archive(name: str) -> bool:
+    n = name.lower()
+    if "cudart" not in n:
+        return False
+    if any(bad in n for bad in ("win", "macos", "osx", "darwin", "android", "arm64", "aarch64", "sha256", "sig")):
+        return False
+    return any(ok in n for ok in ("ubuntu", "linux", "debian")) and n.endswith((".tar.gz", ".tgz", ".zip", ".tar.xz"))
+
+
+def _extract_cudart_companion(found_assets: dict, target_dir: Path, log_cb=print) -> int:
+    """CUDA release arşivi ayrı cudart paketi (libcudart/libcublas) sunuyorsa .so dosyalarını hedef dizine ekler."""
+    comp = (found_assets or {}).get("cuda_cudart")
+    if not comp:
+        return 0
+    tag, name, url = comp
+    try:
+        if callable(log_cb):
+            log_cb(f">>> [CUDA Runtime] {tag} -> {name}")
+        with tempfile.TemporaryDirectory(prefix="cudart_") as tmp:
+            arch = Path(tmp) / name
+            _download_file(url, arch, log_cb)
+            ext_dir = Path(tmp) / "ext"
+            ext_dir.mkdir()
+            _extract_archive(arch, ext_dir)
+            added = 0
+            for root, _, files in os.walk(ext_dir):
+                for fname in files:
+                    low = fname.lower()
+                    if ".so" in low and not low.endswith((".o", ".a")):
+                        src = Path(root) / fname
+                        dst = target_dir / fname
+                        if src.is_symlink():
+                            if dst.exists() or dst.is_symlink():
+                                dst.unlink()
+                            os.symlink(os.readlink(src), dst)
+                        else:
+                            shutil.copy2(src, dst)
+                        added += 1
+            return added
+    except Exception as e:
+        if callable(log_cb):
+            log_cb(f"[!] [CUDA Runtime] {name} eklenemedi: {e}")
+        return 0
 
 
 def _find_release_assets_by_backend(repo: str, per_page: int = 12) -> dict:
@@ -794,6 +1040,10 @@ def _find_release_assets_by_backend(repo: str, per_page: int = 12) -> dict:
         for a in rel.get("assets", []):
             name = a.get("name", "")
             url = a.get("browser_download_url", "")
+            if _is_linux_x64_cudart_archive(name):
+                if "cuda_cudart" not in found:
+                    found["cuda_cudart"] = (tag, name, url)
+                continue
             if not _is_linux_x64_archive(name):
                 continue
             low = name.lower()
@@ -803,7 +1053,7 @@ def _find_release_assets_by_backend(repo: str, per_page: int = 12) -> dict:
                 found["cuda"] = (tag, name, url)
             elif not any(x in low for x in ("vulkan", "rocm", "hip", "cuda", "cu11", "cu12", "cu13", "cublas", "sycl", "opencl", "openvino", "musa", "kompute", "rpc")) and "cpu" not in found:
                 found["cpu"] = (tag, name, url)
-        if len(found) >= 3:
+        if all(k in found for k in ("cpu", "vulkan", "cuda")):
             break
     return found
 
@@ -816,12 +1066,21 @@ def _cmake_flags_for_backend(backend: str, eng_id: str = "") -> list:
         flags.append("-DAUDIOCPP_DEPLOYMENT_BUILD=ON")
     if b == "vulkan":
         flags.append("-DGGML_VULKAN=ON")
+        spirv_dir = _find_spirv_headers_dir()
+        if spirv_dir:
+            flags.append(f"-DSPIRV-Headers_DIR={spirv_dir}")
         if eng_id == "heartmula":
             flags.append("-DENGINE_ENABLE_VULKAN=ON")
         elif eng_id == "video_ltx":
             flags.append("-DLTX_VULKAN=ON")
     elif b == "cuda":
         flags.append("-DGGML_CUDA=ON")
+        nvcc = _find_nvcc()
+        if nvcc:
+            flags.append(f"-DCMAKE_CUDA_COMPILER={nvcc}")
+            flags.append(f"-DCUDAToolkit_ROOT={Path(nvcc).resolve().parent.parent}")
+        if shutil.which("nvidia-smi"):
+            flags.append("-DCMAKE_CUDA_ARCHITECTURES=native")
         if eng_id == "heartmula":
             flags.append("-DENGINE_ENABLE_CUDA=ON")
         elif eng_id == "video_ltx":
@@ -938,22 +1197,35 @@ def _copy_or_link_sd_backend(src_b: Path, dst_b: Path) -> int:
 
 def _compile_sd_cpp_backend(backend: str, target_dir: Path, ver_key: str, log_cb) -> int:
     """leejet/stable-diffusion.cpp kaynağını istenen backend (vulkan / cuda / cpu) için yerel CMake ile derler."""
+    if backend == "vulkan" and not _has_spirv_headers():
+        _ensure_spirv_headers_prefix(log_cb)
     with tempfile.TemporaryDirectory(prefix=f"sd_{backend}_native_") as btmp:
         ssrc, sbld = Path(btmp) / "src", Path(btmp) / "build"
         log_cb(f">>> [{ver_key} / {backend.upper()}] stable-diffusion.cpp kaynaktan derleniyor (CMake)...")
-        subprocess.run(
+        _run_build_cmd(
             ["git", "clone", "--depth", "1", "--recursive", "https://github.com/leejet/stable-diffusion.cpp.git", str(ssrc)],
-            check=True,
+            log_cb=log_cb,
+            label=f"{ver_key} git clone",
         )
         sflags = ["-DCMAKE_BUILD_TYPE=Release"]
         if backend == "vulkan":
             sflags.append("-DSD_VULKAN=ON")
+            spirv_dir = _find_spirv_headers_dir()
+            if spirv_dir:
+                sflags.append(f"-DSPIRV-Headers_DIR={spirv_dir}")
         elif backend == "cuda":
             sflags.append("-DSD_CUDA=ON")
+            nvcc = _find_nvcc()
+            if nvcc:
+                sflags.append(f"-DCMAKE_CUDA_COMPILER={nvcc}")
+                sflags.append(f"-DCUDAToolkit_ROOT={Path(nvcc).resolve().parent.parent}")
+            if shutil.which("nvidia-smi"):
+                sflags.append("-DCMAKE_CUDA_ARCHITECTURES=native")
         else:
             sflags.append("-DGGML_NATIVE=ON")
-        subprocess.run(["cmake", "-S", str(ssrc), "-B", str(sbld), *sflags], check=True)
-        subprocess.run(["cmake", "--build", str(sbld), "--config", "Release", "-j", str(os.cpu_count() or 4)], check=True)
+        b_env = _build_env_for_backend(backend)
+        _run_build_cmd(["cmake", "-S", str(ssrc), "-B", str(sbld), *sflags], log_cb=log_cb, env=b_env, label=f"{ver_key}/{backend} cmake")
+        _run_build_cmd(["cmake", "--build", str(sbld), "--config", "Release", "-j", str(os.cpu_count() or 4)], log_cb=log_cb, env=b_env, label=f"{ver_key}/{backend} build")
         return _flatten_binaries(sbld, target_dir, ("sd-cli", "sd-server", "sd"))
 
 
@@ -985,6 +1257,8 @@ def _install_sd_to_base(base_dir: Path, ver_key: str, backends=ALL_BACKENDS, reu
             unsloth_assets = _find_release_assets_by_backend("unslothai/stable-diffusion.cpp", per_page=8)
             if "cuda" in unsloth_assets:
                 found_assets["cuda"] = unsloth_assets["cuda"]
+                if "cuda_cudart" in unsloth_assets and "cuda_cudart" not in found_assets:
+                    found_assets["cuda_cudart"] = unsloth_assets["cuda_cudart"]
         for b in missing_backends:
             target_dir = base_dir / b
             done_b = False
@@ -1000,7 +1274,9 @@ def _install_sd_to_base(base_dir: Path, ver_key: str, backends=ALL_BACKENDS, reu
                         ext_dir.mkdir()
                         _extract_archive(arch, ext_dir)
                         count = _flatten_binaries(ext_dir, target_dir, ("sd-cli", "sd-server", "sd"))
-                        abi_ok, abi_msg = _check_dir_abi_compatible(target_dir, ("sd-cli", "sd"))
+                        if b == "cuda" and "cuda_cudart" in found_assets:
+                            count += _extract_cudart_companion(found_assets, target_dir, log_cb)
+                        abi_ok, abi_msg = _check_dir_abi_compatible(target_dir, ("sd-cli", "sd"), backend=b)
                         if abi_ok:
                             log_cb(i18n.tr("logs.installer.installed_files", key=ver_key, backend=b.upper(), count=count, dst=target_dir))
                             installed_list.append(b)
@@ -1044,18 +1320,24 @@ def _install_sd_to_base(base_dir: Path, ver_key: str, backends=ALL_BACKENDS, reu
 
 def _compile_llama_cpp_backend(backend: str, target_dir: Path, log_cb) -> int:
     """ggml-org/llama.cpp kaynağını istenen backend için yerel CMake ile derler."""
+    if backend == "vulkan" and not _has_spirv_headers():
+        _ensure_spirv_headers_prefix(log_cb)
     with tempfile.TemporaryDirectory(prefix=f"llama_{backend}_native_") as btmp:
         lsrc, lbld = Path(btmp) / "src", Path(btmp) / "build"
         log_cb(f">>> [LLM / {backend.upper()}] llama.cpp kaynaktan derleniyor (CMake)...")
-        subprocess.run(
+        _run_build_cmd(
             ["git", "clone", "--depth", "1", "https://github.com/ggml-org/llama.cpp.git", str(lsrc)],
-            check=True,
+            log_cb=log_cb,
+            label=f"llama.cpp/{backend} clone",
         )
         lflags = _cmake_flags_for_backend(backend, "llama_cpp")
-        subprocess.run(["cmake", "-S", str(lsrc), "-B", str(lbld), *lflags], check=True)
-        subprocess.run(
+        b_env = _build_env_for_backend(backend)
+        _run_build_cmd(["cmake", "-S", str(lsrc), "-B", str(lbld), *lflags], log_cb=log_cb, env=b_env, label=f"llama.cpp/{backend} cmake")
+        _run_build_cmd(
             ["cmake", "--build", str(lbld), "--config", "Release", "--target", "llama-server", "llama-cli", "-j", str(os.cpu_count() or 4)],
-            check=True,
+            log_cb=log_cb,
+            env=b_env,
+            label=f"llama.cpp/{backend} build",
         )
         return _flatten_binaries(lbld, target_dir, ("llama-server", "llama-cli", "llama-mtmd-cli"))
 
@@ -1081,7 +1363,9 @@ def install_llama_cpp(log_cb=print, backends=ALL_BACKENDS):
                     ext_dir.mkdir()
                     _extract_archive(arch, ext_dir)
                     count = _flatten_binaries(ext_dir, target_dir, ("llama-server", "llama-cli", "llama-mtmd-cli"))
-                    abi_ok, abi_msg = _check_dir_abi_compatible(target_dir, ("llama-server", "llama-cli"))
+                    if b == "cuda" and "cuda_cudart" in found_assets:
+                        count += _extract_cudart_companion(found_assets, target_dir, log_cb)
+                    abi_ok, abi_msg = _check_dir_abi_compatible(target_dir, ("llama-server", "llama-cli"), backend=b)
                     if abi_ok:
                         log_cb(i18n.tr("logs.installer.installed_files", key="LLM", backend=b.upper(), count=count, dst=target_dir))
                         installed_list.append(b)
@@ -1132,9 +1416,10 @@ def _build_cortiq_from_source(dst: Path, tag: str, log_cb) -> tuple:
         sha = subprocess.check_output(["git", "-C", str(src), "rev-parse", "--short", "HEAD"], text=True).strip()
         ver_tag = tag or sha or "native-build"
         build_cmd = [cargo_bin, "build", "--release", "-p", "cortiq-cli"]
-        if shutil.which("nvcc"):
+        c_env = _build_env_for_backend("cuda") if _find_nvcc() else None
+        if _find_nvcc():
             build_cmd.extend(["--features", "cuda"])
-        res = subprocess.run(build_cmd, cwd=str(src))
+        res = subprocess.run(build_cmd, cwd=str(src), env=c_env)
         if res.returncode != 0:
             # GPU/varsayılan özellikler eksik başlık yüzünden derlenemediyse yalnızca CPU profilini dene
             subprocess.run(
@@ -1283,10 +1568,12 @@ def install_native_cmake_multi(eng_id: str, repo_slug: str, repo_url: str, base_
                     ext_dir.mkdir()
                     _extract_archive(arch, ext_dir)
                     count = _flatten_binaries(ext_dir, b_dir, keep_prefixes)
+                    if b == "cuda" and "cuda_cudart" in release_assets:
+                        count += _extract_cudart_companion(release_assets, b_dir, log_cb)
                     if eng_id == "heartmula":
                         _copy_audio_cpp_model_specs(ext_dir, b_dir)
                         _write_mula_wrapper(b_dir)
-                    abi_ok, abi_msg = _check_dir_abi_compatible(b_dir, keep_prefixes)
+                    abi_ok, abi_msg = _check_dir_abi_compatible(b_dir, keep_prefixes, backend=b)
                     if abi_ok:
                         log_cb(i18n.tr("logs.installer.installed_files", key=eng_id, backend=b.upper(), count=count, dst=b_dir))
                         installed_backends.append(b)
@@ -1300,10 +1587,16 @@ def install_native_cmake_multi(eng_id: str, repo_slug: str, repo_url: str, base_
             to_compile.append(b)
 
     if to_compile:
-        # Eksik derleme araçları (cmake, g++, git, glslc, libvulkan-dev) varsa tek şifre onayıyla otomatik kur
-        need_deps = any(not _can_compile_backend(b)[0] for b in to_compile) or (not shutil.which("git"))
+        # Eksik derleme araçları (cmake, g++, git, glslc, libvulkan-dev, spirv-headers, cuda) varsa tek şifre onayıyla kur
+        need_deps = (
+            any(not _can_compile_backend(b)[0] for b in to_compile)
+            or (not shutil.which("git"))
+            or ("vulkan" in to_compile and not _has_spirv_headers())
+        )
         if need_deps and get_missing_build_tools(backends=to_compile):
             ensure_build_dependencies(backends=to_compile, log_cb=log_cb)
+        if "vulkan" in to_compile and not _has_spirv_headers():
+            _ensure_spirv_headers_prefix(log_cb)
 
     buildable = []
     for b in to_compile:
@@ -1318,9 +1611,10 @@ def install_native_cmake_multi(eng_id: str, repo_slug: str, repo_url: str, base_
         with tempfile.TemporaryDirectory(prefix=f"build_{eng_id}_") as tmp:
             src = Path(tmp) / "src"
             log_cb(i18n.tr("logs.installer.cloning_src", eng_id=eng_id, backends=", ".join(buildable), url=repo_url))
-            subprocess.run(
+            _run_build_cmd(
                 ["git", "clone", "--depth", "1", "--recurse-submodules", "--shallow-submodules", repo_url, str(src)],
-                check=True
+                log_cb=log_cb,
+                label=f"{eng_id} git clone",
             )
             commit_sha = subprocess.check_output(["git", "-C", str(src), "rev-parse", "--short", "HEAD"], text=True).strip()
             chosen_version = chosen_version or commit_sha
@@ -1329,13 +1623,14 @@ def install_native_cmake_multi(eng_id: str, repo_slug: str, repo_url: str, base_
                 bld = Path(tmp) / f"build-{b}"
                 b_dir = base_target / b
                 flags = _cmake_flags_for_backend(b, eng_id)
+                b_env = _build_env_for_backend(b)
                 log_cb(i18n.tr("logs.installer.cmake_building", eng_id=eng_id, backend=b.upper(), jobs=jobs))
                 try:
-                    subprocess.run(["cmake", "-S", str(src), "-B", str(bld), *flags], check=True)
+                    _run_build_cmd(["cmake", "-S", str(src), "-B", str(bld), *flags], log_cb=log_cb, env=b_env, label=f"{eng_id}/{b} cmake")
                     build_cmd = ["cmake", "--build", str(bld), "--config", "Release", "-j", jobs]
                     if eng_id == "heartmula":
                         build_cmd.extend(["--target", "audiocpp_cli"])
-                    subprocess.run(build_cmd, check=True)
+                    _run_build_cmd(build_cmd, log_cb=log_cb, env=b_env, label=f"{eng_id}/{b} build")
                     count = _flatten_binaries(bld, b_dir, keep_prefixes)
 
                     for root, _, files in os.walk(src):
