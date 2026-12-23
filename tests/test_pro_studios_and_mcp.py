@@ -670,11 +670,19 @@ class TestProStudiosAndMCP(unittest.TestCase):
             i18n.set_language(prev_lang)
 
     def test_app_updater_version_and_engine_updater_english_unreachable(self):
-        from core.app_updater import get_current_version, parse_version
+        from core import app_updater as au
         from core.engine_updater import EngineUpdater
         from core.i18n import i18n
 
-        self.assertGreaterEqual(parse_version(get_current_version()), (1, 1, 2))
+        cur_ver = au.get_current_version()
+        self.assertRegex(cur_ver, r"^\d+\.\d+\.\d+")
+        self.assertGreaterEqual(au.parse_version("v1.1.4"), (1, 1, 2))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "VERSION").write_text("1.2.0\n", encoding="utf-8")
+            with mock.patch.object(au, "PROJECT_ROOT", root), \
+                 mock.patch.dict(os.environ, {"GITHUB_REF_NAME": ""}, clear=False):
+                self.assertEqual(au.parse_version(au.get_current_version()), (1, 2, 0))
 
         prev_lang = i18n.current_lang
         try:

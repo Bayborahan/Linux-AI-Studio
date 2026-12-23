@@ -221,7 +221,7 @@ def get_current_version() -> str:
     if (PROJECT_ROOT / ".git").exists() and shutil.which("git"):
         try:
             r = subprocess.run(
-                ["git", "-C", str(PROJECT_ROOT), "describe", "--tags", "--abbrev=0"],
+                ["git", "-C", str(PROJECT_ROOT), "describe", "--tags", "--match", "v[0-9]*", "--abbrev=0"],
                 capture_output=True, text=True, timeout=3
             )
             if r.returncode == 0 and r.stdout.strip():
