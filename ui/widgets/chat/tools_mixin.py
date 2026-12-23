@@ -11,6 +11,14 @@ from PyQt6.QtWidgets import QHBoxLayout
 
 from core.config_manager import DEFAULT_FONT_SIZES
 from core.data_lab import run_python_data_lab
+from core.file_manager_tools import (
+    disk_usage_report,
+    execute_file_action,
+    find_files,
+    list_directory,
+    plan_file_action,
+    read_file_text,
+)
 from core.i18n import i18n
 from core.library.subtitles import prepare_subtitle_for_video
 from core.music.engine import MusicEngineManager
@@ -27,6 +35,12 @@ from core.web_tools import (
     web_download_file,
     web_search,
 )
+from core.youtube_player import (
+    canonical_youtube_url,
+    is_youtube_url,
+    search_youtube_with_ytdlp,
+    youtube_thumbnail_url,
+)
 from ui.widgets.chat_library_cards import (
     InlineLibraryFontCard,
     InlineLibraryMusicCard,
@@ -34,7 +48,9 @@ from ui.widgets.chat_library_cards import (
 )
 from ui.widgets.chat_media_cards import InlineStudioTaskCard, _InlineImagePreview
 from ui.widgets.chat_superpowers_ui import InlineDataLabCard
+from ui.widgets.chat.file_action_card import InlineFileActionCard
 from ui.widgets.chat.tool_activity_card import InlineToolActivityCard
+from ui.widgets.chat.youtube_card import InlineYouTubeVideoCard
 from ui.widgets.web_result_cards import InlineWebGalleryCard
 
 
@@ -435,6 +451,39 @@ class ChatToolsAndMediaMixin:
                         else:
                             res = {"ok": False, "error": f"Bilinmeyen action: {act}"}
 
+                    elif fn_name == "list_directory":
+                        res = list_directory(
+                            path=str(args.get("path") or "~"),
+                            max_depth=int(args.get("max_depth") or 1),
+                            max_entries=int(args.get("max_entries") or 120),
+                            include_hidden=bool(args.get("include_hidden", False)),
+                        )
+
+                    elif fn_name == "find_files":
+                        res = find_files(
+                            query=str(args.get("query") or ""),
+                            root_dir=str(args.get("root_dir") or ""),
+                            ext=str(args.get("ext") or ""),
+                            min_size_mb=float(args.get("min_size_mb") or 0.0),
+                            modified_days=int(args.get("modified_days") or 0),
+                            limit=int(args.get("limit") or 40),
+                            library_mgr=self.library_mgr,
+                        )
+
+                    elif fn_name == "read_file_text":
+                        res = read_file_text(
+                            file_path=str(args.get("file_path") or args.get("path") or ""),
+                            start_line=int(args.get("start_line") or 1),
+                            end_line=int(args.get("end_line") or 200),
+                            max_chars=int(args.get("max_chars") or 16000),
+                        )
+
+                    elif fn_name == "disk_usage_report":
+                        res = disk_usage_report(
+                            path=str(args.get("path") or ""),
+                            top_n=int(args.get("top_n") or 12),
+                        )
+
                     elif fn_name == "web_search":
                         q_ws = str(args.get("query") or "")
                         cat_ws = str(args.get("category") or "web").strip().lower()
@@ -464,7 +513,19 @@ class ChatToolsAndMediaMixin:
                         )
 
                     elif fn_name == "web_deep_research":
-                        res = web_deep_research(str(args.get("topic") or ""), max_sources=int(args.get("max_sources") or 4))
+                        topic_dr = str(args.get("topic") or "")
+                        res = web_deep_research(
+                            topic_dr,
+                            max_sources=int(args.get("max_sources") or 4),
+                            include_videos=bool(args.get("include_videos", True)),
+                        )
+                        if res.get("ok") and res.get("videos"):
+                            media_cards.append({
+                                "media_type": "web_gallery",
+                                "category": "videos",
+                                "query": topic_dr,
+                                "results": list(res["videos"])[:4],
+                            })
 
                     elif fn_name == "fetch_rss_news":
                         res = fetch_rss_news(
@@ -478,6 +539,45 @@ class ChatToolsAndMediaMixin:
                             str(args.get("url") or ""),
                             lang=str(args.get("lang") or i18n.current_lang or "tr"),
                         )
+
+                    elif fn_name == "play_youtube_video":
+                        raw_u = str(args.get("url") or "").strip()
+                        q_yt = str(args.get("query") or "").strip()
+                        yt_title = str(args.get("title") or "").strip()
+                        yt_thumb = ""
+                        tlang = str(args.get("target_lang") or i18n.current_lang or "tr").lower()
+                        qual = str(args.get("quality") or "720p")
+
+                        if not is_youtube_url(raw_u) and q_yt:
+                            # URL yoksa YouTube'da arayıp en iyi eşleşmeyi aç
+                            vr = web_search(q_yt, max_results=5, category="videos", lang=tlang)
+                            cand_list = [it for it in (vr.get("results") or []) if is_youtube_url(str(it.get("url") or ""))]
+                            if not cand_list:
+                                cand_list = search_youtube_with_ytdlp(q_yt, max_results=3)
+                            if cand_list:
+                                raw_u = str(cand_list[0].get("url") or "")
+                                yt_title = yt_title or str(cand_list[0].get("title") or "")
+                                yt_thumb = str(cand_list[0].get("thumbnail_url") or "")
+
+                        if not is_youtube_url(raw_u):
+                            res = {"ok": False, "error": "Oynatılacak geçerli bir YouTube videosu bulunamadı."}
+                        else:
+                            canon = canonical_youtube_url(raw_u)
+                            yt_thumb = yt_thumb or youtube_thumbnail_url(canon)
+                            media_cards.append({
+                                "media_type": "youtube",
+                                "url": canon,
+                                "title": yt_title or canon,
+                                "thumbnail_url": yt_thumb,
+                                "target_lang": tlang,
+                                "quality": qual,
+                            })
+                            res = {
+                                "ok": True,
+                                "opened_in_chat": True,
+                                "url": canon,
+                                "title": yt_title or canon,
+                            }
 
                     elif fn_name == "web_download_file":
                         res = web_download_file(
@@ -565,9 +665,108 @@ class ChatToolsAndMediaMixin:
             self._messages.append(tm)
         self._save_current_session()
         self._update_context_bar()
+
+        queued_mut = list(getattr(self, "_queued_file_mut_calls", None) or [])
+        if queued_mut:
+            self._queued_file_mut_calls = []
+            self._present_file_action_requests(queued_mut)
+            return
+
         self._loop_turn += 1
         if self.llm_engine.is_running() and self._loop_turn <= 8 and not self._stop_stream:
             self._trigger_llm_for_current_history(allow_tools=True)
+
+    # ---- Onaylı AI Dosya Değiştirme / Taşıma / Silme Akışı ----
+    def _present_file_action_requests(self, req_items: list):
+        """
+        AI'ın talep ettiği dosya düzenleme / taşıma / silme / klasör açma işlemlerini planlar
+        ve diske dokunmadan önce sohbet içinde kullanıcı onay kartı (InlineFileActionCard) gösterir.
+        """
+        if not hasattr(self, "_pending_file_action_cards"):
+            self._pending_file_action_cards = []
+        error_tools = []
+        added_cards = 0
+
+        for tc_id, fn_name, args, is_native in (req_items or [])[:4]:
+            plan = plan_file_action(fn_name, args or {})
+            if not plan.get("ok"):
+                err_msg = plan.get("error") or i18n.pick("Dosya işlemi güvenlik kontrolünden geçemedi.", "File action blocked by safety check.")
+                error_tools.append((tc_id, fn_name, err_msg, is_native))
+                continue
+
+            card = InlineFileActionCard(
+                plan=plan,
+                tool_call_id=tc_id if is_native else "",
+                parent=self.messages_widget,
+            )
+            card._tool_name = fn_name
+            card._is_native_tool = is_native
+            card._raw_tc_id = tc_id
+            card.approved.connect(self._on_file_action_approved)
+            card.rejected.connect(self._on_file_action_rejected)
+
+            if hasattr(self, "_set_welcome_visible"):
+                self._set_welcome_visible(False)
+            h = QHBoxLayout()
+            h.addWidget(card, 92)
+            h.addStretch(8)
+            self.messages_layout.addLayout(h)
+            self._pending_file_action_cards.append(card)
+            added_cards += 1
+            self._scroll_to_bottom()
+
+        if error_tools:
+            for tc_id, fn_name, err_msg, is_native in error_tools:
+                self._messages.append({
+                    "id": self._new_msg_id(),
+                    "role": "tool",
+                    "name": fn_name,
+                    "tool_call_id": tc_id,
+                    "native_tool": is_native,
+                    "hidden_replay": True,
+                    "content": json.dumps({"ok": False, "status": "blocked_or_error", "error": err_msg}, ensure_ascii=False),
+                })
+            self._save_current_session()
+            if added_cards == 0 and self.llm_engine.is_running() and self._loop_turn < 8 and not self._stop_stream:
+                self._loop_turn += 1
+                self._trigger_llm_for_current_history(allow_tools=True)
+
+    def _on_file_action_approved(self, card: InlineFileActionCard, create_backup: bool, delete_mode: str):
+        res = execute_file_action(card.plan, create_backup=create_backup, delete_mode=delete_mode)
+        ok = bool(res.get("ok"))
+        msg = str(res.get("message") or res.get("error") or ("Tamamlandı" if ok else "Hata"))
+        card.mark_finished(ok, msg)
+        self._finalize_file_action_card(card, res)
+
+    def _on_file_action_rejected(self, card: InlineFileActionCard):
+        self._finalize_file_action_card(
+            card,
+            {"ok": False, "status": "cancelled_by_user", "message": "Kullanıcı dosya işlemini reddetti."},
+        )
+
+    def _finalize_file_action_card(self, card: InlineFileActionCard, result_payload: dict):
+        pending = getattr(self, "_pending_file_action_cards", None)
+        if isinstance(pending, list) and card in pending:
+            pending.remove(card)
+
+        tc_id = getattr(card, "_raw_tc_id", "") or card.tool_call_id
+        is_native = bool(getattr(card, "_is_native_tool", False) and tc_id)
+        self._messages.append({
+            "id": self._new_msg_id(),
+            "role": "tool",
+            "name": getattr(card, "_tool_name", "edit_or_create_file"),
+            "tool_call_id": tc_id or f"file_{int(time.time() * 1000)}",
+            "native_tool": is_native,
+            "hidden_replay": True,
+            "content": json.dumps(result_payload, ensure_ascii=False),
+        })
+        self._save_current_session()
+        self._update_context_bar()
+
+        # Aynı turdaki tüm onay kartları yanıtlandıysa modele sonucu bildir
+        if not pending and self.llm_engine.is_running() and not self._is_generating and self._loop_turn < 8 and not self._stop_stream:
+            self._loop_turn += 1
+            QTimer.singleShot(150, lambda: self._trigger_llm_for_current_history(allow_tools=True))
 
     def open_library_media_card(self, payload: dict):
         """Kütüphaneden veya LLM araç çağrısından gelen medya/font/grafik/artifact'ı doğrudan sohbet içine gömer."""
@@ -601,6 +800,38 @@ class ChatToolsAndMediaMixin:
                 parent=self.messages_widget,
             )
             card.summarize_video_requested.connect(self._on_summarize_web_video)
+            card.play_video_requested.connect(self._on_play_web_video)
+            h = QHBoxLayout()
+            h.addWidget(card, 92)
+            h.addStretch(8)
+            self.messages_layout.addLayout(h)
+            self._scroll_to_bottom()
+            return
+
+        if mtype == "youtube":
+            yt_u = str(payload.get("url") or "").strip()
+            if not yt_u:
+                return
+            prev_yt = getattr(self, "_last_youtube_card", None)
+            if prev_yt is not None:
+                try:
+                    prev_yt.stop_media()
+                except RuntimeError:
+                    pass
+            card = InlineYouTubeVideoCard(
+                url=yt_u,
+                title=str(payload.get("title") or ""),
+                thumbnail_url=str(payload.get("thumbnail_url") or ""),
+                target_lang=str(payload.get("target_lang") or i18n.current_lang or "tr"),
+                quality=str(payload.get("quality") or "720p"),
+                auto_resolve=bool(payload.get("auto_resolve", True)),
+                autoplay=bool(payload.get("autoplay", True)),
+                parent=self.messages_widget,
+            )
+            card.summarize_requested.connect(self._on_summarize_web_video)
+            self._last_youtube_card = card
+            if hasattr(self, "_set_welcome_visible"):
+                self._set_welcome_visible(False)
             h = QHBoxLayout()
             h.addWidget(card, 92)
             h.addStretch(8)
@@ -618,9 +849,15 @@ class ChatToolsAndMediaMixin:
             tracks = []
             for p in pl_paths:
                 it = self.library_mgr.get_item_by_path(p) or {}
-                tracks.append({"path": p, "title": it.get("title") or Path(p).stem, "artist": it.get("author", "")})
+                tracks.append({
+                    "path": p,
+                    "title": it.get("title") or Path(p).stem,
+                    "artist": it.get("author", ""),
+                    "album": it.get("album", ""),
+                })
             card = InlineLibraryMusicCard(tracks, parent=self.messages_widget)
             card.play_requested.connect(self.play_library_music_requested.emit)
+            self._last_music_card = card
             self.play_library_music_requested.emit(tracks, 0)
         elif mtype in ("movies", "series"):
             card = InlineLibraryVideoCard(
@@ -647,6 +884,27 @@ class ChatToolsAndMediaMixin:
             h.addStretch(8)
             self.messages_layout.addLayout(h)
             self._scroll_to_bottom()
+
+    def sync_active_music_track(self, file_path: str, _index: int = 0):
+        """Alt mini çalarda aktif parça değiştiğinde son sohbet içi müzik kartındaki vurguyu günceller."""
+        card = getattr(self, "_last_music_card", None)
+        if card is not None and file_path:
+            try:
+                card.set_active_track_path(file_path)
+            except RuntimeError:
+                self._last_music_card = None
+
+    def _on_play_web_video(self, url: str, title: str, thumbnail_url: str = ""):
+        if not url:
+            return
+        self.open_library_media_card({
+            "media_type": "youtube",
+            "url": url,
+            "title": title,
+            "thumbnail_url": thumbnail_url,
+            "target_lang": i18n.current_lang or "tr",
+            "quality": "720p",
+        })
 
     def _on_summarize_web_video(self, url: str, title: str):
         if not url:

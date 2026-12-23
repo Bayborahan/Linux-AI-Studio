@@ -904,38 +904,182 @@ class InlineLibraryFontCard(QFrame):
 
 
 class InlineLibraryMusicCard(QFrame):
-    """Sohbet içinde kütüphane şarkısını veya AI DJ çalma listesini Kalıcı Mini Çalarda başlatan kart."""
+    """Sohbet içinde kütüphane şarkısını veya AI DJ çalma listesini etkileşimli parça listesiyle sunan kart."""
     play_requested = pyqtSignal(list, int)
+
+    _COLLAPSED_LIMIT = 6
 
     def __init__(self, tracks: list, parent=None):
         super().__init__(parent)
         self.setProperty("class", "studio-bridge-card")
         self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.tracks = list(tracks or [])
+        self._active_idx = 0 if self.tracks else -1
+        self._expanded = False
+        self._row_buttons: list[QPushButton] = []
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 8, 10, 8)
-        lay.setSpacing(6)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(8)
 
         first = self.tracks[0] if self.tracks else {}
         t_name = first.get("title") or os.path.basename(first.get("path", ""))
-        hdr = QHBoxLayout()
-        more_lbl = i18n.pick(f"  (+{len(self.tracks) - 1} parça)", f"  (+{len(self.tracks) - 1} tracks)") if len(self.tracks) > 1 else ""
-        tl = QLabel(f"🎵 {t_name}{more_lbl}")
-        tl.setProperty("role", "section-title")
-        tl.setWordWrap(True)
-        hdr.addWidget(tl, 1)
+        artist = first.get("artist") or first.get("author") or ""
+        album = first.get("album") or ""
+        folder_name = os.path.basename(os.path.dirname(first.get("path", ""))) if first.get("path") else ""
 
-        b_play = QPushButton(i18n.tr("chat.music_play_mini", "Çal (Mini Çalar)"))
-        b_play.setProperty("class", "primary-btn")
-        b_play.setIcon(load_svg_icon("music_play.svg", "#ffffff", 13))
-        b_play.clicked.connect(lambda: self.play_requested.emit(self.tracks, 0))
-        hdr.addWidget(b_play)
-        lay.addLayout(hdr)
+        # ---- Üst Başlık Satırı ----
+        hdr = QHBoxLayout()
+        hdr.setSpacing(10)
+
+        ico_lbl = QLabel()
+        ico_lbl.setObjectName("MiniPlayerArtBadge")
+        ico_lbl.setFixedSize(36, 36)
+        ico_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ico_lbl.setPixmap(load_svg_icon("ui_music_note.svg", "#a78bfa", 18).pixmap(QSize(18, 18)))
+        hdr.addWidget(ico_lbl)
+
+        title_col = QVBoxLayout()
+        title_col.setContentsMargins(0, 0, 0, 0)
+        title_col.setSpacing(2)
+
+        top_title = album if (len(self.tracks) > 1 and album) else t_name
+        count_badge = (
+            i18n.pick(f"{len(self.tracks)} parça", f"{len(self.tracks)} tracks")
+            if len(self.tracks) > 1
+            else ""
+        )
+        title_line = QHBoxLayout()
+        title_line.setContentsMargins(0, 0, 0, 0)
+        title_line.setSpacing(6)
+        self.title_lbl = QLabel(top_title)
+        self.title_lbl.setProperty("role", "section-title")
+        self.title_lbl.setWordWrap(True)
+        title_line.addWidget(self.title_lbl)
+        if count_badge:
+            cnt_lbl = QLabel(count_badge)
+            cnt_lbl.setProperty("class", "badge")
+            title_line.addWidget(cnt_lbl)
+        title_line.addStretch()
+        title_col.addLayout(title_line)
+
+        sub_parts = [p for p in (artist, album if top_title != album else "", folder_name if not artist and not album else "") if p]
+        if not sub_parts and len(self.tracks) > 1:
+            sub_parts = [t_name]
+        if sub_parts:
+            self.sub_lbl = QLabel(" • ".join(sub_parts))
+            self.sub_lbl.setProperty("role", "muted")
+            self.sub_lbl.setWordWrap(True)
+            title_col.addWidget(self.sub_lbl)
+        hdr.addLayout(title_col, 1)
 
         if len(self.tracks) > 1:
-            names = "\n".join(f"  {i + 1}. {t.get('title') or os.path.basename(t.get('path', ''))}" for i, t in enumerate(self.tracks[:8]))
-            ql = QLabel(names)
-            ql.setProperty("role", "model-meta")
-            ql.setWordWrap(True)
-            lay.addWidget(ql)
+            self.shuffle_btn = QPushButton(i18n.pick("Karıştır", "Shuffle"))
+            self.shuffle_btn.setProperty("class", "mini-btn")
+            self.shuffle_btn.setIcon(load_svg_icon("music_dice.svg", "#cbd5e1", 13))
+            self.shuffle_btn.clicked.connect(self._play_shuffled)
+            hdr.addWidget(self.shuffle_btn)
+
+        if first.get("path"):
+            self.folder_btn = QPushButton()
+            self.folder_btn.setProperty("class", "mini-btn")
+            self.folder_btn.setFixedSize(30, 28)
+            self.folder_btn.setIcon(load_svg_icon("music_folder.svg", "#60a5fa", 14))
+            self.folder_btn.setToolTip(i18n.pick("Klasörü Aç", "Open Folder"))
+            self.folder_btn.clicked.connect(self._open_folder)
+            hdr.addWidget(self.folder_btn)
+
+        self.play_btn = QPushButton(i18n.tr("chat.music_play_mini", "Çal (Mini Çalar)"))
+        self.play_btn.setProperty("class", "primary-btn")
+        self.play_btn.setIcon(load_svg_icon("music_play.svg", "#ffffff", 13))
+        self.play_btn.clicked.connect(lambda: self._play_index(max(0, self._active_idx)))
+        hdr.addWidget(self.play_btn)
+        lay.addLayout(hdr)
+
+        # ---- Tıklanabilir Parça Listesi ----
+        if len(self.tracks) > 1:
+            self._rows_container = QWidget()
+            self._rows_lay = QVBoxLayout(self._rows_container)
+            self._rows_lay.setContentsMargins(0, 2, 0, 0)
+            self._rows_lay.setSpacing(3)
+
+            for i, t in enumerate(self.tracks):
+                name = t.get("title") or os.path.basename(t.get("path", ""))
+                t_art = t.get("artist") or t.get("author") or ""
+                row_txt = f"  {i + 1:02d}.   {name}" + (f"  —  {t_art}" if (t_art and t_art != artist) else "")
+                btn = QPushButton(row_txt)
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.setProperty("class", "track-row-btn-active" if i == self._active_idx else "track-row-btn")
+                btn.setIcon(
+                    load_svg_icon("music_play.svg", "#60a5fa" if i == self._active_idx else "#64748b", 12)
+                )
+                btn.setIconSize(QSize(12, 12))
+                btn.clicked.connect(lambda _chk=False, idx=i: self._play_index(idx))
+                if i >= self._COLLAPSED_LIMIT:
+                    btn.setVisible(False)
+                self._rows_lay.addWidget(btn)
+                self._row_buttons.append(btn)
+
+            lay.addWidget(self._rows_container)
+
+            if len(self.tracks) > self._COLLAPSED_LIMIT:
+                extra = len(self.tracks) - self._COLLAPSED_LIMIT
+                self.expand_btn = QPushButton(
+                    i18n.pick(f"Tüm parçaları göster (+{extra})", f"Show all tracks (+{extra})")
+                )
+                self.expand_btn.setProperty("class", "mini-btn")
+                self.expand_btn.setIcon(load_svg_icon("ui_chevron_down.svg", "#94a3b8", 12))
+                self.expand_btn.clicked.connect(self._toggle_expand)
+                lay.addWidget(self.expand_btn, 0, Qt.AlignmentFlag.AlignLeft)
+
+    def _play_index(self, idx: int):
+        if not self.tracks:
+            return
+        idx = max(0, min(len(self.tracks) - 1, int(idx)))
+        self._set_active_index(idx)
+        self.play_requested.emit(self.tracks, idx)
+
+    def _play_shuffled(self):
+        import random
+        if not self.tracks:
+            return
+        shuffled = list(self.tracks)
+        random.shuffle(shuffled)
+        self.play_requested.emit(shuffled, 0)
+
+    def _open_folder(self):
+        if self.tracks and self.tracks[0].get("path"):
+            folder = os.path.dirname(self.tracks[0]["path"])
+            if folder and os.path.isdir(folder):
+                subprocess.Popen(["xdg-open", folder], start_new_session=True)
+
+    def _toggle_expand(self):
+        self._expanded = not self._expanded
+        for i, btn in enumerate(self._row_buttons):
+            if i >= self._COLLAPSED_LIMIT:
+                btn.setVisible(self._expanded)
+        extra = len(self.tracks) - self._COLLAPSED_LIMIT
+        if self._expanded:
+            self.expand_btn.setText(i18n.pick("Listeyi daralt", "Collapse list"))
+            self.expand_btn.setIcon(load_svg_icon("ui_chevron_up.svg", "#94a3b8", 12))
+        else:
+            self.expand_btn.setText(i18n.pick(f"Tüm parçaları göster (+{extra})", f"Show all tracks (+{extra})"))
+            self.expand_btn.setIcon(load_svg_icon("ui_chevron_down.svg", "#94a3b8", 12))
+
+    def _set_active_index(self, idx: int):
+        self._active_idx = idx
+        for i, btn in enumerate(self._row_buttons):
+            is_act = (i == idx)
+            btn.setProperty("class", "track-row-btn-active" if is_act else "track-row-btn")
+            btn.setIcon(load_svg_icon("music_play.svg", "#60a5fa" if is_act else "#64748b", 12))
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def set_active_track_path(self, path: str):
+        if not path:
+            return
+        for i, t in enumerate(self.tracks):
+            if t.get("path") == path:
+                self._set_active_index(i)
+                return

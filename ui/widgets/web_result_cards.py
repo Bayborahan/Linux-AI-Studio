@@ -19,6 +19,8 @@ from PyQt6.QtWidgets import (
 
 from core.i18n import i18n
 from core.web_search_engines import DEFAULT_BROWSER_HEADERS, is_safe_public_url
+from core.youtube_player import is_youtube_url
+from ui.widgets.music.icons import load_svg_icon
 
 
 _ACTIVE_THUMB_WORKERS = set()
@@ -50,11 +52,12 @@ class InlineWebGalleryCard(QFrame):
     """
     Sohbet içi zengin web sonuç kartı:
       - category == 'images'   : 3 sütunlu küçük resim ızgarası + boyut/lisans + aç/kopyala
-      - category == 'videos'   : video kartları + tek tıkla '📝 Altyazıdan Özetle' sinyali
+      - category == 'videos'   : video kartları + doğrudan 'Sohbette İzle' & 'Altyazıdan Özetle' sinyalleri
       - category == 'books'    : yazar/yıl/kaynak + doğrudan okuma/EPUB/PDF/torrent butonları
-      - category == 'torrents' : boyut/seeder + doğrudan '.torrent' / '🧲 Magnet Kopyala' butonları
+      - category == 'torrents' : boyut/seeder + doğrudan '.torrent' / 'Magnet Kopyala' butonları
     """
     summarize_video_requested = pyqtSignal(str, str)  # (url, title)
+    play_video_requested = pyqtSignal(str, str, str)  # (url, title, thumbnail_url)
 
     def __init__(self, category: str, query: str, results: list, fetch_thumbs: bool = True, parent=None):
         super().__init__(parent)
@@ -130,14 +133,16 @@ class InlineWebGalleryCard(QFrame):
                 btn_row = QHBoxLayout()
                 btn_row.setSpacing(4)
                 open_u = str(item.get("url") or item.get("image_url") or "")
-                b_open = QPushButton(i18n.pick("🌐 Aç", "🌐 Open"))
+                b_open = QPushButton(i18n.pick("Aç", "Open"))
                 b_open.setProperty("class", "mini-btn")
+                b_open.setIcon(load_svg_icon("video_external.svg", "#cbd5e1", 12))
                 b_open.clicked.connect(lambda _=False, u=open_u: self._open_url(u))
                 btn_row.addWidget(b_open)
 
                 img_u = str(item.get("image_url") or open_u)
-                b_cp = QPushButton(i18n.pick("📋 Link", "📋 Copy"))
+                b_cp = QPushButton(i18n.pick("Link", "Copy"))
                 b_cp.setProperty("class", "mini-btn")
+                b_cp.setIcon(load_svg_icon("ui_copy.svg", "#cbd5e1", 12))
                 b_cp.clicked.connect(lambda _=False, u=img_u, b=None: self._copy_text(u))
                 btn_row.addWidget(b_cp)
                 cl.addLayout(btn_row)
@@ -199,30 +204,43 @@ class InlineWebGalleryCard(QFrame):
                 act_l = QVBoxLayout()
                 act_l.setSpacing(4)
                 url = str(item.get("url") or "")
-                if url:
-                    b_open = QPushButton(i18n.pick("🌐 Aç", "🌐 Open"))
-                    b_open.setProperty("class", "mini-btn")
-                    b_open.clicked.connect(lambda _=False, u=url: self._open_url(u))
-                    act_l.addWidget(b_open)
+                thumb_u = str(item.get("thumbnail_url") or "")
+                is_yt = self.category == "videos" and is_youtube_url(url)
 
-                if self.category == "videos" and ("youtube.com" in url.lower() or "youtu.be" in url.lower()):
-                    b_sum = QPushButton(i18n.pick("📝 Altyazıdan Özetle", "📝 Summarize Transcript"))
-                    b_sum.setProperty("class", "primary-btn")
+                if is_yt:
+                    b_play = QPushButton(i18n.tr("chat.yt_watch_inline", "Sohbette İzle"))
+                    b_play.setProperty("class", "primary-btn")
+                    b_play.setIcon(load_svg_icon("music_play.svg", "#ffffff", 13))
+                    b_play.clicked.connect(lambda _=False, u=url, t=title, th=thumb_u: self.play_video_requested.emit(u, t, th))
+                    act_l.addWidget(b_play)
+
+                    b_sum = QPushButton(i18n.tr("chat.yt_summarize_transcript", "Altyazıdan Özetle"))
+                    b_sum.setProperty("class", "mini-btn")
+                    b_sum.setIcon(load_svg_icon("ui_subtitles.svg", "#38bdf8", 12))
                     b_sum.clicked.connect(lambda _=False, u=url, t=title: self.summarize_video_requested.emit(u, t))
                     act_l.addWidget(b_sum)
 
+                if url:
+                    b_open = QPushButton(i18n.pick("Aç", "Open"))
+                    b_open.setProperty("class", "mini-btn")
+                    b_open.setIcon(load_svg_icon("video_external.svg", "#cbd5e1", 12))
+                    b_open.clicked.connect(lambda _=False, u=url: self._open_url(u))
+                    act_l.addWidget(b_open)
+
                 dl_u = str(item.get("torrent_url") or item.get("download_url") or "")
                 if dl_u and dl_u != url:
-                    lbl_dl = i18n.pick("⬇ .torrent", "⬇ .torrent") if dl_u.endswith(".torrent") else i18n.pick("⬇ İndir / Oku", "⬇ Get / Read")
+                    lbl_dl = ".torrent" if dl_u.endswith(".torrent") else i18n.pick("İndir / Oku", "Get / Read")
                     b_dl = QPushButton(lbl_dl)
                     b_dl.setProperty("class", "mini-btn")
+                    b_dl.setIcon(load_svg_icon("music_download.svg", "#3fb950", 12))
                     b_dl.clicked.connect(lambda _=False, u=dl_u: self._open_url(u))
                     act_l.addWidget(b_dl)
 
                 mag = str(item.get("magnet") or "")
                 if mag.startswith("magnet:"):
-                    b_mag = QPushButton(i18n.pick("🧲 Magnet Kopyala", "🧲 Copy Magnet"))
+                    b_mag = QPushButton(i18n.pick("Magnet Kopyala", "Copy Magnet"))
                     b_mag.setProperty("class", "mini-btn")
+                    b_mag.setIcon(load_svg_icon("ui_copy.svg", "#cbd5e1", 12))
                     b_mag.clicked.connect(lambda _=False, m=mag: self._copy_text(m))
                     act_l.addWidget(b_mag)
 

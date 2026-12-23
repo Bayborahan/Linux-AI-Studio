@@ -143,6 +143,7 @@ class LinuxAIStudio(QMainWindow):
         self.chat_view.studio_log_received.connect(self._on_chat_studio_log)
         self.chat_view.play_library_music_requested.connect(self.mini_player_bar.play_tracks)
         self.chat_view.seek_library_music_requested.connect(self.mini_player_bar.seek_to_seconds)
+        self.mini_player_bar.track_changed.connect(self.chat_view.sync_active_music_track)
         self.library_view.play_music_requested.connect(self.mini_player_bar.play_tracks)
         self.library_view.open_media_in_chat.connect(self._open_library_media_in_chat)
         self.library_view.ask_chat_with_item.connect(self._ask_chat_with_library_item)

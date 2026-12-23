@@ -1,17 +1,17 @@
 """
 Linux AI Studio — Kütüphane & Kataloglar Sekmesi
-E-Kitaplar, Müzik, Filmler, Diziler, Ofis, Resimler, Fontlar, Projeler, Torrentler
+E-Kitaplar, Müzik, Filmler, Diziler, Ofis, Resimler, Fontlar, Projeler, Torrentler, Diskler & Dosyalar
 NTFS / Btrfs / EXT4 / exFAT / XFS / NAS bağımsız SQLite FTS5 indeksleyici,
-Duraklat / Devam Et / Durdur destekli tarama, güvenilir klasör yönetimi ve temiz katalog özeti.
+bağlı disk keşfi, isteğe bağlı dosya gezgini ve sohbet onaylı AI dosya yönetimi.
 """
 import os
 import subprocess
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import Qt, QSize, QThread, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QFont, QFontDatabase, QPixmap
 from PyQt6.QtWidgets import (
-    QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-    QProgressBar, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+    QApplication, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from core.config_manager import ConfigManager
@@ -23,42 +23,79 @@ from core.library.indexer import (
     LibraryIndexWorker,
     LibraryManager,
     detect_mount_filesystem,
+    list_mounted_disks,
 )
 from core.library.subtitles import prepare_subtitle_for_video
 from ui.widgets.music.icons import load_svg_icon
 
 _CHAT_PROMPTS_BY_CAT = {
     "ebooks": [
-        ("💬 Kütüphanemdeki e-kitapları listele", "Kütüphanemdeki e-kitapları listele ve hangi kitabı özetlememi istersin diye sor."),
-        ("📖 Bir e-kitabı özetle", "Kütüphanemdeki e-kitaplardan ilkini oku ve kapsamlı bir özetini çıkar."),
+        ("Kütüphanemdeki e-kitapları listele", "List my e-books",
+         "Kütüphanemdeki e-kitapları listele ve hangi kitabı özetlememi istersin diye sor.",
+         "List the e-books in my Library and ask which one I would like summarized."),
+        ("Bir e-kitabı özetle", "Summarize an e-book",
+         "Kütüphanemdeki e-kitaplardan ilkini oku ve kapsamlı bir özetini çıkar.",
+         "Read the first e-book in my Library and produce a comprehensive summary."),
     ],
     "music": [
-        ("🎵 Sohbette müzik çal / karışık liste aç", "Kütüphanemdeki müziklerden güzel bir karışık çalma listesi seçip hemen çalmaya başla."),
-        ("🎧 Ruh halime göre AI DJ listesi", "Kütüphanemdeki müzikleri incele ve çalışma/odaklanma için 5 şarkılık bir AI DJ listesi oluşturup başlat."),
+        ("Sohbette müzik çal / karışık liste aç", "Play shuffled music in Chat",
+         "Kütüphanemdeki müziklerden güzel bir karışık çalma listesi seçip hemen çalmaya başla.",
+         "Pick a nice shuffled playlist from my Music library and start playing it right away."),
+        ("Ruh halime göre AI DJ listesi", "AI DJ mood playlist",
+         "Kütüphanemdeki müzikleri incele ve çalışma/odaklanma için 5 şarkılık bir AI DJ listesi oluşturup başlat.",
+         "Inspect my Music library and start a 5-track AI DJ focus playlist."),
     ],
     "movies": [
-        ("🎬 Film öner & Türkçe altyazılı aç", "Kütüphanemdeki filmleri listele, en iyi 3 tanesini öner; seçtiğimi Türkçe altyazılı olarak sohbet içinde aç."),
-        ("💬 Eksik Türkçe altyazıları kontrol et", "Kütüphanemdeki filmlere bak ve altyazı durumlarını özetle."),
+        ("Film öner & Türkçe altyazılı aç", "Recommend & play a movie",
+         "Kütüphanemdeki filmleri listele, en iyi 3 tanesini öner; seçtiğimi Türkçe altyazılı olarak sohbet içinde aç.",
+         "List my movies, recommend the top 3, and open my choice in Chat with subtitles."),
+        ("Eksik Türkçe altyazıları kontrol et", "Check subtitle status",
+         "Kütüphanemdeki filmlere bak ve altyazı durumlarını özetle.",
+         "Check my movie library and summarize subtitle availability."),
     ],
     "series": [
-        ("📺 Kaldığım sıradaki bölümü aç", "Kütüphanemdeki dizileri kontrol et ve izlenecek sıradaki bölümü Türkçe altyazılı başlatmaya hazırla."),
-        ("🗂 Dizilerimi sezon/bölüm listele", "Kütüphanemdeki dizileri sezon ve bölüm sayılarıyla özetle."),
+        ("Kaldığım sıradaki bölümü aç", "Open next unwatched episode",
+         "Kütüphanemdeki dizileri kontrol et ve izlenecek sıradaki bölümü Türkçe altyazılı başlatmaya hazırla.",
+         "Check my TV series library and prepare the next unwatched episode with subtitles."),
+        ("Dizilerimi sezon/bölüm listele", "List series by season/episode",
+         "Kütüphanemdeki dizileri sezon ve bölüm sayılarıyla özetle.",
+         "Summarize my TV series with season and episode counts."),
     ],
     "office": [
-        ("📊 Ofis belgelerimi incele & raporla", "Kütüphanemdeki ofis belgelerini (Word/Excel/PDF/CSV) listele ve hangisini analiz edip raporlamamı istersin diye sor."),
-        ("📈 Veriden Python grafiği çıkar", "Kütüphanemdeki CSV veya Excel tablolarından birini bulup Python Veri Laboratuvarı ile grafikli özet çıkar."),
+        ("Ofis belgelerimi incele & raporla", "Inspect & report office docs",
+         "Kütüphanemdeki ofis belgelerini (Word/Excel/PDF/CSV) listele ve hangisini analiz edip raporlamamı istersin diye sor.",
+         "List my Office documents (Word/Excel/PDF/CSV) and ask which one to analyze."),
+        ("Veriden Python grafiği çıkar", "Plot Python chart from data",
+         "Kütüphanemdeki CSV veya Excel tablolarından birini bulup Python Veri Laboratuvarı ile grafikli özet çıkar.",
+         "Find a CSV or Excel file in my Library and plot a chart with Python Data Lab."),
     ],
     "images": [
-        ("🖼 Kütüphanemdeki resimleri ara", "Kütüphanemdeki indekslenmiş resimler hakkında özet bilgi ver (adet ve çözünürlükler)."),
+        ("Kütüphanemdeki resimleri ara", "Inspect my image archive",
+         "Kütüphanemdeki indekslenmiş resimler hakkında özet bilgi ver (adet ve çözünürlükler).",
+         "Summarize the indexed images in my Library (counts and resolutions)."),
     ],
     "fonts": [
-        ("🔤 Fontlarımı sohbet içinde önizle", "Kütüphanemdeki fontlardan ilk 3 tanesini bul ve sohbet içinde canlı tipografi önizlemesiyle göster."),
+        ("Fontlarımı sohbet içinde önizle", "Preview fonts in Chat",
+         "Kütüphanemdeki fontlardan ilk 3 tanesini bul ve sohbet içinde canlı tipografi önizlemesiyle göster.",
+         "Find the first 3 fonts in my Library and show live typography previews in Chat."),
     ],
     "projects": [
-        ("💻 Projelerime brifing çıkar", "Kütüphanemdeki yazılım projelerini Git dalı ve teknoloji yığınıyla birlikte özetle."),
+        ("Projelerime brifing çıkar", "Brief my code projects",
+         "Kütüphanemdeki yazılım projelerini Git dalı ve teknoloji yığınıyla birlikte özetle.",
+         "Summarize my indexed code projects with Git branches and tech stacks."),
     ],
     "torrents": [
-        ("🧲 Torrent arşivimi analiz et", "Kütüphanemdeki .torrent dosyalarını toplam boyut ve dosya içerikleriyle raporla."),
+        ("Torrent arşivimi analiz et", "Analyze torrent archive",
+         "Kütüphanemdeki .torrent dosyalarını toplam boyut ve dosya içerikleriyle raporla.",
+         "Report on my .torrent files with total sizes and file contents."),
+    ],
+    "files": [
+        ("Disklerimde en çok yer kaplayanları bul", "Find largest files on disks",
+         "Tüm bağlı disklerimi ve indekslenmiş dosyalarımı analiz et; en çok yer kaplayan klasör ve dosyaları raporla.",
+         "Analyze all mounted disks and indexed files, and report the largest folders and files."),
+        ("Dosyalarımı AI ile düzenle / temizle", "Organize / clean files with AI",
+         "İndekslenmiş disklerimdeki büyük, gereksiz veya düzensiz dosyaları analiz et; düzenleme veya çöp kutusuna taşıma önerilerini onayıma sun.",
+         "Analyze large, redundant, or messy files on my indexed disks and propose organization or trash cleanup actions for my approval."),
     ],
 }
 
@@ -106,6 +143,7 @@ class LibraryView(QWidget):
         self.config = ConfigManager()
         self.mgr = library_manager or LibraryManager(config=self.config)
         self._active_cat = "ebooks"
+        self._browse_mode = False
         self._cat_btns = {}
         self._idx_worker = None
         self._sub_worker = None
@@ -133,31 +171,72 @@ class LibraryView(QWidget):
         self.search_edit.textChanged.connect(lambda _t: self._render_lower_area())
         top.addWidget(self.search_edit, 1)
 
-        self.dup_btn = QPushButton(i18n.tr("library.btn_dups", "🧹 Çift Dosyalar"))
+        self.dup_btn = QPushButton(i18n.tr("library.btn_dups", "Çift Dosyalar").lstrip("🧹 "))
         self.dup_btn.setProperty("class", "mini-btn")
+        self.dup_btn.setIcon(load_svg_icon("ui_search.svg", "#f59e0b", 13))
         self.dup_btn.clicked.connect(self._scan_duplicates)
         top.addWidget(self.dup_btn)
 
-        self.reindex_all_btn = QPushButton(i18n.tr("library.btn_reindex_all", "↻ Tümünü İndeksle"))
+        self.reindex_all_btn = QPushButton(i18n.tr("library.btn_reindex_all", "Tümünü İndeksle").lstrip("↻ "))
         self.reindex_all_btn.setProperty("class", "primary-btn")
         self.reindex_all_btn.setIcon(load_svg_icon("ui_refresh.svg", "#ffffff", 13))
         self.reindex_all_btn.clicked.connect(lambda: self._start_indexing(category=""))
         top.addWidget(self.reindex_all_btn)
         root.addLayout(top)
 
-        # ---- 9 Kategori Seçici Şeridi ----
-        cat_row = QHBoxLayout()
-        cat_row.setSpacing(5)
-        for c in LIBRARY_CATEGORIES:
+        # ---- 10 Kategori Seçici Şeridi (2x5 dengeli ızgara) ----
+        cat_grid = QGridLayout()
+        cat_grid.setSpacing(5)
+        cat_grid.setContentsMargins(0, 0, 0, 0)
+        for idx, c in enumerate(LIBRARY_CATEGORIES):
             b = QPushButton(f"{c['icon']} {i18n.pick(c['tr'], c['en'])} (0)")
             b.setProperty("class", "quick-filter-pill")
             b.setCheckable(True)
             b.setChecked(c["key"] == self._active_cat)
             b.clicked.connect(lambda _ch, k=c["key"]: self._select_category(k))
             self._cat_btns[c["key"]] = b
-            cat_row.addWidget(b)
-        cat_row.addStretch()
-        root.addLayout(cat_row)
+            cat_grid.addWidget(b, idx // 5, idx % 5)
+        root.addLayout(cat_grid)
+
+        # ---- Bağlı Diskler Keşif Paneli (Diskler & Dosyalar kategorisinde otomatik görünür) ----
+        self.disks_box = QFrame()
+        self.disks_box.setProperty("class", "settings-group")
+        self.disks_box.setVisible(False)
+        db = QVBoxLayout(self.disks_box)
+        db.setContentsMargins(12, 10, 12, 10)
+        db.setSpacing(6)
+
+        d_hdr = QHBoxLayout()
+        d_hdr.setSpacing(8)
+        self.disks_title_lbl = QLabel(i18n.tr("library.disks_title", "Bağlı Linux Diskleri & Bölümler"))
+        self.disks_title_lbl.setProperty("role", "section-title")
+        d_hdr.addWidget(self.disks_title_lbl, 1)
+
+        self.refresh_disks_btn = QPushButton(i18n.tr("library.btn_refresh_disks", "Diskleri Yenile"))
+        self.refresh_disks_btn.setProperty("class", "mini-btn")
+        self.refresh_disks_btn.setIcon(load_svg_icon("ui_refresh.svg", "#60a5fa", 13))
+        self.refresh_disks_btn.clicked.connect(self._render_mounted_disks)
+        d_hdr.addWidget(self.refresh_disks_btn)
+
+        self.analyze_disks_btn = QPushButton(i18n.tr("library.btn_analyze_disks", "AI ile Disk Analizi"))
+        self.analyze_disks_btn.setProperty("class", "primary-btn")
+        self.analyze_disks_btn.setIcon(load_svg_icon("chat.svg", "#ffffff", 13))
+        self.analyze_disks_btn.clicked.connect(
+            lambda: self.ask_chat_with_item.emit(
+                i18n.pick(
+                    "Sistemimdeki tüm bağlı disklerin doluluk durumunu incele ve en çok yer kaplayan dosya/klasörleri raporla.",
+                    "Inspect usage across all mounted disks on my system and report the largest folders and files.",
+                ),
+                {"category": "files"},
+            )
+        )
+        d_hdr.addWidget(self.analyze_disks_btn)
+        db.addLayout(d_hdr)
+
+        self.disks_list_layout = QVBoxLayout()
+        self.disks_list_layout.setSpacing(5)
+        db.addLayout(self.disks_list_layout)
+        root.addWidget(self.disks_box)
 
         # ---- Seçili Kategorinin Bağlı Klasörleri & Tarama Kontrol Paneli ----
         self.folders_box = QFrame()
@@ -172,24 +251,44 @@ class LibraryView(QWidget):
         self.folders_lbl.setProperty("role", "section-title")
         f_hdr.addWidget(self.folders_lbl, 1)
 
-        self.add_folder_btn = QPushButton(i18n.tr("library.btn_add_folder", "+ Klasör Ekle"))
+        self.browse_toggle_btn = QPushButton(i18n.tr("library.btn_browse_files", "Dosyalara Göz At"))
+        self.browse_toggle_btn.setProperty("class", "mini-btn")
+        self.browse_toggle_btn.setCheckable(True)
+        self.browse_toggle_btn.setIcon(load_svg_icon("music_folder.svg", "#60a5fa", 13))
+        self.browse_toggle_btn.toggled.connect(self._on_browse_toggled)
+        f_hdr.addWidget(self.browse_toggle_btn)
+
+        self.sort_combo = QComboBox()
+        self.sort_combo.setMinimumWidth(115)
+        self.sort_combo.addItem(i18n.tr("library.sort_name", "Ada Göre"), "name")
+        self.sort_combo.addItem(i18n.tr("library.sort_size", "En Büyük"), "size_desc")
+        self.sort_combo.addItem(i18n.tr("library.sort_recent", "En Yeni"), "mtime_desc")
+        self.sort_combo.setVisible(False)
+        self.sort_combo.currentIndexChanged.connect(lambda _i: self._render_lower_area())
+        f_hdr.addWidget(self.sort_combo)
+
+        self.add_folder_btn = QPushButton(i18n.tr("library.btn_add_folder", "Klasör Ekle").lstrip("+ "))
         self.add_folder_btn.setProperty("class", "primary-btn")
+        self.add_folder_btn.setIcon(load_svg_icon("ui_plus.svg", "#ffffff", 13))
         self.add_folder_btn.clicked.connect(self._add_folder_dialog)
         f_hdr.addWidget(self.add_folder_btn)
 
-        self.scan_cat_btn = QPushButton(i18n.tr("library.btn_scan_cat", "↻ Kategoriyi Tara"))
+        self.scan_cat_btn = QPushButton(i18n.tr("library.btn_scan_cat", "Kategoriyi Tara").lstrip("↻ "))
         self.scan_cat_btn.setProperty("class", "mini-btn")
+        self.scan_cat_btn.setIcon(load_svg_icon("ui_refresh.svg", "#cbd5e1", 13))
         self.scan_cat_btn.clicked.connect(lambda: self._start_indexing(category=self._active_cat))
         f_hdr.addWidget(self.scan_cat_btn)
 
-        self.pause_resume_btn = QPushButton(i18n.tr("library.btn_pause", "⏸ Duraklat"))
+        self.pause_resume_btn = QPushButton(i18n.tr("library.btn_pause", "Duraklat").lstrip("⏸ "))
         self.pause_resume_btn.setProperty("class", "mini-btn")
+        self.pause_resume_btn.setIcon(load_svg_icon("music_pause.svg", "#cbd5e1", 13))
         self.pause_resume_btn.setVisible(False)
         self.pause_resume_btn.clicked.connect(self._toggle_pause_indexing)
         f_hdr.addWidget(self.pause_resume_btn)
 
-        self.stop_scan_btn = QPushButton(i18n.tr("library.btn_stop", "⏹ Durdur"))
+        self.stop_scan_btn = QPushButton(i18n.tr("library.btn_stop", "Durdur").lstrip("⏹ "))
         self.stop_scan_btn.setProperty("class", "mini-btn")
+        self.stop_scan_btn.setIcon(load_svg_icon("music_stop.svg", "#f85149", 13))
         self.stop_scan_btn.setVisible(False)
         self.stop_scan_btn.clicked.connect(self._stop_indexing)
         f_hdr.addWidget(self.stop_scan_btn)
@@ -227,17 +326,38 @@ class LibraryView(QWidget):
 
     def retranslate_ui(self):
         self.title_lbl.setText(i18n.tr("library.title", "📚 Kütüphane & Kataloglar"))
-        self.search_edit.setPlaceholderText(i18n.tr("library.search_ph", "Kütüphanede anında ara (kitap, şarkı, film, dizi, belge, font, proje)..."))
-        self.dup_btn.setText(i18n.tr("library.btn_dups", "🧹 Çift Dosyalar"))
-        self.reindex_all_btn.setText(i18n.tr("library.btn_reindex_all", "↻ Tümünü İndeksle"))
-        self.add_folder_btn.setText(i18n.tr("library.btn_add_folder", "+ Klasör Ekle"))
-        self.scan_cat_btn.setText(i18n.tr("library.btn_scan_cat", "↻ Kategoriyi Tara"))
-        self.stop_scan_btn.setText(i18n.tr("library.btn_stop", "⏹ Durdur"))
+        self.search_edit.setPlaceholderText(i18n.tr("library.search_ph", "Kütüphanede anında ara (kitap, şarkı, film, dizi, belge, font, proje, dosya)..."))
+        self.dup_btn.setText(i18n.tr("library.btn_dups", "Çift Dosyalar").lstrip("🧹 "))
+        self.reindex_all_btn.setText(i18n.tr("library.btn_reindex_all", "Tümünü İndeksle").lstrip("↻ "))
+        self.disks_title_lbl.setText(i18n.tr("library.disks_title", "Bağlı Linux Diskleri & Bölümler"))
+        self.refresh_disks_btn.setText(i18n.tr("library.btn_refresh_disks", "Diskleri Yenile"))
+        self.analyze_disks_btn.setText(i18n.tr("library.btn_analyze_disks", "AI ile Disk Analizi"))
+        self.browse_toggle_btn.setText(
+            i18n.tr("library.btn_hide_files", "Özete Dön")
+            if self._browse_mode
+            else i18n.tr("library.btn_browse_files", "Dosyalara Göz At")
+        )
+        self.sort_combo.setItemText(0, i18n.tr("library.sort_name", "Ada Göre"))
+        self.sort_combo.setItemText(1, i18n.tr("library.sort_size", "En Büyük"))
+        self.sort_combo.setItemText(2, i18n.tr("library.sort_recent", "En Yeni"))
+        self.add_folder_btn.setText(i18n.tr("library.btn_add_folder", "Klasör Ekle").lstrip("+ "))
+        self.scan_cat_btn.setText(i18n.tr("library.btn_scan_cat", "Kategoriyi Tara").lstrip("↻ "))
+        self.stop_scan_btn.setText(i18n.tr("library.btn_stop", "Durdur").lstrip("⏹ "))
         if self._idx_worker and self._idx_worker.isRunning() and self._idx_worker.is_paused():
-            self.pause_resume_btn.setText(i18n.tr("library.btn_resume", "▶ Devam Et"))
+            self.pause_resume_btn.setText(i18n.tr("library.btn_resume", "Devam Et").lstrip("▶ "))
         else:
-            self.pause_resume_btn.setText(i18n.tr("library.btn_pause", "⏸ Duraklat"))
+            self.pause_resume_btn.setText(i18n.tr("library.btn_pause", "Duraklat").lstrip("⏸ "))
         self.refresh_view()
+
+    def _on_browse_toggled(self, checked: bool):
+        self._browse_mode = bool(checked)
+        self.sort_combo.setVisible(self._browse_mode)
+        self.browse_toggle_btn.setText(
+            i18n.tr("library.btn_hide_files", "Özete Dön")
+            if self._browse_mode
+            else i18n.tr("library.btn_browse_files", "Dosyalara Göz At")
+        )
+        self._render_lower_area()
 
     def _select_category(self, key: str):
         self._active_cat = key
@@ -254,8 +374,101 @@ class LibraryView(QWidget):
             btn = self._cat_btns.get(k)
             if btn:
                 btn.setText(f"{c['icon']} {i18n.pick(c['tr'], c['en'])} ({counts.get(k, 0)})")
+        show_disks = self._active_cat == "files"
+        self.disks_box.setVisible(show_disks)
+        if show_disks:
+            self._render_mounted_disks()
         self._render_folders()
         self._render_lower_area()
+
+    def _render_mounted_disks(self):
+        while self.disks_list_layout.count():
+            it = self.disks_list_layout.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+
+        disks = list_mounted_disks()
+        if not disks:
+            lbl = QLabel(i18n.tr("library.no_disks", "Bağlı harici veya ek disk tespit edilemedi."))
+            lbl.setProperty("role", "muted")
+            self.disks_list_layout.addWidget(lbl)
+            return
+
+        existing_files_folders = {
+            os.path.abspath(os.path.expanduser(p))
+            for p in (self.mgr.get_folders().get("files") or [])
+        }
+
+        for d in disks:
+            mp = d.get("mount_point") or d.get("mountpoint") or ""
+            if not mp:
+                continue
+            row = QFrame()
+            row.setProperty("class", "disk-row-card")
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(10, 6, 8, 6)
+            rl.setSpacing(10)
+
+            ico = QLabel()
+            ico.setFixedSize(20, 20)
+            ico.setPixmap(load_svg_icon("ui_disk.svg", "#38bdf8", 18).pixmap(18, 18))
+            rl.addWidget(ico)
+
+            info = QVBoxLayout()
+            info.setSpacing(2)
+            name_lbl = QLabel(f"{d.get('label', mp)}  ({mp})")
+            name_lbl.setProperty("role", "model-name")
+            used_s = format_size_bytes(int(d.get("used_bytes", 0)))
+            tot_s = format_size_bytes(int(d.get("total_bytes", 0)))
+            free_s = format_size_bytes(int(d.get("free_bytes", 0)))
+            meta_lbl = QLabel(
+                f"[{d.get('fs_type', 'LOCAL')}]  •  {used_s} / {tot_s}  "
+                f"({i18n.pick('Boş', 'Free')}: {free_s})"
+            )
+            meta_lbl.setProperty("role", "model-meta")
+            info.addWidget(name_lbl)
+            info.addWidget(meta_lbl)
+            rl.addLayout(info, 1)
+
+            bar = QProgressBar()
+            bar.setRange(0, 100)
+            pct = int(round(d.get("pct_used", 0.0)))
+            bar.setValue(max(0, min(100, pct)))
+            bar.setFormat(f"%{pct}")
+            bar.setFixedSize(110, 16)
+            bar.setProperty("class", "mem-bar-over" if pct >= 90 else ("mem-bar-warn" if pct >= 75 else "mem-bar-ok"))
+            rl.addWidget(bar)
+
+            norm_mp = os.path.abspath(os.path.expanduser(mp))
+            already = norm_mp in existing_files_folders
+            b_idx = QPushButton(
+                i18n.tr("library.disk_added", "İndekslendi")
+                if already
+                else i18n.tr("library.disk_index_btn", "İndeksle")
+            )
+            b_idx.setProperty("class", "mini-btn" if already else "primary-btn")
+            b_idx.setIcon(load_svg_icon("ui_check.svg" if already else "ui_plus.svg", "#3fb950" if already else "#ffffff", 12))
+            b_idx.setEnabled(not already)
+            b_idx.clicked.connect(lambda _c, target=mp: self._index_disk_mount(target))
+            rl.addWidget(b_idx)
+
+            b_open = QPushButton()
+            b_open.setProperty("class", "mini-btn")
+            b_open.setFixedWidth(30)
+            b_open.setIcon(load_svg_icon("music_folder.svg", "#60a5fa", 13))
+            b_open.setToolTip(i18n.pick("Klasörü Aç", "Open Folder"))
+            b_open.clicked.connect(lambda _c, p=mp: subprocess.Popen(["xdg-open", p], start_new_session=True) if os.path.isdir(p) else None)
+            rl.addWidget(b_open)
+
+            self.disks_list_layout.addWidget(row)
+
+    def _index_disk_mount(self, mountpoint: str):
+        if not mountpoint or not os.path.isdir(mountpoint):
+            return
+        if self.mgr.add_folder("files", mountpoint):
+            self._render_mounted_disks()
+            self._render_folders()
+            self._start_indexing(category="files")
 
     def _render_folders(self):
         while self.folders_list_layout.count():
@@ -429,20 +642,30 @@ class LibraryView(QWidget):
                 it.widget().deleteLater()
 
         q = self.search_edit.text().strip()
-        if not q:
+        if not q and not self._browse_mode:
             self._render_catalog_overview()
             return
 
-        # Kullanıcı açıkça arama kutusuna yazdığında en fazla 25 kompakt eşleşme göster
-        items = self.mgr.list_items(category=self._active_cat, query=q, limit=25)
+        sort_by = str(self.sort_combo.currentData() or "name") if hasattr(self, "sort_combo") else "name"
+        lim = 25 if q else 50
+        items = self.mgr.list_items(category=self._active_cat, query=q, limit=lim, sort_by=sort_by)
         if not items:
-            emp = QLabel(i18n.tr("library.no_results", "Aramanızla eşleşen öğe bulunamadı."))
+            emp = QLabel(
+                i18n.tr("library.no_results", "Aramanızla eşleşen öğe bulunamadı.")
+                if q
+                else i18n.tr("library.no_items_in_cat", "Bu kategoride henüz indekslenmiş dosya yok.")
+            )
             emp.setProperty("role", "muted")
             emp.setWordWrap(True)
             self.items_layout.addWidget(emp)
             return
 
-        hdr = QLabel(i18n.tr("library.search_results_hdr", "🔎 '{q}' araması için {n} sonuç gösteriliyor:", q=q, n=len(items)))
+        hdr_txt = (
+            i18n.tr("library.search_results_hdr", "🔎 '{q}' araması için {n} sonuç gösteriliyor:", q=q, n=len(items))
+            if q
+            else i18n.tr("library.browse_hdr", "📂 Bu kategoride {n} dosya listeleniyor:", n=len(items))
+        )
+        hdr = QLabel(hdr_txt)
         hdr.setProperty("role", "model-meta")
         self.items_layout.addWidget(hdr)
 
@@ -495,10 +718,12 @@ class LibraryView(QWidget):
         if cat_stats["count"] > 0:
             btn_row = QHBoxLayout()
             btn_row.setSpacing(8)
-            for btn_txt, prompt_txt in _CHAT_PROMPTS_BY_CAT.get(self._active_cat, []):
-                b = QPushButton(btn_txt)
+            for tr_lbl, en_lbl, tr_pr, en_pr in _CHAT_PROMPTS_BY_CAT.get(self._active_cat, []):
+                b = QPushButton(i18n.pick(tr_lbl, en_lbl))
                 b.setProperty("class", "primary-btn")
-                b.clicked.connect(lambda _c, pr=prompt_txt: self.ask_chat_with_item.emit(pr, {"category": self._active_cat}))
+                b.setIcon(load_svg_icon("chat.svg", "#ffffff", 13))
+                pr_txt = i18n.pick(tr_pr, en_pr)
+                b.clicked.connect(lambda _c, pr=pr_txt: self.ask_chat_with_item.emit(pr, {"category": self._active_cat}))
                 btn_row.addWidget(b)
             btn_row.addStretch()
             lay.addLayout(btn_row)
@@ -635,6 +860,18 @@ class LibraryView(QWidget):
             b_fp.setIcon(load_svg_icon("chat.svg", "#cbd5e1", 13))
             b_fp.clicked.connect(lambda _c, it=item: self.open_media_in_chat.emit({"media_type": "fonts", "file_path": it["path"]}))
             btns.addWidget(b_fp)
+        elif cat == "files":
+            b_ai = QPushButton(i18n.pick("AI ile İncele", "Inspect with AI"))
+            b_ai.setProperty("class", "primary-btn")
+            b_ai.setIcon(load_svg_icon("chat.svg", "#ffffff", 13))
+            b_ai.clicked.connect(lambda _c, it=item: self.ask_chat_with_item.emit(
+                i18n.pick(
+                    f"'{it['path']}' dosyasını incele, içeriğini veya özelliklerini özetle ve ne yapmak istediğimi sor.",
+                    f"Inspect '{it['path']}', summarize its contents or metadata, and ask how I would like to proceed.",
+                ),
+                it,
+            ))
+            btns.addWidget(b_ai)
 
         b_open = QPushButton()
         b_open.setProperty("class", "mini-btn")

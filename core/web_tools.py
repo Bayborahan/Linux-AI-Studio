@@ -28,7 +28,7 @@ LIBRARY_AND_WEB_AGENT_TOOLS = [
             "name": "search_library",
             "description": (
                 "Search the user's locally indexed Library across all drives (NTFS/Btrfs/EXT4/etc.): "
-                "ebooks, music, movies, series, office docs, images, fonts, projects, and torrents. "
+                "ebooks, music, movies, series, office docs, images, fonts, projects, torrents, and general disks/files ('files'). "
                 "Call this whenever the user asks to find, play, open, read, or summarize a local file, book, song, movie, series, font, or document."
             ),
             "parameters": {
@@ -40,7 +40,7 @@ LIBRARY_AND_WEB_AGENT_TOOLS = [
                     },
                     "category": {
                         "type": "string",
-                        "enum": ["", "ebooks", "music", "movies", "series", "office", "images", "fonts", "projects", "torrents"],
+                        "enum": ["", "ebooks", "music", "movies", "series", "office", "images", "fonts", "projects", "torrents", "files"],
                         "description": "Optional category filter (empty = search all categories).",
                     },
                     "limit": {
@@ -264,13 +264,14 @@ LIBRARY_AND_WEB_AGENT_TOOLS = [
             "name": "web_deep_research",
             "description": (
                 "Perform multi-source deep internet research: searches across Google/Brave/DuckDuckGo/SearXNG, crawls top public pages in parallel, "
-                "and returns clean cited excerpts from multiple sources so you can synthesize an in-depth report with links."
+                "AND also finds relevant YouTube videos (displayed as playable inline video cards in Chat) so you can synthesize an in-depth cited report."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "topic": {"type": "string", "description": "Research topic or question."},
-                    "max_sources": {"type": "integer", "description": "Number of sources to crawl (2 to 5, default 4)."},
+                    "max_sources": {"type": "integer", "description": "Number of article sources to crawl (2 to 5, default 4)."},
+                    "include_videos": {"type": "boolean", "description": "Also attach relevant playable YouTube videos (default true)."},
                 },
                 "required": ["topic"],
             },
@@ -314,6 +315,26 @@ LIBRARY_AND_WEB_AGENT_TOOLS = [
                     "lang": {"type": "string", "description": "Preferred transcript language ('tr' or 'en')."},
                 },
                 "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "play_youtube_video",
+            "description": (
+                "Open and play a YouTube video directly inside the Chat window using the built-in ad-free native video player "
+                "(with fullscreen mode and live subtitles). Pass either a YouTube `url` OR a search `query` to find and play the top matching video."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "YouTube video URL (youtube.com/watch?v=... or youtu.be/...)."},
+                    "query": {"type": "string", "description": "Optional search query if URL is not yet known; finds and plays the best YouTube match."},
+                    "title": {"type": "string", "description": "Optional display title for the video."},
+                    "target_lang": {"type": "string", "description": "Preferred live subtitle language ('tr' or 'en', default 'tr')."},
+                    "quality": {"type": "string", "enum": ["360p", "480p", "720p"], "description": "Video quality (default '720p')."},
+                },
             },
         },
     },
@@ -490,6 +511,9 @@ LIBRARY_AND_WEB_AGENT_TOOLS = [
     },
 ]
 
+from core.file_manager_tools import FILE_MANAGER_AGENT_TOOLS
+
+LIBRARY_AND_WEB_AGENT_TOOLS.extend(FILE_MANAGER_AGENT_TOOLS)
 LIBRARY_WEB_TOOL_NAMES = {t["function"]["name"] for t in LIBRARY_AND_WEB_AGENT_TOOLS}
 
 
@@ -774,19 +798,52 @@ def fetch_webpage(
         return {"ok": False, "url": target_url, "error": str(e)}
 
 
-def web_deep_research(topic: str, max_sources: int = 4, timeout: int = 12) -> dict:
+def web_deep_research(topic: str, max_sources: int = 4, timeout: int = 12, include_videos: bool = True) -> dict:
     """
     Çok kaynaklı derin internet araştırması:
-    Çoklu arama motoruyla arar, en iyi kamuya açık sayfaları paralel okur ve kaynakçalı özet döndürür.
+    Çoklu arama motoruyla arar, en iyi kamuya açık sayfaları paralel okur ve
+    isteğe bağlı olarak konuyla ilgili YouTube videolarını da paralel getirir.
     """
     q = (topic or "").strip()
     if not q:
-        return {"ok": False, "error": "Araştırma konusu boş.", "sources": []}
+        return {"ok": False, "error": "Araştırma konusu boş.", "sources": [], "videos": []}
     n_src = max(2, min(5, int(max_sources or 4)))
-    sr = web_search(q, max_results=n_src + 3, timeout=timeout)
+
+    def _find_yt_videos() -> list:
+        if not include_videos:
+            return []
+        from core.youtube_player import is_youtube_url, search_youtube_with_ytdlp
+        vids = []
+        seen_u = set()
+        try:
+            vr = web_search(q, max_results=6, category="videos", timeout=min(9, timeout))
+            for it in (vr.get("results") or []):
+                u = str(it.get("url") or "")
+                if is_youtube_url(u) and u not in seen_u:
+                    seen_u.add(u)
+                    vids.append(it)
+        except Exception:
+            pass
+        if len(vids) < 2:
+            try:
+                for it in search_youtube_with_ytdlp(q, max_results=4, timeout=min(9, timeout)):
+                    u = str(it.get("url") or "")
+                    if u and u not in seen_u:
+                        seen_u.add(u)
+                        vids.append(it)
+            except Exception:
+                pass
+        return vids[:4]
+
+    with ThreadPoolExecutor(max_workers=2) as pre_ex:
+        sr_fut = pre_ex.submit(web_search, q, max_results=n_src + 3, timeout=timeout)
+        vid_fut = pre_ex.submit(_find_yt_videos) if include_videos else None
+        sr = sr_fut.result()
+        videos = vid_fut.result() if vid_fut is not None else []
+
     candidates = [r for r in (sr.get("results") or []) if r.get("url")][:n_src]
-    if not candidates:
-        return {"ok": False, "topic": q, "error": "İnternet araması sonuç döndürmedi.", "sources": []}
+    if not candidates and not videos:
+        return {"ok": False, "topic": q, "error": "İnternet araması sonuç döndürmedi.", "sources": [], "videos": []}
 
     def _crawl(item):
         pg = fetch_webpage(
@@ -811,10 +868,16 @@ def web_deep_research(topic: str, max_sources: int = 4, timeout: int = 12) -> di
             "excerpt": item.get("snippet", ""),
         }
 
-    with ThreadPoolExecutor(max_workers=min(4, len(candidates))) as ex:
-        sources = list(ex.map(_crawl, candidates))
+    sources = []
+    if candidates:
+        with ThreadPoolExecutor(max_workers=min(4, len(candidates))) as ex:
+            sources = list(ex.map(_crawl, candidates))
 
-    return {"ok": True, "topic": q, "source_count": len(sources), "sources": sources}
+    out = {"ok": True, "topic": q, "source_count": len(sources), "sources": sources}
+    if videos:
+        out["videos"] = videos
+        out["video_count"] = len(videos)
+    return out
 
 
 def fetch_rss_news(topic_or_url: str, lang: str = "tr", limit: int = 10, timeout: int = 12) -> dict:
@@ -939,7 +1002,9 @@ def fetch_youtube_transcript(url: str, lang: str = "tr", max_chars: int = 24000)
     ok_u, err_u = _is_safe_public_url(u)
     if not ok_u:
         return {"ok": False, "error": err_u}
-    if not shutil.which("yt-dlp"):
+    from core.youtube_player import find_yt_dlp_binary
+    ytdlp_bin = shutil.which("yt-dlp") or find_yt_dlp_binary()
+    if not ytdlp_bin:
         return {"ok": False, "error": "yt-dlp sistemde bulunamadı. Kurmak için: sudo apt install yt-dlp veya pip install yt-dlp"}
 
     tlang = (lang or "tr").strip().lower()
@@ -948,7 +1013,7 @@ def fetch_youtube_transcript(url: str, lang: str = "tr", max_chars: int = 24000)
         with tempfile.TemporaryDirectory(prefix="las_yt_") as td:
             out_tpl = os.path.join(td, "vid.%(ext)s")
             cmd = [
-                "yt-dlp",
+                ytdlp_bin,
                 "--skip-download",
                 "--write-subs",
                 "--write-auto-subs",

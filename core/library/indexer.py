@@ -37,42 +37,42 @@ LIBRARY_CATEGORIES = [
         "icon": "📖",
         "tr": "E-Kitaplar",
         "en": "E-Books",
-        "exts": (".epub", ".pdf", ".fb2", ".txt", ".md", ".rtf", ".cbz"),
+        "exts": (".epub", ".pdf", ".fb2", ".txt", ".md", ".rtf", ".cbz", ".cbr", ".mobi", ".azw", ".azw3", ".djvu", ".chm"),
     },
     {
         "key": "music",
         "icon": "🎵",
         "tr": "Müzik",
         "en": "Music",
-        "exts": (".mp3", ".flac", ".ogg", ".opus", ".wav", ".m4a", ".aac", ".wma"),
+        "exts": (".mp3", ".flac", ".ogg", ".opus", ".wav", ".m4a", ".m4b", ".aac", ".wma", ".aiff", ".aif", ".alac", ".ape", ".wv", ".mid", ".midi", ".dsf"),
     },
     {
         "key": "movies",
         "icon": "🎬",
         "tr": "Filmler",
         "en": "Movies",
-        "exts": (".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts"),
+        "exts": (".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts", ".m2ts", ".mts", ".wmv", ".flv", ".mpg", ".mpeg", ".vob", ".3gp", ".ogv", ".rmvb", ".divx", ".iso"),
     },
     {
         "key": "series",
         "icon": "📺",
         "tr": "Diziler",
         "en": "TV Series",
-        "exts": (".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts"),
+        "exts": (".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts", ".m2ts", ".mts", ".wmv", ".flv", ".mpg", ".mpeg", ".vob", ".3gp", ".ogv", ".rmvb", ".divx"),
     },
     {
         "key": "office",
         "icon": "📊",
         "tr": "Ofis",
         "en": "Office",
-        "exts": (".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".csv", ".tsv", ".pdf"),
+        "exts": (".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt", ".odt", ".ods", ".odp", ".csv", ".tsv", ".pdf", ".rtf", ".txt", ".json", ".xml", ".yaml", ".yml"),
     },
     {
         "key": "images",
         "icon": "🖼",
         "tr": "Resimler",
         "en": "Images",
-        "exts": (".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".bmp", ".svg", ".tiff"),
+        "exts": (".png", ".jpg", ".jpeg", ".jfif", ".webp", ".avif", ".gif", ".bmp", ".svg", ".tiff", ".tif", ".heic", ".heif", ".ico", ".psd", ".raw", ".cr2", ".nef", ".arw", ".dng", ".tga"),
     },
     {
         "key": "fonts",
@@ -95,15 +95,110 @@ LIBRARY_CATEGORIES = [
         "en": "Torrents",
         "exts": (".torrent",),
     },
+    {
+        "key": "files",
+        "icon": "💾",
+        "tr": "Diskler & Dosyalar",
+        "en": "Disks & Files",
+        "exts": ("*",),  # Uzantı sınırı olmadan tüm dosyalar
+    },
 ]
 
 CATEGORY_BY_KEY = {c["key"]: c for c in LIBRARY_CATEGORIES}
 
-_SKIP_DIR_NAMES = {
-    ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv",
-    ".cache", ".tox", "target", "build", "dist", ".Trash-1000", "$RECYCLE.BIN",
-    "System Volume Information",
+_GLOBAL_SKIP_DIR_NAMES = {
+    ".git", ".hg", ".svn", ".Trash-1000", "$RECYCLE.BIN",
+    "System Volume Information", "lost+found", ".Spotlight-V100", ".fseventsd",
 }
+
+_PROJECT_SKIP_DIR_NAMES = _GLOBAL_SKIP_DIR_NAMES | {
+    "node_modules", "__pycache__", ".venv", "venv", ".cache", ".tox", "target", "build", "dist",
+}
+
+_SKIP_DIR_NAMES = _PROJECT_SKIP_DIR_NAMES
+
+_TEXT_EXCERPT_EXTS = {
+    ".txt", ".md", ".py", ".sh", ".bash", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg",
+    ".conf", ".log", ".srt", ".vtt", ".csv", ".tsv", ".xml", ".html", ".css", ".js", ".ts",
+    ".c", ".cpp", ".h", ".hpp", ".rs", ".go", ".java", ".sql",
+}
+
+
+def list_mounted_disks() -> list:
+    """Linux /proc/mounts üzerinden gerçek yerel ve harici disk bağlama noktalarını doluluk bilgisiyle döndürür."""
+    virtual_fs = {
+        "proc", "sysfs", "tmpfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "pstore",
+        "efivarfs", "securityfs", "debugfs", "tracefs", "configfs", "fusectl", "mqueue",
+        "hugetlbfs", "autofs", "ramfs", "squashfs", "overlay", "nsfs", "binfmt_misc",
+        "rpc_pipefs", "fuse.portal", "fuse.gvfsd-fuse", "portal",
+    }
+    skip_prefixes = ("/proc", "/sys", "/dev", "/run/user", "/snap", "/var/lib/docker", "/boot")
+    seen_mps = set()
+    disks = []
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                dev, raw_mp, fstype = parts[0], parts[1], parts[2]
+                mp = raw_mp.replace("\\040", " ")
+                if fstype.lower() in virtual_fs:
+                    continue
+                if any(mp == sp or mp.startswith(sp + "/") for sp in skip_prefixes):
+                    continue
+                if mp in seen_mps or not os.path.isdir(mp):
+                    continue
+                # Yalnızca gerçek disk veya ağ paylaşımlarını göster
+                if not (dev.startswith("/dev/") or ":" in dev or dev.startswith("//") or mp.startswith(("/mnt/", "/media/", "/run/media/"))):
+                    continue
+                seen_mps.add(mp)
+                try:
+                    du = os.statvfs(mp)
+                    total = int(du.f_blocks * du.f_frsize)
+                    free = int(du.f_bavail * du.f_frsize)
+                    used = max(0, total - int(du.f_bfree * du.f_frsize))
+                    if total <= 0:
+                        continue
+                    pct = round((used / float(total)) * 100.0, 1)
+                except OSError:
+                    continue
+                label = os.path.basename(mp.rstrip("/")) or ("Kök (/)" if mp == "/" else mp)
+                disks.append({
+                    "mount_point": mp,
+                    "label": label,
+                    "device": dev,
+                    "fs_type": fstype.upper(),
+                    "total_bytes": total,
+                    "used_bytes": used,
+                    "free_bytes": free,
+                    "pct_used": pct,
+                })
+    except Exception:
+        pass
+    # Kullanıcı ev dizinini de hızlı erişim seçeneği olarak ekle (ayrı disk değilse)
+    home = os.path.abspath(os.path.expanduser("~"))
+    if home not in seen_mps and os.path.isdir(home):
+        try:
+            du = os.statvfs(home)
+            total = int(du.f_blocks * du.f_frsize)
+            free = int(du.f_bavail * du.f_frsize)
+            used = max(0, total - int(du.f_bfree * du.f_frsize))
+            disks.insert(0, {
+                "mount_point": home,
+                "label": os.path.basename(home) or "Home",
+                "device": "home",
+                "fs_type": detect_mount_filesystem(home),
+                "total_bytes": total,
+                "used_bytes": used,
+                "free_bytes": free,
+                "pct_used": round((used / float(total)) * 100.0, 1) if total > 0 else 0.0,
+            })
+        except OSError:
+            pass
+    # /mnt ve /media disklerini öne al, kök (/) en sona gelsin
+    disks.sort(key=lambda d: (1 if d["mount_point"] == "/" else 0, d["mount_point"]))
+    return disks
 
 
 def detect_mount_filesystem(path_str: str) -> str:
@@ -159,7 +254,7 @@ class LibraryManager:
                 CREATE TABLE IF NOT EXISTS library_items (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     category TEXT NOT NULL,
-                    path TEXT NOT NULL UNIQUE,
+                    path TEXT NOT NULL,
                     root_dir TEXT NOT NULL,
                     name TEXT NOT NULL,
                     title TEXT NOT NULL,
@@ -177,10 +272,59 @@ class LibraryManager:
                     height INTEGER DEFAULT 0,
                     meta_json TEXT DEFAULT '{}',
                     excerpt TEXT DEFAULT '',
-                    indexed_at INTEGER DEFAULT 0
+                    indexed_at INTEGER DEFAULT 0,
+                    UNIQUE(category, path)
                 )
             """)
+            # Eski şemadan (path TEXT NOT NULL UNIQUE) çoklu kategori destekli UNIQUE(category, path) şemasına güvenli geçiş
+            tbl_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='library_items'"
+            ).fetchone()
+            tbl_sql = str(tbl_row["sql"] if tbl_row else "")
+            if "UNIQUE(category, path)" not in tbl_sql and "path TEXT NOT NULL UNIQUE" in tbl_sql:
+                conn.execute("DROP TABLE IF EXISTS library_items_mig")
+                conn.execute("""
+                    CREATE TABLE library_items_mig (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        category TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        root_dir TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        ext TEXT DEFAULT '',
+                        size_bytes INTEGER DEFAULT 0,
+                        mtime INTEGER DEFAULT 0,
+                        author TEXT DEFAULT '',
+                        album TEXT DEFAULT '',
+                        series_name TEXT DEFAULT '',
+                        season INTEGER DEFAULT 0,
+                        episode INTEGER DEFAULT 0,
+                        year TEXT DEFAULT '',
+                        duration_sec REAL DEFAULT 0.0,
+                        width INTEGER DEFAULT 0,
+                        height INTEGER DEFAULT 0,
+                        meta_json TEXT DEFAULT '{}',
+                        excerpt TEXT DEFAULT '',
+                        indexed_at INTEGER DEFAULT 0,
+                        UNIQUE(category, path)
+                    )
+                """)
+                conn.execute("""
+                    INSERT OR IGNORE INTO library_items_mig (
+                        id, category, path, root_dir, name, title, ext, size_bytes, mtime,
+                        author, album, series_name, season, episode, year,
+                        duration_sec, width, height, meta_json, excerpt, indexed_at
+                    )
+                    SELECT
+                        id, category, path, root_dir, name, title, ext, size_bytes, mtime,
+                        author, album, series_name, season, episode, year,
+                        duration_sec, width, height, meta_json, excerpt, indexed_at
+                    FROM library_items
+                """)
+                conn.execute("DROP TABLE library_items")
+                conn.execute("ALTER TABLE library_items_mig RENAME TO library_items")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_lib_cat ON library_items(category)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_lib_path ON library_items(path)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_lib_root ON library_items(root_dir)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_lib_series ON library_items(series_name, season, episode)")
             conn.execute("""
@@ -300,8 +444,8 @@ class LibraryManager:
                         :author, :album, :series_name, :season, :episode, :year,
                         :duration_sec, :width, :height, :meta_json, :excerpt, :indexed_at
                     )
-                    ON CONFLICT(path) DO UPDATE SET
-                        category=excluded.category, root_dir=excluded.root_dir,
+                    ON CONFLICT(category, path) DO UPDATE SET
+                        root_dir=excluded.root_dir,
                         name=excluded.name, title=excluded.title, ext=excluded.ext,
                         size_bytes=excluded.size_bytes, mtime=excluded.mtime,
                         author=excluded.author, album=excluded.album,
@@ -327,11 +471,14 @@ class LibraryManager:
         for root in roots:
             if _wait_if_paused():
                 break
+            visited_realpaths = set()
             visited_inodes = set()
+            allow_all_exts = ("*" in exts)
+            skip_dirs = _PROJECT_SKIP_DIR_NAMES if category in ("projects", "files") else _GLOBAL_SKIP_DIR_NAMES
 
             if category == "projects":
-                # Proje klasörlerini tespit et (kökün kendisi veya 2 derinliğe kadar alt klasörler)
-                proj_dirs = self._discover_projects(root, max_depth=3)
+                # Proje klasörlerini tespit et (kökün kendisi veya 5 derinliğe kadar alt klasörler)
+                proj_dirs = self._discover_projects(root, max_depth=5)
                 for pd in proj_dirs:
                     if _wait_if_paused():
                         break
@@ -382,17 +529,23 @@ class LibraryManager:
                 if _wait_if_paused():
                     break
                 try:
-                    st_d = os.stat(cur_root)
-                    ino = (st_d.st_dev, st_d.st_ino)
-                    if ino in visited_inodes:
+                    real_d = os.path.realpath(cur_root)
+                    if real_d in visited_realpaths:
                         dirnames[:] = []
                         continue
-                    visited_inodes.add(ino)
+                    visited_realpaths.add(real_d)
+                    st_d = os.stat(cur_root)
+                    if st_d.st_ino and st_d.st_ino > 0:
+                        ino = (st_d.st_dev, st_d.st_ino)
+                        if ino in visited_inodes:
+                            dirnames[:] = []
+                            continue
+                        visited_inodes.add(ino)
                 except OSError:
                     dirnames[:] = []
                     continue
 
-                dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in _SKIP_DIR_NAMES]
+                dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in skip_dirs]
 
                 for fname in filenames:
                     if _wait_if_paused():
@@ -400,7 +553,7 @@ class LibraryManager:
                     if fname.startswith("."):
                         continue
                     ext = os.path.splitext(fname)[1].lower()
-                    if ext not in exts:
+                    if not allow_all_exts and ext not in exts:
                         continue
                     ap = os.path.abspath(os.path.join(cur_root, fname))
                     try:
@@ -409,7 +562,7 @@ class LibraryManager:
                         mtime = int(st.st_mtime)
                     except OSError:
                         continue
-                    if fsize <= 0:
+                    if fsize <= 0 and not allow_all_exts:
                         continue
 
                     seen_paths.add(ap)
@@ -601,6 +754,20 @@ class LibraryManager:
             row["excerpt"] = f"{tm['name']} {sample_files}"[:1000]
             row["meta_json"] = json.dumps(tm, ensure_ascii=False)
 
+        elif category == "files":
+            row["title"] = fname
+            row["author"] = os.path.basename(os.path.dirname(ap))
+            excerpt_parts = [rel_dir_tokens, fname, row["ext"]]
+            if ext in _TEXT_EXCERPT_EXTS and 0 < fsize <= 256 * 1024:
+                try:
+                    snippet = Path(ap).read_text(encoding="utf-8", errors="ignore")[:700]
+                    if snippet.strip():
+                        excerpt_parts.append(snippet.strip())
+                except Exception:
+                    pass
+            row["excerpt"] = " ".join(p for p in excerpt_parts if p)[:1200]
+            row["meta_json"] = json.dumps({"parent_dir": os.path.dirname(ap)}, ensure_ascii=False)
+
         return row
 
     def index_all(self, progress_cb=None, cancel_check=None, pause_check=None) -> dict:
@@ -645,20 +812,32 @@ class LibraryManager:
             ).fetchone()
             return {"count": int(row["cnt"] or 0), "size_bytes": int(row["sz"] or 0)}
 
-    def list_items(self, category: str = "", query: str = "", limit: int = 80, offset: int = 0) -> list:
+    def list_items(self, category: str = "", query: str = "", limit: int = 80, offset: int = 0, sort_by: str = "default") -> list:
         q = (query or "").strip()
         if q:
             return self.search(q, category=category, limit=limit)
         with self._lock, self._connect() as conn:
+            if sort_by == "size_desc":
+                order = "size_bytes DESC, title COLLATE NOCASE ASC"
+            elif sort_by == "mtime_desc":
+                order = "mtime DESC, title COLLATE NOCASE ASC"
+            elif sort_by == "name":
+                order = "title COLLATE NOCASE ASC"
+            elif category == "series":
+                order = "series_name ASC, season ASC, episode ASC, title ASC"
+            else:
+                order = "title COLLATE NOCASE ASC"
+
             if category and category in CATEGORY_BY_KEY:
-                order = "series_name ASC, season ASC, episode ASC, title ASC" if category == "series" else "title COLLATE NOCASE ASC"
                 rows = conn.execute(
                     f"SELECT * FROM library_items WHERE category = ? ORDER BY {order} LIMIT ? OFFSET ?",
                     (category, int(limit), int(offset)),
                 ).fetchall()
             else:
+                if sort_by == "default":
+                    order = "indexed_at DESC, title COLLATE NOCASE ASC"
                 rows = conn.execute(
-                    "SELECT * FROM library_items ORDER BY indexed_at DESC, title COLLATE NOCASE ASC LIMIT ? OFFSET ?",
+                    f"SELECT * FROM library_items ORDER BY {order} LIMIT ? OFFSET ?",
                     (int(limit), int(offset)),
                 ).fetchall()
         return [self._row_to_dict(r) for r in rows]

@@ -1584,4 +1584,157 @@ QLabel[class="badge-warn"] {{
     font-size: {max(fs_ui - 2, 10)}px;
     font-weight: 700;
 }}
+
+/* ---- KALICI ALT MİNİ MÜZİK ÇALAR & SOHBET İÇİ ÇALMA LİSTESİ ---- */
+#PersistentMiniPlayerBar {{
+    background-color: {bg_surface};
+    border: none;
+    border-top: 1px solid {border};
+    padding: 0px;
+    margin: 0px;
+}}
+
+#MiniPlayerQueuePanel {{
+    background-color: {bg_sidebar};
+    border: none;
+    border-bottom: 1px solid {border};
+    padding: 0px;
+    margin: 0px;
+}}
+
+#MiniPlayerQueueList {{
+    background-color: {bg_input};
+    border: 1px solid {border};
+    border-radius: 8px;
+    padding: 3px;
+}}
+
+#MiniPlayerQueueList::item {{
+    padding: 5px 8px;
+    border-radius: 5px;
+}}
+
+#MiniPlayerQueueList::item:selected {{
+    background-color: {accent};
+    color: #ffffff;
+}}
+
+#MiniPlayerArtBadge {{
+    background-color: {bg_hover};
+    border: 1px solid {border};
+    border-radius: 8px;
+}}
+
+QLabel[role="mini-player-title"] {{
+    font-size: {fs_ui}px;
+    font-weight: 700;
+    color: {text};
+}}
+
+QLabel[role="mini-player-sub"] {{
+    font-size: {max(fs_ui - 2, 10)}px;
+    color: {text_muted};
+}}
+
+QLabel[role="mini-player-time"] {{
+    font-family: monospace;
+    font-size: {max(fs_ui - 2, 10)}px;
+    color: {text_muted};
+}}
+
+QPushButton[class="mini-player-play-btn"] {{
+    background-color: {accent};
+    color: #ffffff;
+    border: none;
+    border-radius: 14px;
+    padding: 0px;
+}}
+
+QPushButton[class="mini-player-play-btn"]:hover {{
+    background-color: {accent_hover};
+}}
+
+QPushButton[class="mini-player-icon-btn"] {{
+    background-color: transparent;
+    color: {text_muted};
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 0px;
+    font-size: {max(fs_ui - 3, 9)}px;
+    font-weight: 700;
+}}
+
+QPushButton[class="mini-player-icon-btn"]:hover {{
+    background-color: {bg_hover};
+    color: {text};
+}}
+
+QPushButton[class="mini-player-icon-btn"]:checked {{
+    background-color: {bg_hover};
+    border-color: {accent};
+    color: {accent};
+}}
+
+QPushButton[class="track-row-btn"] {{
+    background-color: transparent;
+    color: {text};
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 5px 10px;
+    text-align: left;
+    font-size: {max(fs_ui - 1, 11)}px;
+}}
+
+QPushButton[class="track-row-btn"]:hover {{
+    background-color: {bg_hover};
+    border-color: {border};
+}}
+
+QPushButton[class="track-row-btn-active"] {{
+    background-color: {bg_hover};
+    color: {accent};
+    border: 1px solid {accent};
+    border-radius: 6px;
+    padding: 5px 10px;
+    text-align: left;
+    font-size: {max(fs_ui - 1, 11)}px;
+    font-weight: 700;
+}}
+
+/* ---- ONAYLI AI DOSYA İŞLEM KARTI & BAĞLI DİSK SATIRLARI ---- */
+QFrame[class="file-action-card"] {{
+    background-color: {bg_surface};
+    border: 1px solid {border};
+    border-left: 3px solid #f59e0b;
+    border-radius: 10px;
+    margin: 4px 0px;
+}}
+
+QFrame[class="file-action-card-danger"] {{
+    background-color: {bg_surface};
+    border: 1px solid #f85149;
+    border-left: 4px solid #f85149;
+    border-radius: 10px;
+    margin: 4px 0px;
+}}
+
+QPushButton[class="danger-btn"] {{
+    background-color: #cf3c36;
+    color: #ffffff;
+    border: 1px solid #f85149;
+    border-radius: 7px;
+    padding: 6px 14px;
+    font-size: {fs_ui}px;
+    font-weight: 700;
+}}
+
+QPushButton[class="danger-btn"]:hover {{
+    background-color: #e04a44;
+}}
+
+QFrame[class="disk-row-card"] {{
+    background-color: {bg_input};
+    border: 1px solid {border};
+    border-radius: 8px;
+}}
 """

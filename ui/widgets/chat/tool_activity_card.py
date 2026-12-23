@@ -17,6 +17,8 @@ def _tool_meta(fn_name: str, args: dict) -> tuple[str, str]:
         or args.get("url")
         or args.get("video_path")
         or args.get("file_path")
+        or args.get("path")
+        or args.get("root_dir")
         or args.get("topic_or_url")
         or args.get("title")
         or args.get("focus")
@@ -32,11 +34,16 @@ def _tool_meta(fn_name: str, args: dict) -> tuple[str, str]:
         "play_library_media": ("🎬", i18n.pick("Medya oynatıcı hazırlanıyor", "Opening media player")),
         "prepare_subtitle": ("💬", i18n.pick("Altyazı hazırlanıyor / çevriliyor", "Preparing / translating subtitles")),
         "library_insights": ("📊", i18n.pick("Kütüphane analizi", "Analyzing library")),
+        "list_directory": ("📂", i18n.pick("Klasör içeriği listeleniyor", "Listing directory")),
+        "find_files": ("🔎", i18n.pick("Disklerde dosya aranıyor", "Finding files on disk")),
+        "read_file_text": ("📄", i18n.pick("Dosya içeriği okunuyor", "Reading file content")),
+        "disk_usage_report": ("💾", i18n.pick("Disk kullanımı analiz ediliyor", "Analyzing disk usage")),
         "web_search": ("🌐", i18n.pick("İnternette aranıyor", "Searching the web")),
         "fetch_webpage": ("🔗", i18n.pick("Web sayfası okunuyor", "Reading webpage")),
         "web_deep_research": ("🔬", i18n.pick("Derin web araştırması", "Deep web research")),
         "fetch_rss_news": ("📰", i18n.pick("Güncel haberler çekiliyor", "Fetching RSS news")),
         "fetch_youtube_transcript": ("📺", i18n.pick("YouTube altyazısı alınıyor", "Fetching YouTube transcript")),
+        "play_youtube_video": ("▶", i18n.pick("YouTube videosu hazırlanıyor", "Opening YouTube video")),
         "web_download_file": ("⬇", i18n.pick("Dosya indiriliyor", "Downloading file")),
         "get_weather_and_rates": ("🌤️", i18n.pick("Hava / kur bilgisi alınıyor", "Fetching weather / rates")),
         "save_user_memory": ("🧠", i18n.pick("Hafızaya kaydediliyor", "Saving to memory")),

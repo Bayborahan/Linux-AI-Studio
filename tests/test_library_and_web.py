@@ -523,7 +523,7 @@ class TestLibraryWidgetsSmoke(unittest.TestCase):
             mgr = LibraryManager(db_path=root / "ui_lib.db", config=_MemConfig())
             view = LibraryView(library_manager=mgr)
             view.retranslate_ui()
-            self.assertEqual(len(view._cat_btns), 9)
+            self.assertEqual(len(view._cat_btns), 10)
 
             bar = PersistentMiniPlayerBar()
             self.assertFalse(bar.isVisible())

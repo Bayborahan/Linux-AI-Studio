@@ -4,6 +4,7 @@ from core.library.indexer import (
     LibraryManager,
     LibraryIndexWorker,
     detect_mount_filesystem,
+    list_mounted_disks,
 )
 from core.library.parsers import (
     extract_ebook_text,

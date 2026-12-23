@@ -35,6 +35,10 @@ from core.web_tools import (
     LIBRARY_WEB_TOOL_NAMES,
     parse_fallback_lib_web_requests,
 )
+from core.file_manager_tools import (
+    FILE_ALL_TOOL_NAMES,
+    FILE_MUTATING_TOOL_NAMES,
+)
 from ui.widgets.music.icons import load_svg_icon
 from ui.widgets.artifact_drawer import LiveArtifactDrawer
 from ui.widgets.chat_artifacts import (
@@ -99,16 +103,18 @@ WORKSPACE_CAP_HINT = (
     "`generate_image`, `generate_music` veya `generate_video` aracını zengin İngilizce prompt, uygun boyut/süre/stil ve en iyi model seçimiyle çağır "
     "(araç çağrısı yoksa [GEN_PHOTO]{\"prompt\":\"...\"}[/GEN_PHOTO], [GEN_MUSIC]{\"prompt\":\"...\"}[/GEN_MUSIC] veya [GEN_VIDEO]{\"prompt\":\"...\"}[/GEN_VIDEO] yaz). "
     "Üretilen medya hem ilgili Studio'ya hem sohbet içine önizleme kartı olarak düşer ve çok adımlı zincirleyebilirsin (ör. görsel üret → init_image ile videoya çevir). "
-    "(5) Kullanıcının indekslenmiş yerel Kütüphanesi (E-Kitap, Müzik, Film, Dizi, Ofis, Resim, Font, Proje, Torrent) için `search_library`, `read_library_item`, `play_library_media`, `prepare_subtitle` ve `library_insights` araçlarına sahipsin: "
+    "(5) Kullanıcının indekslenmiş yerel Kütüphanesi (E-Kitap, Müzik, Film, Dizi, Ofis, Resim, Font, Proje, Torrent ve Diskler & Dosyalar ['files']) için `search_library`, `read_library_item`, `play_library_media`, `prepare_subtitle` ve `library_insights` araçlarına sahipsin: "
     "şarkı çalma / AI DJ listesi, altyazılı film/dizi açma, altyazı çevirme, e-kitap/ofis belgesi özetleme, font önizleme ve çift dosya raporlamasını doğrudan yapabilirsin. "
     "(6) Gelişmiş Çok-Motorlu Canlı İnternet hakimiyetin var: `web_search` (Google + Brave + DuckDuckGo + SearXNG + Wikipedia paralel konsensüs araması + üst sayfaların otomatik metin özeti ve indirme bağlantıları; `category` ile 'subtitles' [turkcealtyazi/OpenSubtitles/SubDL/Subsource], 'forums' [Reddit/HN/StackOverflow/Linux/TR forum], 'images' [Openverse/Wikimedia], 'videos' [YouTube/SearXNG], 'books' [Open Library/Gutenberg/Archive.org/arXiv] ve 'torrents' [Archive.org/AcademicTorrents/FOSS/SearXNG files] aramaları), "
     "`fetch_webpage` (temiz makale metni VE sayfadaki tıklanabilir/indirilebilir `links` listesi — Google News linklerini okurken `title_hint` ve `source_domain` vererek gerçek yayıncıyı otomatik çöz), `web_deep_research` (çoklu kaynak paralel derin araştırma), "
-    "`fetch_rss_news` (Webtekno/Technopat/ShiftDelete/BBC/Phoronix/ArsTechnica/HackerNews/arXiv/Google News/RSS), `fetch_youtube_transcript` (YouTube zaman damgalı döküm), `get_weather_and_rates` (hava, döviz, kripto, GitHub) ve `web_download_file` (güvenli dosya/altyazı indirme; `target_video_path` veya `save_dir` ile doğrudan film klasörüne indirip .zip içindeki .srt dosyalarını otomatik çıkarabilir). "
+    "`fetch_rss_news` (Webtekno/Technopat/ShiftDelete/BBC/Phoronix/ArsTechnica/HackerNews/arXiv/Google News/RSS), `fetch_youtube_transcript` (YouTube zaman damgalı döküm), `play_youtube_video` (YouTube videosunu sohbet içinde reklamsız ve canlı altyazılı oynatma), `get_weather_and_rates` (hava, döviz, kripto, GitHub) ve `web_download_file` (güvenli dosya/altyazı indirme; `target_video_path` veya `save_dir` ile doğrudan film klasörüne indirip .zip içindeki .srt dosyalarını otomatik çıkarabilir). "
     "(7) Süper güç araçların: `save_user_memory` / `recall_user_memory` (sohbetler arası kalıcı yerel kullanıcı hafızası), "
     "`run_python_data_lab` (izole Python/matplotlib ile gerçek hesaplama + sohbet içi grafik çizimi), "
     "`run_system_doctor` (sıcaklık, RAM, disk, süreç, journalctl tek tıkla Linux sistem teşhisi), "
     "`transcribe_media` (video/podcast/YouTube [MM:SS] zaman damgalı döküm) ve "
-    "`open_live_artifact` (yan panelde canlı HTML/JS/SVG mini uygulama / hesaplayıcı / oyun açma)."
+    "`open_live_artifact` (yan panelde canlı HTML/JS/SVG mini uygulama / hesaplayıcı / oyun açma). "
+    "(8) Güvenli AI Dosya & Disk Yöneticisi yeteneklerin var: salt-okunur `list_directory`, `find_files`, `read_file_text` ve `disk_usage_report` ile tüm bağlı diskleri ve dosyaları doğrudan inceleyebilirsin. "
+    "Dosya oluşturma/düzenleme (`edit_or_create_file`), taşıma/yeniden adlandırma (`move_or_rename_files`), silme (`delete_files`, varsayılan Çöp Kutusu) ve klasör açma (`create_directory`) çağrıları diske dokunmadan önce kullanıcıya sohbet içinde onay kartı ve diff önizlemesi gösterir — bu yüzden değişiklik gerektiğinde çekinmeden bu araçları kullan."
 )
 
 AGENT_SHELL_RULE = (
@@ -1309,6 +1315,7 @@ class ChatView(
             "forum", "reddit", "stackoverflow", "searx", "duckduckgo", "google", "brave", "magnet", "torrent",
             "kitap", "book", "makale", "arxiv", "gutenberg", "archive", "kaynak", "detay", "içerik",
             "teknoloji", "webtekno", "technopat", "bbc", "phoronix", "altyazı", "subtitle", "srt", "çevir",
+            "video", "izle", "watch",
         )
         super_kw = (
             "hatırla", "hafıza", "unutma", "benim hakkımda", "python", "grafik", "hesapla", "analiz",
@@ -1316,26 +1323,40 @@ class ChatView(
             "ses", "transkript", "döküm", "uygulama", "oyun", "hesap makinesi", "html", "artifact",
             "memory", "chart", "plot", "doctor", "transcribe", "app", "widget", "hesap", "istatistik",
         )
+        file_kw = (
+            "dosya", "klasör", "dizin", "disk", "sürücü", "alan", "yer kaplayan", "boyut", "sil",
+            "çöp", "taşı", "yeniden adlandır", "adını değiştir", "değiştir", "düzenle", "oluştur",
+            "yaz", "oku", "listele", "temizle", "indirilenler", "downloads", "/mnt/", "/home/", "~/",
+            "file", "folder", "directory", "drive", "storage", "delete", "trash", "remove", "move",
+            "rename", "edit", "modify", "write", "read", "list", "cleanup", "organize", "srt", "txt",
+        )
 
         lib_names = {"search_library", "read_library_item", "play_library_media", "prepare_subtitle", "library_insights"}
-        web_names = {"web_search", "fetch_webpage", "web_deep_research", "fetch_rss_news", "fetch_youtube_transcript", "web_download_file", "get_weather_and_rates"}
+        web_names = {"web_search", "fetch_webpage", "web_deep_research", "fetch_rss_news", "fetch_youtube_transcript", "play_youtube_video", "web_download_file", "get_weather_and_rates"}
         super_names = {"save_user_memory", "recall_user_memory", "run_python_data_lab", "run_system_doctor", "transcribe_media", "open_live_artifact"}
+        file_names = set(FILE_ALL_TOOL_NAMES)
 
         want_studio = has_user_img or any(k in low for k in studio_kw)
         want_lib = any(k in low for k in lib_kw)
         want_web = any(k in low for k in web_kw)
         want_super = any(k in low for k in super_kw)
+        want_file = any(k in low for k in file_kw)
 
         if want_studio:
             selected.extend(STUDIO_AGENT_TOOLS)
-        if want_lib or want_web or want_super:
+        if want_lib or want_web or want_super or want_file:
             for t in LIBRARY_AND_WEB_AGENT_TOOLS:
                 tn = (t.get("function") or {}).get("name", "")
-                if (want_lib and tn in lib_names) or (want_web and tn in web_names) or (want_super and tn in super_names):
+                if (
+                    (want_lib and tn in lib_names)
+                    or (want_web and tn in web_names)
+                    or (want_super and tn in super_names)
+                    or (want_file and tn in file_names)
+                ):
                     selected.append(t)
         elif len(low) > 64:
             # Uzun ama belirgin anahtar kelimesiz sorgularda yalnızca hafif çekirdek araçları ekle
-            core_names = {"web_search", "search_library", "run_python_data_lab", "save_user_memory"}
+            core_names = {"web_search", "search_library", "find_files", "list_directory", "run_python_data_lab", "save_user_memory"}
             for t in LIBRARY_AND_WEB_AGENT_TOOLS:
                 if (t.get("function") or {}).get("name", "") in core_names:
                     selected.append(t)
@@ -1466,11 +1487,12 @@ class ChatView(
             self._active_turn = None
             return
 
-        # 1) Native tool_calls içindeki Terminal, Kütüphane/Web ve Stüdyo araç çağrılarını ayıkla
+        # 1) Native tool_calls içindeki Terminal, Kütüphane/Web, Onaylı Dosya ve Stüdyo araç çağrılarını ayıkla
         native_batch = []
         studio_list_calls = []
         studio_gen_calls = []
         lib_web_calls = []
+        file_mut_calls = []
         tool_to_cat = {"generate_image": "photo", "generate_music": "music", "generate_video": "video"}
         for tc in (tool_calls or []):
             fn_name = ((tc.get("function") or {}).get("name") or "").strip()
@@ -1479,6 +1501,8 @@ class ChatView(
                 studio_list_calls.append((tc_id, self._parse_tool_args(tc)))
             elif fn_name in tool_to_cat:
                 studio_gen_calls.append((tc_id, fn_name, tool_to_cat[fn_name], self._parse_tool_args(tc), True))
+            elif fn_name in FILE_MUTATING_TOOL_NAMES:
+                file_mut_calls.append((tc_id, fn_name, self._parse_tool_args(tc), True))
             elif fn_name in LIBRARY_WEB_TOOL_NAMES or (self.mcp_mgr and self.mcp_mgr.is_mcp_tool(fn_name)):
                 lib_web_calls.append((tc_id, fn_name, self._parse_tool_args(tc), True))
             else:
@@ -1486,7 +1510,7 @@ class ChatView(
                 if cmd:
                     native_batch.append((tc_id, cmd, True))
 
-        has_any_tool = bool(native_batch or studio_list_calls or studio_gen_calls or lib_web_calls)
+        has_any_tool = bool(native_batch or studio_list_calls or studio_gen_calls or lib_web_calls or file_mut_calls)
 
         if self._active_turn:
             if err:
@@ -1496,10 +1520,16 @@ class ChatView(
             else:
                 if not answer_text and native_batch:
                     self._active_turn.mark_tool_invoked(native_batch[0][1])
+                elif not answer_text and file_mut_calls and not lib_web_calls:
+                    self._active_turn.set_answer_text(
+                        i18n.pick("📝 Dosya işlemi için onayınız bekleniyor...", "📝 Awaiting your confirmation for file action...")
+                    )
                 elif not answer_text and lib_web_calls:
                     first_fn = lib_web_calls[0][1]
                     if first_fn in ("web_search", "fetch_webpage"):
                         self._active_turn.set_answer_text(i18n.pick("🌐 İnternette araştırma yapılıyor...", "🌐 Searching the web..."))
+                    elif first_fn in ("list_directory", "find_files", "read_file_text", "disk_usage_report"):
+                        self._active_turn.set_answer_text(i18n.pick("💾 Diskler ve dosyalar inceleniyor...", "💾 Inspecting disks and files..."))
                     elif first_fn.startswith("mcp__"):
                         self._active_turn.set_answer_text(i18n.pick("🔌 Harici MCP aracı çalıştırılıyor...", "🔌 Running external MCP tool..."))
                     else:
@@ -1537,10 +1567,17 @@ class ChatView(
                 self.loop_badge.setVisible(False)
                 return
 
-            # Öncelik 0a: Kütüphane & Canlı Web araç çağrıları (arka plan thread'inde UI kilitlemeden çalışır)
+            # Öncelik 0a: Salt-okunur Kütüphane, Dosya & Canlı Web araç çağrıları
             if lib_web_calls:
                 self._active_turn = None
+                self._queued_file_mut_calls = list(file_mut_calls)
                 self._run_library_and_web_tools(lib_web_calls)
+                return
+
+            # Öncelik 0a2: Onay gerektiren dosya değiştirme / taşıma / silme / klasör açma çağrıları
+            if file_mut_calls:
+                self._active_turn = None
+                self._present_file_action_requests(file_mut_calls)
                 return
 
             # Öncelik 0b: Salt-okunur Stüdyo model listesi sorgusu (anında modele geri döner)
@@ -1576,16 +1613,28 @@ class ChatView(
                 self._enqueue_agent_tool_batch(native_batch)
                 return
 
-            # Öncelik 3a: Fallback Kütüphane & Web araç çağrıları (Gemma-4 / küçük yerel modeller için)
+            # Öncelik 3a: Fallback Kütüphane, Dosya & Web araç çağrıları (Gemma-4 / küçük yerel modeller için)
             fb_lib_web = parse_fallback_lib_web_requests(answer_text)
             if fb_lib_web:
                 self._active_turn = None
-                fb_lw_batch = [
-                    (f"fb_lw_{int(time.time() * 1000)}_{i}", it["tool_name"], it["args"], False)
+                ts_now = int(time.time() * 1000)
+                fb_file_mut = [
+                    (f"fb_fm_{ts_now}_{i}", it["tool_name"], it["args"], False)
                     for i, it in enumerate(fb_lib_web[:4])
+                    if it["tool_name"] in FILE_MUTATING_TOOL_NAMES
                 ]
-                self._run_library_and_web_tools(fb_lw_batch)
-                return
+                fb_lw_batch = [
+                    (f"fb_lw_{ts_now}_{i}", it["tool_name"], it["args"], False)
+                    for i, it in enumerate(fb_lib_web[:4])
+                    if it["tool_name"] not in FILE_MUTATING_TOOL_NAMES
+                ]
+                if fb_lw_batch:
+                    self._queued_file_mut_calls = fb_file_mut
+                    self._run_library_and_web_tools(fb_lw_batch)
+                    return
+                if fb_file_mut:
+                    self._present_file_action_requests(fb_file_mut)
+                    return
 
             # Öncelik 3b: Fallback [GEN_PHOTO] / ```json {"tool_name": ...}``` / <tool_call> yakalama (küçük modeller için)
             fb_studio = parse_fallback_studio_requests(answer_text)

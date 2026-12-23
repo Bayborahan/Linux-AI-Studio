@@ -314,6 +314,65 @@ class TestChatUIUpgrades(unittest.TestCase):
         finally:
             i18n.set_language(prev_lang or "tr")
 
+    def test_redesigned_mini_player_bar_and_interactive_music_card(self):
+        from ui.widgets.mini_player_bar import PersistentMiniPlayerBar
+        from ui.widgets.chat_library_cards import InlineLibraryMusicCard
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tracks = []
+            for i in range(1, 9):
+                fp = root / f"0{i}_track.mp3"
+                fp.write_bytes(b"ID3")
+                tracks.append({
+                    "path": str(fp),
+                    "title": f"Track {i}",
+                    "artist": "Moby",
+                    "album": "Long Ambients",
+                })
+
+            bar = PersistentMiniPlayerBar()
+            self.assertEqual(bar.bar_widget.height(), 66)
+            for b in (bar.shuffle_btn, bar.prev_btn, bar.play_btn, bar.next_btn, bar.repeat_btn, bar.queue_btn, bar.folder_btn, bar.mute_btn, bar.close_btn):
+                self.assertFalse(b.icon().isNull())
+
+            changed = []
+            bar.track_changed.connect(lambda p, i: changed.append((p, i)))
+            bar.play_tracks(tracks, 0)
+            self.assertEqual(len(changed), 1)
+            self.assertEqual(bar.queue_lbl.text(), "1/8")
+
+            # Repeat cycle: ALL -> ONE -> OFF -> ALL
+            self.assertEqual(bar._repeat_mode, bar.REPEAT_ALL)
+            bar.cycle_repeat_mode()
+            self.assertEqual(bar._repeat_mode, bar.REPEAT_ONE)
+            self.assertEqual(bar.repeat_btn.text(), "1")
+            bar.cycle_repeat_mode()
+            self.assertEqual(bar._repeat_mode, bar.REPEAT_OFF)
+
+            # Queue drawer aç/kapat & mute
+            bar._toggle_queue_panel(True)
+            self.assertFalse(bar.queue_panel.isHidden())
+            self.assertEqual(bar.queue_list.count(), 8)
+            bar.toggle_mute()
+            self.assertTrue(bar._muted)
+            bar.stop_and_hide()
+
+            # Etkileşimli sohbet içi müzik kartı
+            card = InlineLibraryMusicCard(tracks)
+            self.assertEqual(len(card._row_buttons), 8)
+            self.assertFalse(card._row_buttons[0].isHidden())
+            self.assertTrue(card._row_buttons[7].isHidden())
+            card._toggle_expand()
+            self.assertFalse(card._row_buttons[7].isHidden())
+
+            emitted = []
+            card.play_requested.connect(lambda lst, idx: emitted.append((len(lst), idx)))
+            card._row_buttons[3].click()
+            self.assertEqual(emitted[-1], (8, 3))
+            card.set_active_track_path(tracks[5]["path"])
+            self.assertEqual(card._active_idx, 5)
+
 
 if __name__ == "__main__":
     unittest.main()

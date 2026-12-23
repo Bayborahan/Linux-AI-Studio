@@ -23,7 +23,9 @@ from ui.widgets.chat.terminal_card import (
     ThinkingCard,
 )
 from ui.widgets.chat.syntax_highlighter import CodeSyntaxHighlighter
+from ui.widgets.chat.file_action_card import InlineFileActionCard
 from ui.widgets.chat.tool_activity_card import InlineToolActivityCard
+from ui.widgets.chat.youtube_card import InlineYouTubeVideoCard
 from ui.widgets.chat.turn_widgets import (
     AssistantTurnWidget,
     UserTurnWidget,
