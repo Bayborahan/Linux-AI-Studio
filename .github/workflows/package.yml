@@ -34,7 +34,7 @@ jobs:
       - name: Sistem ve Paketleme Araçları
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1 libegl1 libxkbcommon-x11-0 libdbus-1-3 libxcb-cursor0 dpkg-dev rpm
+          sudo apt-get install -y libgl1 libegl1 libxkbcommon-x11-0 libdbus-1-3 libxcb-cursor0 libva2 libva-drm2 libva-x11-2 libpulse0 dpkg-dev rpm
           python -m pip install --upgrade pip
           pip install -r requirements.txt flake8
 
@@ -132,7 +132,7 @@ jobs:
           Priority: optional
           Architecture: amd64
           Depends: libvulkan1, libgl1, libegl1, libxkbcommon-x11-0, libdbus-1-3, libxcb-cursor0
-          Recommends: git, ffmpeg, cmake, g++, glslc, libvulkan-dev, cargo, poppler-utils, polkitd | policykit-1
+          Recommends: libva2, libva-drm2, git, ffmpeg, cmake, g++, glslc, libvulkan-dev, cargo, poppler-utils, polkitd | policykit-1
           Maintainer: Linux AI Studio Contributors
           Description: Native Local AI Studio for Linux (LLM, Music, Photo, Video, Cortiq)
            Self-contained all-in-one local AI desktop workspace for Linux with bundled
