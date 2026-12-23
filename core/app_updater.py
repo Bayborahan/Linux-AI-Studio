@@ -109,20 +109,69 @@ def _check_latest_release_via_web(base: dict, current: str, timeout: int = 8) ->
                 return None
             latest = tag.lstrip("vV") or current
             deb_url = deb_name = rpm_url = rpm_name = ""
-            try:
-                ea_url = f"https://github.com/{GITHUB_REPO}/releases/expanded_assets/{tag}"
-                r_ea = requests.get(ea_url, headers=ua_headers, timeout=timeout, verify=verify)
-                if r_ea.status_code == 200:
-                    for m in re.finditer(r'href="(/[^"]+/releases/download/[^"]+)"', r_ea.text):
-                        rel_href = m.group(1)
-                        full_u = "https://github.com" + rel_href
-                        fname = rel_href.rsplit("/", 1)[-1]
-                        if fname.endswith(".deb") and not deb_url:
-                            deb_url, deb_name = full_u, fname
-                        elif fname.endswith(".rpm") and not rpm_url:
-                            rpm_url, rpm_name = full_u, fname
-            except Exception:
-                pass
+            release_notes = ""
+            tag_page_url = loc if loc.startswith("http") else f"https://github.com/{GITHUB_REPO}/releases/tag/{tag}"
+
+            def _scan_asset_links(html_text: str):
+                nonlocal deb_url, deb_name, rpm_url, rpm_name
+                for m in re.finditer(
+                    r'href="((?:https://github\.com)?/[^"\s]+/releases/download/[^"\s]+)"',
+                    html_text or "",
+                ):
+                    raw_href = m.group(1)
+                    full_u = raw_href if raw_href.startswith("http") else ("https://github.com" + raw_href)
+                    fname = full_u.rsplit("/", 1)[-1].split("?", 1)[0]
+                    if fname.endswith(".deb") and not deb_url:
+                        deb_url, deb_name = full_u, fname
+                    elif fname.endswith(".rpm") and not rpm_url:
+                        rpm_url, rpm_name = full_u, fname
+
+            for asset_page in (
+                f"https://github.com/{GITHUB_REPO}/releases/expanded_assets/{tag}",
+                tag_page_url,
+            ):
+                try:
+                    r_p = requests.get(asset_page, headers=ua_headers, timeout=timeout, verify=verify)
+                    if r_p.status_code == 200:
+                        _scan_asset_links(r_p.text)
+                        if not release_notes and asset_page == tag_page_url:
+                            m_body = re.search(
+                                r'<div[^>]+class="[^"]*markdown-body[^"]*"[^>]*>(.*?)</div>',
+                                r_p.text,
+                                flags=re.DOTALL,
+                            )
+                            if m_body:
+                                clean_txt = re.sub(r"<[^>]+>", " ", m_body.group(1))
+                                release_notes = re.sub(r"\s+", " ", clean_txt).strip()[:2000]
+                except Exception:
+                    pass
+                if deb_url and rpm_url:
+                    break
+
+            # HTML kazıma bulamazsa standart paket adlarını HEAD ile doğrula
+            dl_base = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}"
+            if not deb_url:
+                cand_deb_name = f"linux-ai-studio_{latest}_amd64.deb"
+                cand_deb_url = f"{dl_base}/{cand_deb_name}"
+                try:
+                    rh = requests.head(cand_deb_url, headers=ua_headers, allow_redirects=True, timeout=timeout, verify=verify)
+                    if rh.status_code == 200:
+                        deb_url, deb_name = cand_deb_url, cand_deb_name
+                except Exception:
+                    pass
+            if not rpm_url:
+                for cand_rpm_name in (
+                    f"linux-ai-studio-{latest}-1.x86_64.rpm",
+                    f"linux-ai-studio-{latest}.x86_64.rpm",
+                ):
+                    cand_rpm_url = f"{dl_base}/{cand_rpm_name}"
+                    try:
+                        rh = requests.head(cand_rpm_url, headers=ua_headers, allow_redirects=True, timeout=timeout, verify=verify)
+                        if rh.status_code == 200:
+                            rpm_url, rpm_name = cand_rpm_url, cand_rpm_name
+                            break
+                    except Exception:
+                        pass
 
             base.update({
                 "ok": True,
@@ -130,8 +179,8 @@ def _check_latest_release_via_web(base: dict, current: str, timeout: int = 8) ->
                 "tag_name": tag,
                 "update_available": is_newer_version(latest, current),
                 "release_name": tag,
-                "release_notes": "",
-                "html_url": loc if loc.startswith("http") else f"https://github.com/{GITHUB_REPO}/releases/tag/{tag}",
+                "release_notes": release_notes,
+                "html_url": tag_page_url,
                 "published_at": "",
                 "deb_url": deb_url,
                 "deb_name": deb_name,

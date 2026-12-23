@@ -34,4 +34,3 @@ context_*.md
 # Dev helpers & generated icons
 generate_full_context.sh
 packaging/icons/
-Linux-AI-Studio/
