@@ -90,7 +90,8 @@ jobs:
           PY_DIR="$(find dist/uv_py -mindepth 1 -maxdepth 1 -type d -name 'cpython-*' | head -n 1)"
           test -n "$PY_DIR"
           cp -a "$PY_DIR" dist/bundled_runtime
-          uv pip install --system --python dist/bundled_runtime/bin/python3 --no-cache -r requirements.txt
+          rm -f dist/bundled_runtime/lib/python*/EXTERNALLY-MANAGED
+          uv pip install --system --break-system-packages --python dist/bundled_runtime/bin/python3 --no-cache -r requirements.txt
 
           # Gereksiz derleme/test önbelleklerini temizle (paket boyutunu küçült)
           find dist/bundled_runtime -type d -name "__pycache__" -prune -exec rm -rf {} +
