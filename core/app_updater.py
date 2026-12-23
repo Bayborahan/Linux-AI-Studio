@@ -228,6 +228,24 @@ def get_current_version() -> str:
                 git_ver = r.stdout.strip().lstrip("vV")
         except Exception:
             pass
+        if not git_ver:
+            try:
+                r2 = subprocess.run(
+                    ["git", "-C", str(PROJECT_ROOT), "tag", "--list", "--sort=-v:refname"],
+                    capture_output=True, text=True, timeout=3
+                )
+                if r2.returncode == 0 and r2.stdout.strip():
+                    for line in r2.stdout.splitlines():
+                        cand = line.strip()
+                        if re.match(r"^[vV]?\d+\.\d+", cand):
+                            git_ver = cand.lstrip("vV")
+                            break
+            except Exception:
+                pass
+    if not git_ver:
+        ref_name = (os.environ.get("GITHUB_REF_NAME") or "").strip()
+        if re.match(r"^[vV]?\d+\.\d+", ref_name):
+            git_ver = ref_name.lstrip("vV")
 
     file_ver = ""
     ver_file = PROJECT_ROOT / "VERSION"

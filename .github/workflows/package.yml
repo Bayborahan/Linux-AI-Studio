@@ -24,6 +24,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       - name: Python Kurulumu (CI & Test)
         uses: actions/setup-python@v5
@@ -63,7 +64,7 @@ jobs:
           elif [[ "${GITHUB_REF}" == refs/tags/v* ]] && echo "$RAW" | grep -Eq '^[0-9]+\.[0-9]+'; then
             PKG_VER="$(echo "$RAW" | tr '-' '.')"
           else
-            LAST_TAG="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+            LAST_TAG="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || git tag --list 'v*' --sort=-v:refname | head -n 1 || true)"
             if [ -n "$LAST_TAG" ]; then
               BASE_VER="$(echo "${LAST_TAG#v}" | tr '-' '.')"
               AHEAD="$(git rev-list "${LAST_TAG}..HEAD" --count 2>/dev/null || echo 0)"
