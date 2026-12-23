@@ -94,20 +94,21 @@ class TestMultiEngineWebSearchAndNews(unittest.TestCase):
         self.assertNotIn("Üst Menü", content)
         self.assertNotIn("Alt Bilgi", content)
 
-    def test_multi_engine_search_merges_searxng_ddg_and_bing_deduped(self):
-        bing_rss = b"""<?xml version="1.0" encoding="UTF-8"?>
-        <rss version="2.0"><channel>
-          <item>
-            <title>Bing Sonucu</title>
-            <link>https://example.org/bing-hit</link>
-            <description>Bing RSS ozeti</description>
-          </item>
-          <item>
-            <title>Ortak Sonuc</title>
-            <link>https://example.org/shared</link>
-            <description>Duplicate test</description>
-          </item>
-        </channel></rss>"""
+    def test_multi_engine_search_merges_google_brave_ddg_and_searxng_deduped(self):
+        google_html = (
+            '<html><body>'
+            '<a href="/url?q=https://example.org/google-hit&amp;sa=U"><h3>Google Sonucu</h3></a>'
+            '<div>Google arama ozeti burada yer aliyor.</div>'
+            '<a href="/url?q=https://example.org/shared&amp;sa=U"><h3>Ortak Sonuc</h3></a>'
+            '<div>Duplicate consensus test ozeti.</div>'
+            '</body></html>'
+        )
+        brave_html = (
+            '<div data-type="web">'
+            '<a href="https://example.org/brave-hit"><span class="title">Brave Sonucu</span></a>'
+            '<div class="snippet-description">Brave arama ozeti cok detayli.</div>'
+            '</div>'
+        )
         ddg_html = (
             '<a class="result__a" href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fshared">Ortak Sonuc</a>'
             '<a class="result__snippet">DDG ozeti</a>'
@@ -119,13 +120,16 @@ class TestMultiEngineWebSearchAndNews(unittest.TestCase):
         }
 
         def _fake_get(url, **kw):
-            m = MagicMock(status_code=200)
-            if "bing.com" in url:
-                m.content = bing_rss
+            m = MagicMock(status_code=200, url=url)
+            if "google.com/search" in url:
+                m.text = google_html
+            elif "search.brave.com/search" in url:
+                m.text = brave_html
             elif "/search" in url:
                 m.json.return_value = sx_json
             else:
                 m.status_code = 404
+                m.text = ""
             return m
 
         with patch("core.web_search_engines.requests.post", return_value=MagicMock(status_code=200, text=ddg_html)), \
@@ -137,8 +141,11 @@ class TestMultiEngineWebSearchAndNews(unittest.TestCase):
         self.assertTrue(res["ok"])
         urls = [r["url"] for r in res["results"]]
         self.assertIn("https://example.org/shared", urls)
-        self.assertIn("https://example.org/bing-hit", urls)
+        self.assertIn("https://example.org/google-hit", urls)
+        self.assertIn("https://example.org/brave-hit", urls)
+        # Birden fazla motorda çıkan ortak sonuç tekilleştirilip ilk sıraya çıkmalı
         self.assertEqual(urls.count("https://example.org/shared"), 1)
+        self.assertEqual(urls[0], "https://example.org/shared")
         self.assertEqual(len(sx_only), 1)
         self.assertEqual(sx_only[0]["url"], "https://example.org/searx-hit")
 
@@ -165,8 +172,16 @@ class TestMultiEngineWebSearchAndNews(unittest.TestCase):
                 m.json.return_value = [{"name": "OpenML Dataset", "infohash": "a" * 40, "size": "2.4 GB", "seeders": 42}]
             elif "export.arxiv.org" in url:
                 m.content = b'<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>https://arxiv.org/abs/2601.00001</id><title>Fast Local LLM</title><summary>Efficient inference.</summary><published>2026-01-01</published></entry></feed>'
-            elif "bing.com/search" in url:
-                m.content = b'<rss version="2.0"><channel><item><title>Linux Tutorial</title><link>https://www.youtube.com/watch?v=dQw4w9WgXcQ</link><description>Full video</description></item></channel></rss>'
+            elif "google.com/search" in url:
+                m.url = url
+                m.text = (
+                    '<html><body>'
+                    '<a href="/url?q=https://www.youtube.com/watch?v=dQw4w9WgXcQ&amp;sa=U"><h3>Linux Tutorial</h3></a>'
+                    '<div>Full video guide on Linux</div>'
+                    '<a href="/url?q=https://turkcealtyazi.org/sub/123/matrix.html&amp;sa=U"><h3>Matrix Türkçe Altyazı</h3></a>'
+                    '<div>Matrix 1999 TR SRT altyazi</div>'
+                    '</body></html>'
+                )
             else:
                 m.status_code = 404
             return m
@@ -179,6 +194,7 @@ class TestMultiEngineWebSearchAndNews(unittest.TestCase):
             r_videos = web_search("linux tutorial", category="videos", max_results=6)
             r_books = web_search("linux programming", category="books", max_results=6)
             r_torrents = web_search("ubuntu dataset", category="torrents", max_results=6)
+            r_subs = web_search("Matrix 1999", category="subtitles", max_results=6, enrich_top=0)
 
         self.assertTrue(r_forums["ok"] and r_forums["count"] >= 3)
         self.assertTrue(any(it["engine"] == "reddit" for it in r_forums["results"]))
@@ -198,6 +214,9 @@ class TestMultiEngineWebSearchAndNews(unittest.TestCase):
         self.assertTrue(r_torrents["ok"] and r_torrents["count"] >= 2)
         self.assertTrue(any(str(it.get("torrent_url") or "").endswith("_archive.torrent") for it in r_torrents["results"]))
         self.assertTrue(any(str(it.get("magnet") or "").startswith("magnet:?xt=urn:btih:") for it in r_torrents["results"]))
+
+        self.assertTrue(r_subs["ok"] and r_subs["count"] >= 1)
+        self.assertTrue(any("turkcealtyazi.org" in it["url"] for it in r_subs["results"]))
 
     def test_photo_video_cross_category_shared_pool_in_drawer(self):
         from PyQt6.QtWidgets import QApplication

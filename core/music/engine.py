@@ -11,7 +11,7 @@ from pathlib import Path
 from core.engine_installer import get_engines_root
 from PyQt6.QtCore import QObject, pyqtSignal
 from core.config_manager import ConfigManager
-from core.hardware_detector import HardwareDetector, build_ld_library_path
+from core.hardware_detector import HardwareDetector
 from core.i18n import i18n
 from core.music.audio_utils import (
     WAVEFORM_BARS,
@@ -107,7 +107,7 @@ class MusicEngineManager(
         out = ""
         try:
             env = os.environ.copy()
-            env["LD_LIBRARY_PATH"] = build_ld_library_path(bin_path.parent, bin_path.parent.name, env)
+            env["LD_LIBRARY_PATH"] = f"{bin_path.parent}:{env.get('LD_LIBRARY_PATH', '')}"
             res = subprocess.run([str(bin_path), "--help"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=4)
             out = (res.stdout or "").lower()
         except Exception:
@@ -171,7 +171,7 @@ class MusicEngineManager(
 
     def _build_env_for_gpu(self, backend: str, gpu_key: str, eng_dir: Path) -> dict:
         env = os.environ.copy()
-        env["LD_LIBRARY_PATH"] = build_ld_library_path(eng_dir, backend, env)
+        env["LD_LIBRARY_PATH"] = f"{eng_dir}:{env.get('LD_LIBRARY_PATH', '')}"
         all_gpus = HardwareDetector.get_gpu_details()
         if gpu_key.startswith("gpu_"):
             try:
@@ -385,14 +385,6 @@ class MusicEngineManager(
             self.log_received.emit(f"[!] {msg}")
             self.generation_finished.emit(False, msg)
             return
-
-        if req_backend in ("vulkan", "cuda") and active_backend != req_backend and engine_key != "cortiq":
-            self.log_received.emit(i18n.pick(
-                f"[!] UYARI: '{engine_key}' için {req_backend.upper()} ikilisi kurulu değil; mevcut {active_backend.upper()} ikilisine ({bin_path}) düşüldü! "
-                f"GPU hızlandırma için Ayarlar → Motor Yönetimi'nden bu motoru yeniden kurun.",
-                f"[!] WARNING: {req_backend.upper()} binary for '{engine_key}' is not installed; falling back to {active_backend.upper()} ({bin_path})! "
-                f"Reinstall this engine from Settings → Engine Management for GPU acceleration.",
-            ))
 
         if not model_path or not os.path.isfile(model_path):
             msg = i18n.tr("logs.music.model_missing")

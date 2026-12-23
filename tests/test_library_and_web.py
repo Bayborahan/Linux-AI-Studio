@@ -361,6 +361,83 @@ class TestSubtitleEngine(unittest.TestCase):
             self.assertEqual(res2["status"], "found_local")
             self.assertEqual(res2["subtitle_path"], str(tr_path))
 
+    def test_nested_movie_search_fake_tr_detection_and_zip_subtitle_install(self):
+        from core.web_tools import web_download_file
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            movies_root = root / "Filmler"
+            nested_dir = movies_root / "Yüzüklerin Efendisi Serisi" / "Yüzüklerin Efendisi 1 (2001)"
+            nested_dir.mkdir(parents=True)
+            video = nested_dir / "cd1_remux.mkv"
+            video.write_bytes(b"fake-video-content")
+            # Tek video klasöründe adı farklı İngilizce altyazı
+            en_srt = nested_dir / "English.srt"
+            en_blocks = [
+                f"{i}\n00:00:{i:02d},000 --> 00:00:{i:02d},900\nYou know that this is not what they have done with the ring.\n"
+                for i in range(1, 10)
+            ]
+            en_srt.write_text("\n".join(en_blocks), encoding="utf-8")
+
+            # 1) Alt klasördeki film tek seferde Türkçe/aksansız/gürültü kelimeli sorguyla bulunmalı
+            cfg = _MemConfig()
+            mgr = LibraryManager(db_path=root / "m_lib.db", config=cfg)
+            self.assertTrue(mgr.add_folder("movies", str(movies_root)))
+            mgr.index_category("movies")
+
+            hits1 = mgr.search("yuzuklerin efendisi filmi", category="movies")
+            self.assertEqual(len(hits1), 1)
+            self.assertEqual(hits1[0]["path"], str(video))
+
+            # Tek video klasöründe adı 'English.srt' olsa bile harici altyazı bulunmalı
+            subs = find_external_subtitles(str(video))
+            self.assertTrue(any(s["filename"] == "English.srt" and s["lang"] == "en" for s in subs))
+
+            # 2) Çeviri başarısızsa ASLA sahte İngilizce .tr.srt oluşturmamalı!
+            with patch("core.library.subtitles._translate_batch_google", return_value=None), \
+                 patch("core.library.subtitles._discover_local_llm_endpoint", return_value=("", {})), \
+                 patch("core.library.subtitles._translate_single_mymemory", return_value=None):
+                res_fail = prepare_subtitle_for_video(str(video), target_lang="tr")
+            self.assertFalse(res_fail["ok"])
+            fake_tr = nested_dir / "cd1_remux.tr.srt"
+            self.assertFalse(fake_tr.exists())
+
+            # 3) Önceden bozuk/İngilizce içerikli '.tr.srt' varsa algılayıp yerel LLM yedeğiyle gerçek Türkçeye çevirmeli
+            fake_tr.write_text("\n".join(en_blocks), encoding="utf-8")
+            with patch("core.library.subtitles._translate_batch_google", return_value=None), \
+                 patch("core.library.subtitles._discover_local_llm_endpoint", return_value=("http://127.0.0.1:18080/v1/chat/completions", {})), \
+                 patch("core.library.subtitles._translate_batch_local_llm", side_effect=lambda lines, target_lang="tr", **kw: [f"Yüzükle ne yaptıklarını biliyorsun {i}." for i in range(len(lines))]):
+                res_fixed = prepare_subtitle_for_video(str(video), target_lang="tr")
+            self.assertTrue(res_fixed["ok"])
+            self.assertEqual(res_fixed["status"], "translated_external")
+            fixed_cues = parse_srt_cues(str(fake_tr))
+            self.assertIn("Yüzükle", fixed_cues[0][2])
+
+            # 4) web_download_file .zip altyazıyı doğrudan film klasörüne indirip .tr.srt çıkarabilmeli (ve /etc'yi engellemeli)
+            zpath = root / "sub_pkg.zip"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("lotr_tr.srt", "1\n00:00:01,000 --> 00:00:03,000\nHoş geldin Frodo.\n")
+            zip_bytes = zpath.read_bytes()
+
+            class _FakeStreamResp:
+                url = "https://example.org/lotr_tr.zip"
+                headers = {"Content-Disposition": 'attachment; filename="lotr_tr.zip"'}
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def raise_for_status(self): pass
+                def iter_content(self, chunk_size=65536):
+                    yield zip_bytes
+
+            with patch("core.web_tools.requests.get", return_value=_FakeStreamResp()):
+                dl = web_download_file("https://example.org/lotr_tr.zip", target_video_path=str(video), target_lang="tr")
+            self.assertTrue(dl["ok"])
+            self.assertTrue(dl.get("extracted_subtitles"))
+            self.assertEqual(dl.get("installed_subtitle_path"), str(nested_dir / "cd1_remux.tr.srt"))
+            self.assertIn("Frodo", (nested_dir / "cd1_remux.tr.srt").read_text(encoding="utf-8"))
+
+            blocked = web_download_file("https://example.org/lotr_tr.zip", save_dir="/etc")
+            self.assertFalse(blocked["ok"])
+
 
 class TestWebToolsAndFallbackParser(unittest.TestCase):
     def test_ssrf_guard_blocks_private_and_local_urls(self):
@@ -395,7 +472,12 @@ class TestWebToolsAndFallbackParser(unittest.TestCase):
         fake_get = MagicMock(
             status_code=200,
             url="https://example.org/linux",
-            text="<html><head><title>Linux AI</title><style>body{}</style></head><body><h1>Merhaba</h1><p>Temiz metin.</p></body></html>",
+            text=(
+                "<html><head><title>Linux AI</title><style>body{}</style></head><body>"
+                "<h1>Merhaba</h1><p>" + ("Temiz metin satırı. " * 12) + "</p>"
+                '<a href="/files/matrix.tr.srt">Türkçe Altyazı İndir</a>'
+                "</body></html>"
+            ),
         )
         fake_get.raise_for_status = MagicMock()
         with patch("core.web_tools._is_safe_public_url", return_value=(True, "")), \
@@ -406,6 +488,7 @@ class TestWebToolsAndFallbackParser(unittest.TestCase):
         self.assertTrue(pg["ok"])
         self.assertEqual(pg["title"], "Linux AI")
         self.assertIn("Temiz metin", pg["content"])
+        self.assertTrue(any(lk["url"] == "https://example.org/files/matrix.tr.srt" and lk["is_download"] for lk in (pg.get("links") or [])))
 
     def test_fallback_lib_web_tool_parser_gemma_and_json(self):
         txt1 = '```json\n{"tool_name": "search_library", "params": {"query": "Dune", "category": "movies"}}\n```'

@@ -77,8 +77,9 @@ class ModelsView(QWidget):
         self.search_edit.textChanged.connect(self._on_search_changed)
         top_bar.addWidget(self.search_edit)
 
-        self.dedup_btn = QPushButton(i18n.pick("🔗 Ortak Havuz (Dedup)", "🔗 Shared Pool (Dedup)"))
+        self.dedup_btn = QPushButton(i18n.pick("Ortak Havuz (Dedup)", "Shared Pool (Dedup)"))
         self.dedup_btn.setProperty("class", "mini-btn")
+        self.dedup_btn.setIcon(load_svg_icon("ui_link.svg", "#60a5fa", 13))
         self.dedup_btn.setToolTip(i18n.pick(
             "Yinelenen VAE/Dil/Model dosyalarını SHA256 ile bulup 0 MB symlink ile tekilleştirerek GB'larca disk alanı kazan",
             "Find duplicate VAE/Encoder/Model files via SHA256 and replace with 0 MB symlinks to save GBs of disk space",
@@ -214,7 +215,7 @@ class ModelsView(QWidget):
         self.open_dir_btn.setText(i18n.tr("models.open_folder", "Klasörü Aç"))
         self.search_edit.setPlaceholderText(i18n.tr("models.search_placeholder", "Model, yayıncı veya quant ara..."))
         if hasattr(self, "dedup_btn"):
-            self.dedup_btn.setText(i18n.pick("🔗 Ortak Havuz (Dedup)", "🔗 Shared Pool (Dedup)"))
+            self.dedup_btn.setText(i18n.pick("Ortak Havuz (Dedup)", "Shared Pool (Dedup)"))
             self.dedup_btn.setToolTip(i18n.pick(
                 "Aynı T5/Qwen/CLIP/VAE dosyalarının yinelenen kopyalarını tarayıp symlink ile tekilleştirerek onlarca GB disk alanı kurtar",
                 "Scan duplicate T5/Qwen/CLIP/VAE files across folders and deduplicate via symlinks to reclaim tens of GB of disk space",

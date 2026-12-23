@@ -8,7 +8,7 @@ import shutil
 import tempfile
 import subprocess
 from pathlib import Path
-from core.hardware_detector import HardwareDetector, build_ld_library_path
+from core.hardware_detector import HardwareDetector
 from core.i18n import i18n
 from core.music.audio_utils import (
     get_music_output_dir,
@@ -90,7 +90,7 @@ class AceStepRunnerMixin:
 
         out_dir = get_music_output_dir()
         env = os.environ.copy()
-        env["LD_LIBRARY_PATH"] = build_ld_library_path(synth_bin.parent, active_backend, env)
+        env["LD_LIBRARY_PATH"] = f"{synth_bin.parent}:{env.get('LD_LIBRARY_PATH', '')}"
 
         lm_bin = synth_bin.parent / "ace-lm"
         use_lm = bool(params.get("lm_path") and os.path.isfile(params["lm_path"]) and lm_bin.is_file() and os.access(lm_bin, os.X_OK))

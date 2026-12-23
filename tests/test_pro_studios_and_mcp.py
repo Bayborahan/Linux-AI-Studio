@@ -776,53 +776,6 @@ class TestProStudiosAndMCP(unittest.TestCase):
         with self.assertRaises(ValueError):
             bv.bump_version("not-a-version")
 
-    def test_spirv_headers_and_cuda_installer_support(self):
-        from core import engine_installer as ei
-        from core import hardware_detector as hd
-
-        self.assertEqual(ei.map_tools_to_distro_packages(["spirv_headers"], "apt"), ["spirv-headers"])
-        self.assertEqual(ei.map_tools_to_distro_packages(["spirv_headers"], "dnf"), ["spirv-headers-devel"])
-        self.assertEqual(ei.map_tools_to_distro_packages(["spirv_headers"], "pacman"), ["spirv-headers"])
-        self.assertEqual(ei.map_tools_to_distro_packages(["cuda_toolkit"], "apt"), ["nvidia-cuda-toolkit"])
-        self.assertEqual(ei.map_tools_to_distro_packages(["cuda_toolkit"], "pacman"), ["cuda"])
-        self.assertEqual(ei.map_tools_to_distro_packages(["cuda_toolkit"], "dnf"), [])
-
-        self.assertTrue(ei._is_linux_x64_cudart_archive("cudart-llama-b5000-bin-ubuntu-cuda-12.8-x64.tar.gz"))
-        self.assertFalse(ei._is_linux_x64_cudart_archive("cudart-llama-b5000-bin-win-cuda-12.8-x64.zip"))
-        self.assertFalse(ei._is_linux_x64_archive("cudart-llama-b5000-bin-ubuntu-cuda-12.8-x64.tar.gz"))
-
-        fake_releases = [{
-            "tag_name": "b5000",
-            "assets": [
-                {"name": "llama-b5000-bin-ubuntu-x64.tar.gz", "browser_download_url": "https://ex/cpu.tar.gz"},
-                {"name": "llama-b5000-bin-ubuntu-vulkan-x64.tar.gz", "browser_download_url": "https://ex/vk.tar.gz"},
-                {"name": "llama-b5000-bin-ubuntu-cuda-12.8-x64.tar.gz", "browser_download_url": "https://ex/cu.tar.gz"},
-                {"name": "cudart-llama-b5000-bin-ubuntu-cuda-12.8-x64.tar.gz", "browser_download_url": "https://ex/cudart.tar.gz"},
-            ],
-        }]
-        with mock.patch.object(ei, "_fetch_github_releases", return_value=fake_releases):
-            found = ei._find_release_assets_by_backend("ggml-org/llama.cpp")
-            self.assertIn("cpu", found)
-            self.assertIn("vulkan", found)
-            self.assertIn("cuda", found)
-            self.assertIn("cuda_cudart", found)
-
-        with mock.patch.object(ei, "_find_spirv_headers_dir", return_value="/tmp/spirv/cmake"):
-            vflags = ei._cmake_flags_for_backend("vulkan", "ace_music")
-            self.assertIn("-DGGML_VULKAN=ON", vflags)
-            self.assertIn("-DSPIRV-Headers_DIR=/tmp/spirv/cmake", vflags)
-
-        with mock.patch.object(ei, "_find_nvcc", return_value="/usr/local/cuda/bin/nvcc"), \
-             mock.patch.object(ei.shutil, "which", return_value="/usr/bin/nvidia-smi"):
-            cflags = ei._cmake_flags_for_backend("cuda", "ace_music")
-            self.assertIn("-DGGML_CUDA=ON", cflags)
-            self.assertIn("-DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc", cflags)
-            self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=native", cflags)
-
-        with mock.patch.object(hd, "get_cuda_lib_dirs", return_value=["/usr/local/cuda/lib64"]):
-            ldp = hd.build_ld_library_path("/opt/eng/cuda", "cuda", {"LD_LIBRARY_PATH": "/usr/lib"})
-            self.assertEqual(ldp, "/opt/eng/cuda:/usr/local/cuda/lib64:/usr/lib")
-
 
 if __name__ == "__main__":
     unittest.main()

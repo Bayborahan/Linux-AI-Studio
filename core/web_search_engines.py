@@ -1,27 +1,29 @@
 """
 Linux AI Studio — Çok-Motorlu Evrensel İnternet Arama, Haber Çözücü & Dikey Kaynak Motoru
 Sıfır ek pip bağımlılığı (yalnızca requests + stdlib) ile yerel dil modeline gerçek internet hakimiyeti sağlar:
-  - Çoklu genel arama: SearXNG (özel/yerel + açık örnekler) + DuckDuckGo (HTML & Lite) + Bing RSS + Wikipedia
-  - Google News şifreli/aracı linklerini gerçek yayıncı adresine çözümleme + JSON-LD/<article> temiz makale okuyucu
+  - Çoklu paralel genel arama: Google + Brave Search + DuckDuckGo (HTML & Lite) + SearXNG + Wikipedia (konsensüs sıralamalı)
+  - Google News şifreli/aracı linklerini gerçek yayıncı adresine çözümleme + JSON-LD/<article> temiz makale & link ayıklayıcı
   - Doğrudan temiz TR/EN teknoloji ve gündem RSS akışları (Webtekno, Technopat, ShiftDelete, BBC Türkçe, Phoronix, Ars Technica, HN, arXiv)
   - Dikey uzman aramaları:
-      * forums   : Reddit JSON, Hacker News Algolia, StackOverflow/StackExchange, GitHub Issues, Linux/TR forumları
-      * images   : Openverse, Wikimedia Commons, SearXNG görsel araması
-      * videos   : SearXNG video, Invidious/Piped, YouTube video araması (fetch_youtube_transcript uyumlu)
-      * books    : Open Library, Project Gutenberg (Gutendex), Internet Archive Texts, arXiv
-      * torrents : Internet Archive .torrent arşivi, Academic Torrents, FOSS/Linux torrentleri & özel SearXNG files kategorisi
+      * forums    : Reddit JSON, Hacker News Algolia, StackOverflow/StackExchange, Linux/TR forumları
+      * images    : Openverse, Wikimedia Commons, SearXNG görsel araması
+      * videos    : SearXNG video, YouTube video araması (fetch_youtube_transcript uyumlu)
+      * books     : Open Library, Project Gutenberg (Gutendex), Internet Archive Texts, arXiv
+      * torrents  : Internet Archive .torrent arşivi, Academic Torrents, FOSS/Linux torrentleri & SearXNG files
+      * subtitles : Türkçe/global altyazı kaynakları (turkcealtyazi, OpenSubtitles, SubDL, Subsource, Podnapisi)
 """
 import base64
 import html
 import ipaddress
 import json
+import os
 import re
 import socket
 import threading
 import time
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import parse_qs, quote_plus, unquote, urlparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import parse_qs, quote_plus, unquote, urljoin, urlparse
 
 import requests
 
@@ -246,22 +248,76 @@ def _normalize_url_key(url: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 1) ÇOKLU ARAMA MOTORU ARKA UÇLARI (SearXNG / DDG HTML & Lite / Bing RSS / Wikipedia)
+# 1) ÇOKLU ARAMA MOTORU ARKA UÇLARI (Google / Brave / DDG HTML & Lite / SearXNG / Wikipedia)
 # ---------------------------------------------------------------------------
+
+def _query_single_searxng(base: str, params: dict, max_results: int, timeout: float) -> list:
+    try:
+        r = requests.get(
+            f"{base.rstrip('/')}/search",
+            params=params,
+            headers={"User-Agent": DEFAULT_BROWSER_HEADERS["User-Agent"], "Accept": "application/json"},
+            timeout=timeout,
+        )
+        if r.status_code != 200:
+            return []
+        data = r.json()
+        raw_items = data.get("results") if isinstance(data, dict) else None
+        if not isinstance(raw_items, list) or not raw_items:
+            return []
+        out = []
+        for it in raw_items[: max_results * 2]:
+            if not isinstance(it, dict):
+                continue
+            url = str(it.get("url") or "").strip()
+            title = str(it.get("title") or "").strip()
+            if not title and not url:
+                continue
+            rec = {
+                "title": title or url,
+                "url": url,
+                "snippet": _clean_html_text(str(it.get("content") or ""))[:380],
+                "engine": f"searxng:{it.get('engine') or 'meta'}",
+            }
+            if it.get("img_src"):
+                rec["image_url"] = str(it["img_src"])
+            if it.get("thumbnail_src") or it.get("thumbnail"):
+                rec["thumbnail_url"] = str(it.get("thumbnail_src") or it.get("thumbnail"))
+            if it.get("magnetlink"):
+                rec["magnet"] = str(it["magnetlink"])
+            if it.get("torrentfile"):
+                rec["torrent_url"] = str(it["torrentfile"])
+            if it.get("filesize") or it.get("size"):
+                rec["size"] = str(it.get("filesize") or it.get("size"))
+            if it.get("seed") is not None:
+                rec["seeders"] = it.get("seed")
+            if it.get("leech") is not None:
+                rec["leechers"] = it.get("leech")
+            if it.get("publishedDate"):
+                rec["published"] = str(it["publishedDate"])[:24]
+            out.append(rec)
+            if len(out) >= max_results:
+                break
+        return out
+    except Exception:
+        return []
+
 
 def search_searxng(
     query: str,
     categories: str = "general",
     max_results: int = 8,
     lang: str = "tr",
-    timeout: int = 7,
+    timeout: int = 5,
     custom_instances: list = None,
 ) -> list:
-    """SearXNG JSON API (/search?format=json) üzerinden arama yapar."""
+    """SearXNG JSON API (/search?format=json) üzerinden paralel yarışla hızlı arama yapar."""
     q = (query or "").strip()
     if not q:
         return []
     instances = list(custom_instances) if custom_instances is not None else get_configured_searxng_urls()
+    if not instances:
+        return []
     params = {
         "q": q,
         "format": "json",
@@ -270,58 +326,178 @@ def search_searxng(
     if lang:
         params["language"] = "tr-TR" if str(lang).lower().startswith("tr") else str(lang)
 
-    for base in instances[:3]:
-        try:
-            r = requests.get(
-                f"{base.rstrip('/')}/search",
-                params=params,
-                headers={"User-Agent": DEFAULT_BROWSER_HEADERS["User-Agent"], "Accept": "application/json"},
-                timeout=timeout,
-            )
-            if r.status_code != 200:
+    targets = instances[:3]
+    if len(targets) == 1:
+        return _query_single_searxng(targets[0], params, max_results, timeout)
+
+    with ThreadPoolExecutor(max_workers=len(targets)) as ex:
+        futs = [ex.submit(_query_single_searxng, b, params, max_results, min(5.0, float(timeout))) for b in targets]
+        for fut in as_completed(futs, timeout=min(6.0, float(timeout) + 1.0)):
+            try:
+                res = fut.result()
+                if res:
+                    return res
+            except Exception:
                 continue
-            data = r.json()
-            raw_items = data.get("results") if isinstance(data, dict) else None
-            if not isinstance(raw_items, list) or not raw_items:
-                continue
-            out = []
-            for it in raw_items[: max_results * 2]:
-                if not isinstance(it, dict):
-                    continue
-                url = str(it.get("url") or "").strip()
-                title = str(it.get("title") or "").strip()
-                if not title and not url:
-                    continue
-                rec = {
-                    "title": title or url,
-                    "url": url,
-                    "snippet": _clean_html_text(str(it.get("content") or ""))[:320],
-                    "engine": f"searxng:{it.get('engine') or 'meta'}",
-                }
-                if it.get("img_src"):
-                    rec["image_url"] = str(it["img_src"])
-                if it.get("thumbnail_src") or it.get("thumbnail"):
-                    rec["thumbnail_url"] = str(it.get("thumbnail_src") or it.get("thumbnail"))
-                if it.get("magnetlink"):
-                    rec["magnet"] = str(it["magnetlink"])
-                if it.get("torrentfile"):
-                    rec["torrent_url"] = str(it["torrentfile"])
-                if it.get("filesize") or it.get("size"):
-                    rec["size"] = str(it.get("filesize") or it.get("size"))
-                if it.get("seed") is not None:
-                    rec["seeders"] = it.get("seed")
-                if it.get("leech") is not None:
-                    rec["leechers"] = it.get("leech")
-                if it.get("publishedDate"):
-                    rec["published"] = str(it["publishedDate"])[:24]
-                out.append(rec)
-                if len(out) >= max_results:
-                    break
-            if out:
-                return out
-        except Exception:
-            continue
     return []
+
+
+def search_google(query: str, max_results: int = 8, lang: str = "tr", timeout: int = 9) -> list:
+    """
+    Google temel HTML araması (gbv=1). CAPTCHA / consent / sorry engeli gelirse
+    hiçbir aşma denemesi yapmadan temizce boş liste döndürür.
+    """
+    q = (query or "").strip()
+    if not q:
+        return []
+    is_tr = str(lang or "tr").lower().startswith("tr")
+    hl = "tr" if is_tr else "en"
+    gl = "TR" if is_tr else "US"
+    try:
+        headers = {
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+            "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7" if is_tr else "en-US,en;q=0.9",
+        }
+        r = requests.get(
+            "https://www.google.com/search",
+            params={"q": q, "hl": hl, "gl": gl, "gbv": "1", "num": str(min(15, max_results + 4))},
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=True,
+        )
+        final_u = str(getattr(r, "url", "") or "").lower()
+        body = r.text or ""
+        if r.status_code != 200 or not body:
+            return []
+        if any(blk in final_u for blk in ("/sorry/", "consent.google")) or "unusual traffic" in body.lower() or "recaptcha" in body.lower():
+            return []
+
+        results = []
+        seen = set()
+
+        def _extract_target(href: str) -> str:
+            h = html.unescape(href or "").strip()
+            if h.startswith("/url?"):
+                qs = parse_qs(urlparse(h).query)
+                cand = (qs.get("q") or qs.get("url") or [""])[0]
+                return unquote(cand).strip()
+            if h.startswith(("http://", "https://")):
+                return h
+            return ""
+
+        # 1) Klasik gbv=1 bağlantıları: <a href="/url?q=https://..."><h3 ...>Başlık</h3></a> veya düz metin
+        pat = re.compile(
+            r'<a[^>]+href=["\']((?:/url\?[^"\']+|https?://[^"\']+))["\'][^>]*>(.*?)</a>',
+            re.DOTALL | re.IGNORECASE,
+        )
+        for m in pat.finditer(body):
+            raw_href, inner = m.group(1), m.group(2)
+            url = _extract_target(raw_href)
+            if not url.startswith(("http://", "https://")):
+                continue
+            host = (urlparse(url).hostname or "").lower()
+            if not host or any(g in host for g in ("google.com", "googleusercontent.com", "gstatic.com", "googleapis.com")):
+                continue
+            # Başlık h3 veya anlamlı anchor metni olmalı
+            h3m = re.search(r"<h3[^>]*>(.*?)</h3>", inner, flags=re.DOTALL | re.IGNORECASE)
+            title = _clean_html_text(h3m.group(1) if h3m else inner)
+            if not title or len(title) < 4:
+                continue
+            k = _normalize_url_key(url)
+            if not k or k in seen:
+                continue
+            seen.add(k)
+
+            # Bağlantıyı takip eden 1200 karakter içindeki ilk temiz özet metnini çıkar
+            after = body[m.end(): m.end() + 1400]
+            after_no_tags = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", after, flags=re.DOTALL | re.IGNORECASE)
+            # Sonraki sonuç bloğuna taşma
+            next_hit = re.search(r'<a[^>]+href=["\']/url\?q=http', after_no_tags, flags=re.IGNORECASE)
+            if next_hit:
+                after_no_tags = after_no_tags[: next_hit.start()]
+            snip = _clean_html_text(after_no_tags)
+            # URL kırıntısını baştan temizle
+            snip = re.sub(r"^https?://\S+\s*", "", snip).strip()
+            if snip.startswith(title):
+                snip = snip[len(title):].strip(" -·•|")
+
+            results.append({
+                "title": title[:200],
+                "url": url,
+                "snippet": snip[:360],
+                "engine": "google",
+            })
+            if len(results) >= max_results:
+                break
+        return results
+    except Exception:
+        return []
+
+
+def search_brave(query: str, max_results: int = 8, lang: str = "tr", timeout: int = 9) -> list:
+    """Brave Search HTML araması (bağımsız dizin, zengin özetler, yüksek erişilebilirlik)."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    is_tr = str(lang or "tr").lower().startswith("tr")
+    try:
+        headers = {
+            "User-Agent": DEFAULT_BROWSER_HEADERS["User-Agent"],
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7" if is_tr else "en-US,en;q=0.9",
+        }
+        r = requests.get(
+            "https://search.brave.com/search",
+            params={"q": q, "source": "web"},
+            headers=headers,
+            timeout=timeout,
+        )
+        body = r.text or ""
+        if r.status_code != 200 or not body or "captcha" in body.lower():
+            return []
+
+        results = []
+        seen = set()
+        # Brave snippet kartlarını bölerek başlık + URL + açıklamayı eşleştir
+        blocks = re.split(r'data-type=["\']web["\']', body)
+        for blk in blocks[1:]:
+            chunk = blk[:4500]
+            am = re.search(
+                r'<a[^>]+href=["\'](https?://[^"\']+)["\'][^>]*>(.*?)</a>',
+                chunk,
+                flags=re.DOTALL | re.IGNORECASE,
+            )
+            if not am:
+                continue
+            url = html.unescape(am.group(1)).strip()
+            host = (urlparse(url).hostname or "").lower()
+            if not host or "brave.com" in host:
+                continue
+            k = _normalize_url_key(url)
+            if not k or k in seen:
+                continue
+            tm = re.search(r'class=["\'][^"\']*title[^"\']*["\'][^>]*>(.*?)</(?:div|span|a)>', chunk, flags=re.DOTALL | re.IGNORECASE)
+            title = _clean_html_text(tm.group(1) if tm else am.group(2))
+            if not title or len(title) < 3:
+                continue
+            dm = re.search(
+                r'class=["\'][^"\']*(?:snippet-description|content|description)[^"\']*["\'][^>]*>(.*?)</(?:div|p|span)>',
+                chunk,
+                flags=re.DOTALL | re.IGNORECASE,
+            )
+            snip = _clean_html_text(dm.group(1)) if dm else ""
+            seen.add(k)
+            results.append({
+                "title": title[:200],
+                "url": url,
+                "snippet": snip[:380],
+                "engine": "brave",
+            })
+            if len(results) >= max_results:
+                break
+        return results
+    except Exception:
+        return []
 
 
 def search_duckduckgo(query: str, max_results: int = 8, timeout: int = 10) -> list:
@@ -381,50 +557,6 @@ def search_duckduckgo(query: str, max_results: int = 8, timeout: int = 10) -> li
     return results
 
 
-def search_bing_rss(query: str, max_results: int = 8, lang: str = "tr", timeout: int = 10) -> list:
-    """Bing RSS XML araması (sıfır JS, son derece kararlı, Türkçe ve global haber/sayfalarda çok hızlı)."""
-    q = (query or "").strip()
-    if not q:
-        return []
-    mkt = "tr-TR" if str(lang or "tr").lower().startswith("tr") else "en-US"
-    try:
-        r = requests.get(
-            "https://www.bing.com/search",
-            params={"q": q, "format": "rss", "setlang": mkt, "cc": "TR" if mkt == "tr-TR" else "US"},
-            headers=DEFAULT_BROWSER_HEADERS,
-            timeout=timeout,
-        )
-        if r.status_code != 200 or not r.content:
-            return []
-        root = ET.fromstring(r.content)
-        out = []
-        for el in root.iter():
-            if el.tag.split("}")[-1].lower() != "item":
-                continue
-            title, link, desc, pub = "", "", "", ""
-            for ch in el:
-                ct = ch.tag.split("}")[-1].lower()
-                txt = (ch.text or "").strip()
-                if ct == "title" and txt:
-                    title = html.unescape(txt)
-                elif ct == "link" and txt:
-                    link = txt
-                elif ct == "description" and txt:
-                    desc = _clean_html_text(txt)[:300]
-                elif ct == "pubdate" and txt:
-                    pub = txt[:32]
-            if title and link.startswith(("http://", "https://")):
-                rec = {"title": title, "url": link, "snippet": desc, "engine": "bing"}
-                if pub:
-                    rec["published"] = pub
-                out.append(rec)
-            if len(out) >= max_results:
-                break
-        return out
-    except Exception:
-        return []
-
-
 def search_wikipedia(query: str, max_results: int = 6, timeout: int = 8) -> list:
     """Wikipedia OpenSearch API (TR + EN)."""
     q = (query or "").strip()
@@ -459,9 +591,10 @@ def multi_engine_web_search(
     timeout: int = 10,
 ) -> dict:
     """
-    Çoklu arama motoru orkestratörü:
-      - 'auto': DuckDuckGo (HTML/Lite) + Bing RSS + SearXNG paralel/yedekli çalıştırır, sonuçları birleştirir.
-      - 'duckduckgo' / 'bing' / 'searxng' / 'wikipedia': belirli motoru önceliklendirir.
+    Çoklu paralel arama motoru orkestratörü (Bing kaldırıldı; Google + Brave + DuckDuckGo + SearXNG + Wikipedia):
+      - 'auto': Google + Brave + DuckDuckGo (+ özel SearXNG yapılandırılmışsa) tek seferde paralel çalıştırır,
+        birden fazla motorun ortak bulduğu URL'leri konsensüs puanıyla öne çıkarır.
+      - 'google' / 'brave' / 'duckduckgo' / 'searxng' / 'wikipedia': belirli motoru önceliklendirir.
     """
     q = (query or "").strip()
     if not q:
@@ -470,32 +603,44 @@ def multi_engine_web_search(
     limit = max(1, min(15, int(max_results or 8)))
     eng = (engine or "auto").strip().lower()
 
-    merged = []
-    seen = set()
+    by_key = {}
+    order_keys = []
     used_engines = []
 
-    def _add(items: list):
-        for it in items:
+    def _add(items: list, weight: int = 1):
+        for rank_idx, it in enumerate(items or []):
             u = str(it.get("url") or "").strip()
             k = _normalize_url_key(u)
-            if not k or k in seen:
+            if not k:
                 continue
-            seen.add(k)
-            merged.append(it)
             en = str(it.get("engine") or "").split(":")[0]
             if en and en not in used_engines:
                 used_engines.append(en)
+            if k in by_key:
+                existing = by_key[k]
+                existing["_score"] += weight * max(1, 10 - rank_idx) + 12  # Konsensüs bonusu
+                if len(str(it.get("snippet") or "")) > len(str(existing.get("snippet") or "")):
+                    existing["snippet"] = it.get("snippet") or existing.get("snippet", "")
+                if en and en not in existing["_engines"]:
+                    existing["_engines"].append(en)
+            else:
+                rec = dict(it)
+                rec["_score"] = weight * max(1, 10 - rank_idx) + (2 if len(str(rec.get("snippet") or "")) >= 80 else 0)
+                rec["_engines"] = [en] if en else []
+                by_key[k] = rec
+                order_keys.append(k)
 
-    if eng == "searxng":
-        _add(search_searxng(q, "general", limit, lang=lang, timeout=timeout))
-    elif eng == "bing":
-        _add(search_bing_rss(q, limit, lang=lang, timeout=timeout))
+    if eng == "google":
+        _add(search_google(q, limit, lang=lang, timeout=timeout), weight=3)
+    elif eng == "brave":
+        _add(search_brave(q, limit, lang=lang, timeout=timeout), weight=2)
+    elif eng == "searxng":
+        _add(search_searxng(q, "general", limit, lang=lang, timeout=timeout), weight=2)
     elif eng == "wikipedia":
-        _add(search_wikipedia(q, limit, timeout=timeout))
+        _add(search_wikipedia(q, limit, timeout=timeout), weight=1)
     elif eng == "duckduckgo":
-        _add(search_duckduckgo(q, limit, timeout=timeout))
+        _add(search_duckduckgo(q, limit, timeout=timeout), weight=2)
     else:
-        # Paralel çoklu motor: DDG + Bing RSS (+ özel SearXNG yapılandırılmışsa ilk sırada!)
         custom_sx = []
         try:
             from core.config_manager import ConfigManager
@@ -506,35 +651,44 @@ def multi_engine_web_search(
             pass
 
         tasks = [
-            ("ddg", lambda: search_duckduckgo(q, limit, timeout=timeout)),
-            ("bing", lambda: search_bing_rss(q, limit, lang=lang, timeout=timeout)),
+            ("google", 3, lambda: search_google(q, limit, lang=lang, timeout=min(9, timeout))),
+            ("brave", 2, lambda: search_brave(q, limit, lang=lang, timeout=min(9, timeout))),
+            ("ddg", 2, lambda: search_duckduckgo(q, limit, timeout=timeout)),
         ]
         if custom_sx:
-            tasks.insert(0, ("searxng", lambda: search_searxng(q, "general", limit, lang=lang, timeout=min(7, timeout), custom_instances=custom_sx)))
+            tasks.insert(0, ("searxng", 3, lambda: search_searxng(q, "general", limit, lang=lang, timeout=min(6, timeout), custom_instances=custom_sx)))
 
         with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
-            futs = [(name, ex.submit(fn)) for name, fn in tasks]
-            for _, fut in futs:
+            futs = [(name, wt, ex.submit(fn)) for name, wt, fn in tasks]
+            for _, wt, fut in futs:
                 try:
-                    _add(fut.result(timeout=timeout + 2))
+                    _add(fut.result(timeout=timeout + 2), weight=wt)
                 except Exception:
                     pass
 
-        # Yeterli sonuç yoksa açık SearXNG örneklerini dene
-        if len(merged) < max(2, limit // 2) and not custom_sx:
-            _add(search_searxng(q, "general", limit, lang=lang, timeout=min(7, timeout)))
+        # Yeterli sonuç yoksa açık SearXNG örneklerini paralel yarışla dene
+        if len(by_key) < max(2, limit // 2) and not custom_sx:
+            _add(search_searxng(q, "general", limit, lang=lang, timeout=min(5, timeout)), weight=2)
 
     # Son çare Wikipedia yedeği
-    if not merged:
-        _add(search_wikipedia(q, limit, timeout=min(8, timeout)))
+    if not by_key:
+        _add(search_wikipedia(q, limit, timeout=min(8, timeout)), weight=1)
+
+    ranked = sorted(by_key.values(), key=lambda r: r.get("_score", 0), reverse=True)
+    final_results = []
+    for rec in ranked[:limit]:
+        clean_rec = {k: v for k, v in rec.items() if not k.startswith("_")}
+        if len(rec.get("_engines") or []) > 1:
+            clean_rec["engines"] = list(rec["_engines"])
+        final_results.append(clean_rec)
 
     return {
         "ok": True,
         "query": q,
         "engine_mode": eng,
         "engines_used": used_engines,
-        "count": len(merged[:limit]),
-        "results": merged[:limit],
+        "count": len(final_results),
+        "results": final_results,
     }
 
 
@@ -715,6 +869,43 @@ def extract_clean_article(raw_html: str, url: str = "", max_chars: int = 12000) 
     return title, cleaned[:max_chars]
 
 
+def extract_page_links(raw_html: str, base_url: str = "", max_links: int = 20) -> list:
+    """
+    Web sayfasındaki tıklanabilir bağlantıları (özellikle .srt/.vtt/.zip/.pdf/.torrent indirme
+    ve ana içerik bağlantılarını) önceliklendirerek çıkarır.
+    """
+    raw = (raw_html or "")[:300000]
+    cleaned = re.sub(r"<(script|style|noscript|svg)[^>]*>.*?</\1>", " ", raw, flags=re.DOTALL | re.IGNORECASE)
+    pat = re.compile(r'<a[^>]+href=["\']([^"\'#][^"\']*)["\'][^>]*>(.*?)</a>', re.DOTALL | re.IGNORECASE)
+
+    download_kw = (".srt", ".vtt", ".ass", ".zip", ".rar", ".gz", ".pdf", ".epub", ".torrent", "download", "indir", "subtitle", "altyazi", "altyazı")
+    skip_kw = ("javascript:", "mailto:", "tel:", "facebook.com/sharer", "twitter.com/intent", "accounts.google", "login", "signup", "register")
+
+    scored = []
+    seen = set()
+    for href, inner in pat.findall(cleaned):
+        h = html.unescape(href or "").strip()
+        if not h or any(sk in h.lower() for sk in skip_kw):
+            continue
+        abs_u = urljoin(base_url, h) if base_url else h
+        if not abs_u.startswith(("http://", "https://")):
+            continue
+        k = _normalize_url_key(abs_u)
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        txt = _clean_html_text(inner)[:140]
+        low_blob = (abs_u + " " + txt).lower()
+        is_dl = any(dk in low_blob for dk in download_kw)
+        if not txt and not is_dl:
+            continue
+        score = (10 if is_dl else 0) + (2 if len(txt) >= 8 else 0)
+        scored.append((score, {"text": txt or os.path.basename(urlparse(abs_u).path) or abs_u, "url": abs_u, "is_download": is_dl}))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [item for _, item in scored[:max_links]]
+
+
 def parse_rss_feed_xml(xml_bytes: bytes, limit: int = 10, source_override: str = "") -> list:
     """RSS/Atom XML içeriğini başlık, link, kaynak yayıncı (source_url), tarih ve özetle ayrıştırır."""
     root = ET.fromstring(xml_bytes)
@@ -870,7 +1061,7 @@ def search_forums(query: str, max_results: int = 10, lang: str = "tr", timeout: 
 
     def _web_forums():
         fq = f"{q} (site:reddit.com OR site:technopat.net OR site:bbs.archlinux.org OR site:stackoverflow.com OR site:github.com)"
-        return search_bing_rss(fq, max_results=min(6, limit), lang=lang, timeout=timeout)
+        return search_google(fq, max_results=min(6, limit), lang=lang, timeout=timeout) or search_brave(fq, max_results=min(6, limit), lang=lang, timeout=timeout)
 
     with ThreadPoolExecutor(max_workers=4) as ex:
         futs = [ex.submit(fn) for fn in (_reddit, _hn, _stackoverflow, _web_forums)]
@@ -987,7 +1178,7 @@ def search_images(query: str, max_results: int = 8, lang: str = "tr", timeout: i
 
 
 def search_videos(query: str, max_results: int = 8, lang: str = "tr", timeout: int = 10) -> dict:
-    """SearXNG video + Bing/DDG YouTube video araması (dönen YouTube linkleri fetch_youtube_transcript ile özetlenebilir)."""
+    """SearXNG video + Google/Brave/DDG YouTube video araması (dönen YouTube linkleri fetch_youtube_transcript ile özetlenebilir)."""
     q = (query or "").strip()
     if not q:
         return {"ok": False, "category": "videos", "error": "Boş video sorgusu.", "results": []}
@@ -1001,8 +1192,10 @@ def search_videos(query: str, max_results: int = 8, lang: str = "tr", timeout: i
             seen.add(k)
             results.append(it)
 
-    def _yt_bing():
-        items = search_bing_rss(f"{q} site:youtube.com/watch", max_results=limit, lang=lang, timeout=timeout)
+    def _yt_google():
+        items = search_google(f"{q} site:youtube.com/watch", max_results=limit, lang=lang, timeout=timeout)
+        if not items:
+            items = search_brave(f"{q} site:youtube.com/watch", max_results=limit, lang=lang, timeout=timeout)
         out = []
         for it in items:
             u = it.get("url", "")
@@ -1011,7 +1204,7 @@ def search_videos(query: str, max_results: int = 8, lang: str = "tr", timeout: i
                 vid = m.group(1)
                 it["thumbnail_url"] = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
                 it["video_id"] = vid
-            it["engine"] = "youtube-bing"
+            it["engine"] = "youtube-google"
             out.append(it)
         return out
 
@@ -1027,8 +1220,8 @@ def search_videos(query: str, max_results: int = 8, lang: str = "tr", timeout: i
 
     with ThreadPoolExecutor(max_workers=3) as ex:
         futs = [
-            ex.submit(lambda: search_searxng(q, "videos", min(6, limit), lang=lang, timeout=min(7, timeout))),
-            ex.submit(_yt_bing),
+            ex.submit(lambda: search_searxng(q, "videos", min(6, limit), lang=lang, timeout=min(6, timeout))),
+            ex.submit(_yt_google),
             ex.submit(_yt_ddg),
         ]
         for fut in futs:
@@ -1314,12 +1507,8 @@ def search_open_torrents(query: str, max_results: int = 10, lang: str = "tr", ti
         return out
 
     def _foss_torrents():
-        items = search_bing_rss(
-            f"{q} (site:fosstorrents.com OR site:linuxtracker.org OR site:academictorrents.com)",
-            max_results=min(5, limit),
-            lang=lang,
-            timeout=timeout,
-        )
+        fq = f"{q} (site:fosstorrents.com OR site:linuxtracker.org OR site:academictorrents.com)"
+        items = search_google(fq, max_results=min(5, limit), lang=lang, timeout=timeout) or search_brave(fq, max_results=min(5, limit), lang=lang, timeout=timeout)
         for it in items:
             it["engine"] = "foss-torrents"
         return items
@@ -1336,6 +1525,48 @@ def search_open_torrents(query: str, max_results: int = 10, lang: str = "tr", ti
     return {"ok": True, "category": "torrents", "query": q, "count": len(results[:limit]), "results": results[:limit]}
 
 
+def search_subtitles(query: str, max_results: int = 10, lang: str = "tr", timeout: int = 10) -> dict:
+    """
+    Film ve diziler için uzman altyazı araması:
+    turkcealtyazi.org, opensubtitles.org, subdl.com, subsource.net, podnapisi.net, yifysubtitles.ch
+    kaynaklarında Google + Brave + DuckDuckGo paralel araması yapar.
+    """
+    q = (query or "").strip()
+    if not q:
+        return {"ok": False, "category": "subtitles", "error": "Boş altyazı sorgusu.", "results": []}
+    limit = max(1, min(15, int(max_results or 10)))
+    is_tr = str(lang or "tr").lower().startswith("tr")
+    lang_hint = "türkçe altyazı srt" if is_tr else f"{lang} subtitle srt"
+    site_q = (
+        f"{q} {lang_hint} "
+        "(site:turkcealtyazi.org OR site:opensubtitles.org OR site:subdl.com OR site:subsource.net OR site:podnapisi.net OR site:yifysubtitles.ch)"
+    )
+
+    results = []
+    seen = set()
+
+    def _add(items: list):
+        for it in items or []:
+            k = _normalize_url_key(it.get("url", ""))
+            if k and k not in seen:
+                seen.add(k)
+                results.append(it)
+
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        futs = [
+            ex.submit(search_google, site_q, limit, lang, min(9, timeout)),
+            ex.submit(search_brave, site_q, limit, lang, min(9, timeout)),
+            ex.submit(search_duckduckgo, f"{q} {lang_hint}", limit, timeout),
+        ]
+        for fut in futs:
+            try:
+                _add(fut.result(timeout=timeout + 2))
+            except Exception:
+                pass
+
+    return {"ok": True, "category": "subtitles", "query": q, "count": len(results[:limit]), "results": results[:limit]}
+
+
 def search_internet_vertical(
     query: str,
     category: str = "web",
@@ -1344,7 +1575,7 @@ def search_internet_vertical(
     engine: str = "auto",
     timeout: int = 10,
 ) -> dict:
-    """Tek noktadan dikey internet araması (web / forums / images / videos / books / torrents)."""
+    """Tek noktadan dikey internet araması (web / forums / images / videos / books / torrents / subtitles)."""
     cat = (category or "web").strip().lower()
     if cat in ("forum", "forums", "reddit", "community", "discussion"):
         return search_forums(query, max_results=max_results, lang=lang, timeout=timeout)
@@ -1356,4 +1587,6 @@ def search_internet_vertical(
         return search_books(query, max_results=max_results, lang=lang, timeout=timeout)
     if cat in ("torrent", "torrents", "magnet", "files"):
         return search_open_torrents(query, max_results=max_results, lang=lang, timeout=timeout)
+    if cat in ("subtitle", "subtitles", "altyazi", "altyazı", "srt"):
+        return search_subtitles(query, max_results=max_results, lang=lang, timeout=timeout)
     return multi_engine_web_search(query, max_results=max_results, engine=engine, lang=lang, timeout=timeout)

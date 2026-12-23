@@ -210,20 +210,24 @@ class MusicAudioAnalyzerWorker(QThread):
                 else:
                     res["notes"].append("ℹ ace-understand veya ACE-Step model klasörü bulunamadı.")
 
-            # 2) YuE2 Transcribe (SheetSage2 + MERT-v2): ABC Nota & Akorlar
+            # 2) YuE2 / ACE Music Transcribe (SheetSage2 + MERT-v2): ABC Nota & Akorlar
             if self.do_transcribe:
-                yue_dir = MusicEngineManager.get_engine_root("yue2")
                 t_bin = None
                 t_bk = pref_backend
-                for bk in ([pref_backend] + [b for b in ("vulkan", "cuda", "cpu") if b != pref_backend]):
-                    cand = yue_dir / bk / "yue-transcribe"
-                    if cand.is_file() and os.access(cand, os.X_OK):
-                        t_bin, t_bk = cand, bk
+                t_tool_name = "yue-transcribe"
+                for eng_key, bin_name in (("yue2", "yue-transcribe"), ("ace_music", "am-transcribe")):
+                    eng_dir = MusicEngineManager.get_engine_root(eng_key)
+                    for bk in ([pref_backend] + [b for b in ("vulkan", "cuda", "cpu") if b != pref_backend]):
+                        cand = eng_dir / bk / bin_name
+                        if cand.is_file() and os.access(cand, os.X_OK):
+                            t_bin, t_bk, t_tool_name = cand, bk, bin_name
+                            break
+                    if t_bin:
                         break
 
                 ss_model = _find_music_model_file(music_root, ("sheetsage2", "sheetsage"))
                 if t_bin and ss_model:
-                    self.progress.emit(f"🎼 YuE-Transcribe çalışıyor ({t_bk.upper()}) — Melodi & Akor notaları çıkarılıyor...")
+                    self.progress.emit(f"🎼 {t_tool_name} çalışıyor ({t_bk.upper()}) — Melodi & Akor notaları çıkarılıyor...")
                     with tempfile.TemporaryDirectory(prefix="las_transcribe_") as tmp:
                         out_abc = Path(tmp) / "score.abc"
                         dev = self._resolve_device(t_bk)
@@ -235,11 +239,11 @@ class MusicAudioAnalyzerWorker(QThread):
                         proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300)
                         if out_abc.is_file():
                             res["abc_score"] = out_abc.read_text(encoding="utf-8", errors="ignore").strip()
-                            res["notes"].append("✓ ABC Nota & Akorlar çıkarıldı (yue-transcribe / SheetSage2)")
+                            res["notes"].append(f"✓ ABC Nota & Akorlar çıkarıldı ({t_tool_name} / SheetSage2)")
                         else:
-                            res["notes"].append(f"⚠ yue-transcribe çıktı üretmedi (kod {proc.returncode}): {(proc.stdout or '').strip()[-180:]}")
+                            res["notes"].append(f"⚠ {t_tool_name} çıktı üretmedi (kod {proc.returncode}): {(proc.stdout or '').strip()[-180:]}")
                 else:
-                    res["notes"].append("ℹ yue-transcribe veya SheetSage2 GGUF modeli bulunamadı.")
+                    res["notes"].append("ℹ yue-transcribe / am-transcribe veya SheetSage2 GGUF modeli bulunamadı.")
 
             self.finished_analysis.emit(res, "")
         except Exception as e:

@@ -14,7 +14,7 @@ from core.engine_installer import get_engines_root
 import psutil
 import requests
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
-from core.hardware_detector import HardwareDetector, read_drm_vram_used_gb, build_ld_library_path
+from core.hardware_detector import HardwareDetector, read_drm_vram_used_gb
 from core.gguf_metadata import analyze_model_file, estimate_llm_memory
 from core.i18n import i18n
 
@@ -674,13 +674,6 @@ class LlamaEngineManager(QObject):
         req_backend = hw_profile["backend"]
         primary_gpu = hw_profile["resolved"]["primary_key"]
         b = req_backend if req_backend in available else available[0]
-        if req_backend in ("vulkan", "cuda") and b != req_backend:
-            self.server_log.emit(i18n.pick(
-                f"[!] UYARI: llama.cpp için {req_backend.upper()} ikilisi kurulu değil; mevcut {b.upper()} ikilisine düşüldü! "
-                f"Ayarlar → Motor Yönetimi'nden llama.cpp motorunu yeniden kurabilirsiniz.",
-                f"[!] WARNING: {req_backend.upper()} llama.cpp binary is not installed; falling back to {b.upper()}! "
-                f"Reinstall llama.cpp from Settings → Engine Management for GPU acceleration.",
-            ))
 
         self.ctx_size = int(cfg.get("ctx_size", 8192))
         req_gpu_layers = 0 if (b == "cpu" or primary_gpu == "cpu") else int(cfg.get("gpu_layers", 99))
@@ -914,7 +907,7 @@ class LlamaEngineManager(QObject):
                 pass
 
         env = os.environ.copy()
-        env["LD_LIBRARY_PATH"] = build_ld_library_path(backend_dir, b, env)
+        env["LD_LIBRARY_PATH"] = f"{backend_dir}:{env.get('LD_LIBRARY_PATH', '')}"
         for ek, ev in hw_profile["env"].items():
             env[ek] = ev
 

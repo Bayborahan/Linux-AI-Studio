@@ -14,7 +14,7 @@ except Exception:
     faulthandler.enable()
 
 from PyQt6.QtWidgets import QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QStackedWidget
-from PyQt6.QtGui import QIcon
+from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
 from PyQt6.QtCore import Qt, QTimer, pyqtSlot
 
 from ui.styles import get_stylesheet
@@ -54,6 +54,7 @@ from core.hardware_detector import HardwareDetector
 from core.engine_installer import has_any_engine_installed, get_missing_engines_for_task, ENGINES_CATALOG
 from ui.widgets.engine_setup_dialog import EngineSetupDialog, ensure_gui_privilege_prompter
 from ui.widgets.app_update_dialog import UpdateCheckThread, AppUpdateDialog
+from ui.widgets.command_palette import CommandPaletteDialog
 
 
 def detect_linux_theme(app: QApplication) -> str:
@@ -128,6 +129,11 @@ class LinuxAIStudio(QMainWindow):
                 self.sidebar.llm_card.set_target_model(os.path.basename(self._last_drawer_llm_path))
         self.models_view.selected_llm_changed.connect(self._on_models_llm_selected)
         self.chat_view.open_models_requested.connect(lambda: self.sidebar._handle_click(PAGE_MODELS))
+        self.chat_view.load_llm_requested.connect(self._load_specific_llm)
+        self.chat_view.unload_llm_requested.connect(self.llm_engine.stop_server)
+        self.sidebar.set_compact(bool(self.config.get("sidebar_compact", False)), emit_signal=False)
+        self.sidebar.compact_toggled.connect(lambda c: self.config.set("sidebar_compact", bool(c)))
+        QShortcut(QKeySequence("Ctrl+K"), self).activated.connect(self._open_command_palette)
         self.chat_view.studio_bridge_requested.connect(self._bridge_chat_to_studio)
         self.chat_view.studio_media_generated.connect(self._on_chat_studio_media_generated)
         self.chat_view.studio_open_result_requested.connect(self._on_chat_open_studio_result)
@@ -610,18 +616,129 @@ class LinuxAIStudio(QMainWindow):
         elif category == "photo" and hasattr(self.photo_view, "select_model_by_path"):
             self.photo_view.select_model_by_path(model_path)
 
+    def _toggle_dark_light_theme(self):
+        cur = str(self.config.get("theme", "auto")).lower()
+        if cur == "auto":
+            app = QApplication.instance()
+            resolved = detect_linux_theme(app) if app else "dark"
+            nxt = "light" if resolved == "dark" else "dark"
+        else:
+            nxt = "light" if cur == "dark" else "dark"
+        self.config.set("theme", nxt)
+        self.apply_theme_and_font(nxt, self.config.get_font_sizes())
+
+    def _build_command_palette_actions(self) -> list[dict]:
+        cat_nav = i18n.pick("Sekme", "Tab")
+        cat_act = i18n.pick("Aksiyon", "Action")
+        cat_mdl = i18n.pick("LLM Model", "LLM Model")
+        actions = [
+            {
+                "id": f"nav_{idx}",
+                "category": cat_nav,
+                "title": name,
+                "subtitle": i18n.pick("Sekmesine geç", "Switch to tab"),
+                "keywords": f"tab sekme git {name}",
+                "callback": lambda i=idx: self.sidebar._handle_click(i),
+            }
+            for name, idx, _ in self.sidebar._get_nav_items()
+        ]
+        actions.extend([
+            {
+                "id": "act_new_chat",
+                "category": cat_act,
+                "title": i18n.pick("Yeni Sohbet Başlat", "Start New Chat"),
+                "subtitle": i18n.pick("Temiz sohbet oturumu aç", "Open a clean chat session"),
+                "keywords": "yeni sohbet new chat clear",
+                "callback": lambda: (self.sidebar._handle_click(PAGE_CHAT), self.chat_view._new_chat()),
+            },
+            {
+                "id": "act_doctor",
+                "category": cat_act,
+                "title": i18n.pick("Sistem Doktorunu Çalıştır", "Run System Doctor"),
+                "subtitle": i18n.pick("Sıcaklık, RAM, disk ve servis teşhisi", "Scan temps, RAM, disk & services"),
+                "keywords": "doktor doctor sistem system ram cpu gpu",
+                "callback": lambda: (self.sidebar._handle_click(PAGE_CHAT), self.chat_view._run_quick_system_doctor()),
+            },
+            {
+                "id": "act_personas",
+                "category": cat_act,
+                "title": i18n.pick("Özel Asistan Kişilikleri", "Custom Assistant Personas"),
+                "subtitle": i18n.pick("Özel sistem promptlarını ekle / düzenle", "Manage custom system prompts"),
+                "keywords": "persona kisilik prompt sablon template",
+                "callback": lambda: (self.sidebar._handle_click(PAGE_CHAT), self.chat_view._open_persona_dialog()),
+            },
+            {
+                "id": "act_sidebar",
+                "category": cat_act,
+                "title": i18n.pick("Yan Menüyü Daralt / Genişlet", "Toggle Compact Sidebar"),
+                "subtitle": i18n.pick("Sadece ikonlu kompakt görünüm", "Icon-only compact sidebar mode"),
+                "keywords": "sidebar menu daralt genislet compact",
+                "callback": lambda: self.sidebar.set_compact(not self.sidebar.is_compact()),
+            },
+            {
+                "id": "act_theme",
+                "category": cat_act,
+                "title": i18n.pick("Koyu / Açık Tema Değiştir", "Toggle Dark / Light Theme"),
+                "subtitle": i18n.pick("Uygulama temasını anında değiştir", "Switch application theme immediately"),
+                "keywords": "tema theme dark light koyu acik",
+                "callback": self._toggle_dark_light_theme,
+            },
+        ])
+        if self.llm_engine.is_running() or self.llm_engine.is_loading():
+            actions.append({
+                "id": "mdl_unload",
+                "category": cat_mdl,
+                "title": i18n.pick("Aktif LLM Modelini Bellekten Boşalt", "Unload Active LLM Model"),
+                "subtitle": self.llm_engine.current_model_name or "",
+                "keywords": "unload bosalt durdur stop vram ram",
+                "callback": self.llm_engine.stop_server,
+            })
+        llm_dir = (self.config.get("paths", {}) or {}).get("llm", "")
+        found = ModelScanner.scan_directory(llm_dir, category="llm") if llm_dir else []
+        for item in found[:12]:
+            mp = item.get("path", "")
+            mname = item.get("name") or os.path.basename(mp)
+            sz = item.get("size_str") or ""
+            actions.append({
+                "id": f"mdl_{mp}",
+                "category": cat_mdl,
+                "title": i18n.pick(f"Yükle: {mname}", f"Load: {mname}"),
+                "subtitle": sz,
+                "keywords": f"load yukle model llm {mname}",
+                "callback": lambda p=mp: (self.sidebar._handle_click(PAGE_CHAT), self._load_specific_llm(p)),
+            })
+        return actions
+
+    def _open_command_palette(self):
+        dlg = CommandPaletteDialog(self._build_command_palette_actions(), parent=self)
+        dlg.exec()
+
     def _shutdown_services(self):
-        self.models_view.flush_pending_saves()
-        if hasattr(self, "chat_view") and hasattr(self.chat_view, "mcp_mgr") and self.chat_view.mcp_mgr:
-            self.chat_view.mcp_mgr.shutdown_all()
+        def _safe(fn):
+            try:
+                fn()
+            except Exception as exc:
+                get_logger("main").debug("Kapanış temizliği uyarısı: %s", exc)
+
+        _safe(self.models_view.flush_pending_saves)
+        if hasattr(self, "chat_view"):
+            _safe(self.chat_view.cancel_stream)
+            if getattr(self.chat_view, "mcp_mgr", None):
+                _safe(self.chat_view.mcp_mgr.shutdown_all)
+        for view_name in ("music_view", "photo_view", "video_view"):
+            view = getattr(self, view_name, None)
+            eng = getattr(view, "engine_mgr", None) if view is not None else None
+            if eng is not None and hasattr(eng, "stop_generation"):
+                _safe(eng.stop_generation)
         if hasattr(self, "mini_player_bar"):
-            self.mini_player_bar.stop_and_hide()
+            _safe(self.mini_player_bar.stop_and_hide)
         if hasattr(self, "hf_view"):
-            self.hf_view.shutdown()
-        self.api_gateway.stop()
-        self.llm_engine.stop_server()
-        self.llm_engine.shutdown_poller()
-        self.tray_manager.tray_icon.hide()
+            _safe(self.hf_view.shutdown)
+        _safe(self.api_gateway.stop)
+        _safe(self.llm_engine.stop_server)
+        _safe(self.llm_engine.shutdown_poller)
+        if hasattr(self, "tray_manager") and getattr(self.tray_manager, "tray_icon", None):
+            _safe(self.tray_manager.tray_icon.hide)
 
     def closeEvent(self, event):
         self.models_view.flush_pending_saves()

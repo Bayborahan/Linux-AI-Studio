@@ -200,12 +200,14 @@ class SettingsView(QWidget):
         self._app_upd_thread = None
         self.app_version_lbl = QLabel()
         self.app_version_lbl.setProperty("role", "muted")
+        self.app_version_lbl.setWordWrap(True)
         upd_row.addWidget(self.app_version_lbl, 1)
         self.app_update_check_btn = QPushButton()
         self.app_update_check_btn.clicked.connect(self._check_app_update_manual)
         upd_row.addWidget(self.app_update_check_btn)
         self.app_update_install_btn = QPushButton()
         self.app_update_install_btn.setProperty("class", "primary-btn")
+        self.app_update_install_btn.setIcon(load_svg_icon("music_download.svg", "#ffffff", 14))
         self.app_update_install_btn.setVisible(False)
         self.app_update_install_btn.clicked.connect(self._open_app_update_dialog)
         upd_row.addWidget(self.app_update_install_btn)
@@ -347,13 +349,16 @@ class SettingsView(QWidget):
         cur = info.get("current_version") or get_current_version()
         if not info.get("ok"):
             err = info.get("error", "")
-            self.app_version_lbl.setText(i18n.pick(f"Sürüm v{cur} — Kontrol başarısız: {err}", f"Version v{cur} — Check failed: {err}"))
+            msg = i18n.pick(f"Sürüm v{cur} — Kontrol başarısız: {err}", f"Version v{cur} — Check failed: {err}")
+            self.app_version_lbl.setText(msg)
+            self.app_version_lbl.setToolTip(msg)
             self.app_update_install_btn.setVisible(False)
             return
         if info.get("update_available"):
             nv = info.get("latest_version", "")
             self.app_version_lbl.setText(i18n.pick(f"Sürüm v{cur} → Yeni sürüm hazır: v{nv}", f"Version v{cur} → New version available: v{nv}"))
-            self.app_update_install_btn.setText(i18n.pick(f"⬇ v{nv} Güncelle", f"⬇ Update to v{nv}"))
+            self.app_version_lbl.setToolTip("")
+            self.app_update_install_btn.setText(i18n.pick(f"v{nv} Güncelle", f"Update to v{nv}"))
             self.app_update_install_btn.setVisible(True)
         else:
             self.app_version_lbl.setText(i18n.pick(f"Sürüm v{cur} — Uygulama güncel ✓", f"Version v{cur} — Up to date ✓"))
@@ -598,8 +603,9 @@ class SettingsView(QWidget):
         self.gh_token_edit = QLineEdit()
         self.gh_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.gh_token_edit.setText(str(self.config.get("github_token", "") or ""))
-        self.gh_token_eye_btn = QPushButton("👁")
+        self.gh_token_eye_btn = QPushButton()
         self.gh_token_eye_btn.setProperty("class", "mini-btn")
+        self.gh_token_eye_btn.setIcon(load_svg_icon("photo_eye.svg", "#cbd5e1", 14))
         self.gh_token_eye_btn.setCheckable(True)
         self.gh_token_eye_btn.setFixedWidth(34)
         self.gh_token_eye_btn.toggled.connect(
@@ -792,8 +798,8 @@ class SettingsView(QWidget):
         self.lbl_web_search_title.setText(i18n.pick("🌐 Canlı İnternet Arama & Özel SearXNG", "🌐 Live Web Search & Custom SearXNG"))
         self.lbl_searxng.setText(i18n.pick("Özel SearXNG URL:", "Custom SearXNG URL:"))
         self.lbl_searxng_hint.setText(i18n.pick(
-            "Opsiyonel: Kendi yerel/özel SearXNG sunucunuzu girerseniz sohbet arama motoru (web, forum, görsel, video, kitap, files/torrent) 1. sırada sizin sunucunuzu kullanır; boşsa DuckDuckGo + Bing + açık SearXNG + Openverse/Archive/Reddit otomatik çalışır.",
-            "Optional: Enter your own local/private SearXNG URL to prioritize it across web, forum, image, video, book, and files/torrent search; leave empty to use DuckDuckGo + Bing + public SearXNG + Openverse/Archive/Reddit automatically.",
+            "Opsiyonel: Kendi yerel/özel SearXNG sunucunuzu girerseniz sohbet arama motoru (web, altyazı, forum, görsel, video, kitap, files/torrent) 1. sırada sizin sunucunuzu kullanır; boşsa Google + Brave + DuckDuckGo + açık SearXNG + Openverse/Archive/Reddit otomatik çalışır.",
+            "Optional: Enter your own local/private SearXNG URL to prioritize it across web, subtitle, forum, image, video, book, and files/torrent search; leave empty to use Google + Brave + DuckDuckGo + public SearXNG + Openverse/Archive/Reddit automatically.",
         ))
         self.lbl_hw_info.setText(i18n.tr("settings.hw_info", ""))
         self.lbl_engines_title.setText(i18n.tr("settings.engines_title", "Kurulu Motorlar"))

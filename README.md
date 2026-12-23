@@ -31,7 +31,7 @@ flowchart LR
     CORE["Lightweight Python Core (7 deps)<br/>Command Safety • Binary Model Inspector • 6x Downloader<br/>Audio QA Gate • SQLite FTS5 RAG • Rotating Logger"]
     GW["Hybrid Local API Gateway<br/>OpenAI /v1/* + Ollama /api/*<br/>HMAC Auth • Local CORS • Size Limits"]
     HW["Linux Hardware Manager<br/>/sys/class/drm VRAM+GTT (APU/iGPU)<br/>Per-Studio Multi-GPU Allocation"]
-    ENG["Native C++ / Rust Engines<br/>llama.cpp • stable-diffusion.cpp • ltx.cpp<br/>ACE-Step • YuE 2 • HeartMuLa • LeVo 2 • MiniMax 3 • Cortiq"]
+    ENG["Native C++ / Rust Engines<br/>llama.cpp • stable-diffusion.cpp • ltx.cpp<br/>ACE Music Flash • ACE-Step • YuE 2 • HeartMuLa • LeVo 2 • MiniMax 3 • Cortiq"]
 
     UI --> CORE
     UI --> GW
@@ -47,7 +47,7 @@ flowchart LR
 | Workspace | Core Highlights |
 | :--- | :--- |
 | **💬 Chat & Agent Terminal** | Native OpenAI Tool Calling (`run_terminal`) with shell-aware **Command Safety Engine**, collapsible `<think>` cards, live **SVG**, **Mermaid**, **HTML**, **CSV/JSON Table**, **Diff/Patch**, **LaTeX Math**, **Paint Canvas**, runnable **Python + Plot** cards, **Screen-to-Vision Capture**, **Local TTS**, `Ctrl+F` search, and **FTS5 RAG**. |
-| **🎵 Music Studio** | 6 local engines (**ACE-Step 1.5, YuE 2, HeartMuLa, LeVo 2, MiniMax 3, Cortiq**), **Dual Seed (`lm_seed` ≠ `seed`)**, **Audio QA Gate**, **Live Lyrics–Duration & Conflict Analyzer**, **-14 LUFS Reference Preprocessing**, **4/6-Stem Live Zero-Drift Mixer**, **Zoomable MIDI Piano Roll**, and **Studio Mastering**. |
+| **🎵 Music Studio** | 7 local engines (**ACE Music V1 Flash, ACE-Step 1.5, YuE 2, HeartMuLa, LeVo 2, MiniMax 3, Cortiq**), **Dual Seed (`lm_seed` ≠ `seed`)**, **Audio QA Gate**, **Live Lyrics–Duration & Conflict Analyzer**, **-14 LUFS Reference Preprocessing**, **4/6-Stem Live Zero-Drift Mixer**, **Zoomable MIDI Piano Roll**, and **Studio Mastering**. |
 | **🎨 Photo Studio** | **Multi-Reference (1–4 images)** face/scene transfer, **Multi-LoRA Stack**, **Outpainting (Uncrop)**, **Inpaint Mask Brush** with 100% outside-mask pixel preservation, **Split Compare**, **ESRGAN / 2x Upscale**, **Model-Aware Prompt Enhancer**, **8 Live Filters**, and **Full PNG Recipe Restore**. |
 | **🎬 Video & Hub** | **Wan 2.1/2.2, HunyuanVideo, MiniMax-H3** (`sd.cpp`) & native **ltx.cpp**, binary header **Model Inspector** (`.gguf/.cmf/.safetensors/.onnx`), **Hugging Face Hub** with **6x Sequential-Write Downloader**, and auto-starting **OpenAI + Ollama API Gateway**. |
 
@@ -101,7 +101,7 @@ flowchart LR
 | **llama.cpp** (`llama-server`) | CPU, Vulkan, CUDA | Local LLM chat, native tool calling, and internal API |
 | **stable-diffusion.cpp** (`sd-cli`) | CPU, Vulkan, CUDA | Image & video synthesis, multi-ref (`-r`), multi-LoRA, inpaint/outpaint, upscale |
 | **ltx.cpp** (`ltx-generate`) | CPU, Vulkan, CUDA | Native C++ LTX-Video / LTX-2 video generation |
-| **Music Engines** (`ACE-Step, YuE 2, HeartMuLa, LeVo 2, MiniMax 3`) | CPU, Vulkan, CUDA | Music generation, cover/reference audio, score/chord/lyric analysis |
+| **Music Engines** (`ACE Music V1 Flash, ACE-Step, YuE 2, HeartMuLa, LeVo 2, MiniMax 3`) | CPU, Vulkan, CUDA | Music generation, cover/reference audio, score/chord/lyric analysis |
 | **Cortiq CMF** (`cortiq`) | Vulkan (wgpu), CUDA, CPU | Single-file `.cmf` zero-copy mmap multimodal models |
 
 ---
@@ -118,7 +118,7 @@ cd Linux-AI-Studio
 `./run.sh` automatically creates a Python `venv` and installs the 7 packages in `requirements.txt`. On first launch, use the **Engine Setup Wizard** (or **Settings → Engine Management**) to download/build only the engines you need.
 
 ### System Packages (`.deb` / `.rpm`) & Desktop Shortcut
-* Automated Debian/Ubuntu (`.deb`) and Fedora/openSUSE/RHEL (`.rpm`) builds are published on [GitHub Releases](https://github.com/Bayborahan/Linux-AI-Studio/releases).
+* Automated Debian/Ubuntu (`.deb`) and Fedora/openSUSE/RHEL (`.rpm`) builds are published on [GitHub Releases](https://github.com/Bayborahan/Linux-AI-Studio/releases). Packages bundle a **self-contained Python + PyQt6 runtime** directly inside `/opt/linux-ai-studio/runtime`, requiring zero host `python3`/`pip`/`venv` dependencies.
 * To add an application launcher icon from a source checkout:
   ```bash
   ./packaging/install_local_shortcut.sh

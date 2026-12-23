@@ -1,6 +1,11 @@
 import os
 import json
+import tempfile
+import threading
 from pathlib import Path
+from core.logger import get_logger
+
+logger = get_logger("config_manager")
 
 DEFAULT_CONFIG_PATH = os.path.expanduser("~/.config/linux_ai_studio/config.json")
 
@@ -23,6 +28,7 @@ class ConfigManager:
         return cls._instance
 
     def _init(self):
+        self._lock = threading.RLock()
         self.config_file = Path(DEFAULT_CONFIG_PATH)
         try:
             self.config_file.parent.mkdir(parents=True, exist_ok=True)
@@ -76,49 +82,73 @@ class ConfigManager:
                 base[k] = v
 
     def load(self):
-        if self.config_file.exists():
-            try:
-                with open(self.config_file, "r", encoding="utf-8") as f:
-                    saved = json.load(f)
-                    if isinstance(saved, dict):
-                        # Eski tekil font_size ayarını yeni bölgesel yapıya taşı
-                        if "font_size" in saved and "font_sizes" not in saved:
-                            old_sz = int(saved["font_size"])
-                            saved["font_sizes"] = {
-                                "ui": old_sz,
-                                "sidebar": old_sz,
-                                "chat": old_sz,
-                                "models": old_sz,
-                                "terminal": max(old_sz - 1, 10)
-                            }
-                        self._deep_merge(self.data, saved)
-            except Exception as e:
-                print(f"[!] Yapılandırma yüklenirken hata: {e}")
-        else:
-            self.save()
+        with self._lock:
+            if self.config_file.exists():
+                try:
+                    with open(self.config_file, "r", encoding="utf-8") as f:
+                        saved = json.load(f)
+                        if isinstance(saved, dict):
+                            # Eski tekil font_size ayarını yeni bölgesel yapıya taşı
+                            if "font_size" in saved and "font_sizes" not in saved:
+                                old_sz = int(saved["font_size"])
+                                saved["font_sizes"] = {
+                                    "ui": old_sz,
+                                    "sidebar": old_sz,
+                                    "chat": old_sz,
+                                    "models": old_sz,
+                                    "terminal": max(old_sz - 1, 10)
+                                }
+                            self._deep_merge(self.data, saved)
+                except Exception as e:
+                    logger.warning("Yapılandırma yüklenirken hata: %s", e)
+            else:
+                self.save()
 
     def save(self):
-        try:
-            with open(self.config_file, "w", encoding="utf-8") as f:
-                json.dump(self.data, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            print(f"[!] Yapılandırma kaydedilirken hata: {e}")
+        with self._lock:
+            tmp_path = None
+            try:
+                self.config_file.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_path = tempfile.mkstemp(
+                    prefix=".config_", suffix=".tmp", dir=str(self.config_file.parent)
+                )
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(self.data, f, indent=2, ensure_ascii=False)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, self.config_file)
+                tmp_path = None
+            except Exception as e:
+                logger.warning("Yapılandırma kaydedilirken hata: %s", e)
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
 
     def get(self, key, default=None):
-        return self.data.get(key, default)
+        with self._lock:
+            return self.data.get(key, default)
 
     def get_font_sizes(self) -> dict:
-        fs = dict(DEFAULT_FONT_SIZES)
-        saved = self.data.get("font_sizes", {})
-        if isinstance(saved, dict):
-            for k in fs:
-                if k in saved:
-                    fs[k] = int(saved[k])
-        return fs
+        with self._lock:
+            fs = dict(DEFAULT_FONT_SIZES)
+            saved = self.data.get("font_sizes", {})
+            if isinstance(saved, dict):
+                for k in fs:
+                    if k in saved:
+                        fs[k] = int(saved[k])
+            return fs
 
     def set(self, key, value):
-        self.data[key] = value
-        self.save()
+        with self._lock:
+            self.data[key] = value
+            self.save()
 
 
 def get_autostart_file() -> Path:

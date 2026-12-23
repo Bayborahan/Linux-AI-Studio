@@ -511,16 +511,24 @@ class LibraryManager:
             "indexed_at": int(time.time()),
         }
 
+        rel_dir_tokens = ""
+        try:
+            rel_p = os.path.relpath(os.path.dirname(ap), root)
+            if rel_p and rel_p != ".":
+                rel_dir_tokens = re.sub(r"[\\/_.\-]+", " ", rel_p).strip()
+        except Exception:
+            rel_dir_tokens = ""
+
         if category == "ebooks":
             eb = extract_ebook_text(ap, max_chars=2400)
             row["title"] = eb.get("title") or row["title"]
             row["author"] = eb.get("author") or ""
-            row["excerpt"] = (eb.get("text") or "")[:1200]
+            row["excerpt"] = " ".join(x for x in (rel_dir_tokens, (eb.get("text") or "")[:1200]) if x)[:1400]
             row["meta_json"] = json.dumps({"chapters": eb.get("chapters", 0), "format": eb.get("format", "")}, ensure_ascii=False)
 
         elif category == "office":
             of = extract_office_text(ap, max_chars=2400)
-            row["excerpt"] = (of.get("text") or "")[:1200]
+            row["excerpt"] = " ".join(x for x in (rel_dir_tokens, (of.get("text") or "")[:1200]) if x)[:1400]
             row["meta_json"] = json.dumps({"sheets_or_slides": of.get("sheets_or_slides", 0), "format": of.get("format", "")}, ensure_ascii=False)
 
         elif category == "music":
@@ -540,7 +548,7 @@ class LibraryManager:
             row["album"] = pm.get("album") or Path(ap).parent.name
             row["year"] = pm.get("year") or ""
             row["duration_sec"] = float(pm.get("duration_sec") or 0.0)
-            row["excerpt"] = " ".join(x for x in (artist, title, row["album"], pm.get("genre", "")) if x)
+            row["excerpt"] = " ".join(x for x in (rel_dir_tokens, artist, title, row["album"], pm.get("genre", "")) if x)
             row["meta_json"] = json.dumps({"genre": pm.get("genre", "")}, ensure_ascii=False)
 
         elif category in ("movies", "series"):
@@ -565,7 +573,7 @@ class LibraryManager:
                 "embedded_subs": pm.get("embedded_subs") or [],
             }
             sub_langs = sorted({s.get("lang", "") for s in subs if s.get("lang")} | {s.get("lang", "") for s in meta_obj["embedded_subs"] if s.get("lang")})
-            row["excerpt"] = " ".join(x for x in (row["series_name"], clean_t, yr, " ".join(sub_langs)) if x)
+            row["excerpt"] = " ".join(x for x in (rel_dir_tokens, row["series_name"], clean_t, yr, " ".join(sub_langs)) if x)
             row["meta_json"] = json.dumps(meta_obj, ensure_ascii=False)
 
         elif category == "fonts":
@@ -655,52 +663,130 @@ class LibraryManager:
                 ).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
+    @staticmethod
+    def _fold_search_text(text: str) -> str:
+        s = (text or "").replace("İ", "i").replace("I", "i").lower()
+        tr_map = str.maketrans("çğıöşü", "cgiosu")
+        s = s.translate(tr_map)
+        s = re.sub(r"[^\w\s]+", " ", s)
+        return re.sub(r"\s+", " ", s).strip()
+
     def search(self, query: str, category: str = "", limit: int = 25) -> list:
         q = (query or "").strip()
         if not q:
             return self.list_items(category=category, limit=limit)
 
-        tokens = [re.sub(r'["\'*():^]', "", tok) for tok in q.split() if tok.strip()]
-        tokens = [t for t in tokens if t]
-        fts_q = " AND ".join(f'"{t}"*' for t in tokens) if tokens else ""
+        _noise = {
+            "film", "filmi", "filmini", "dizi", "dizisi", "bolum", "bolumu", "sarki", "sarkisi",
+            "kitap", "kitabi", "ac", "oynat", "izle", "cal", "movie", "series", "episode", "song", "play", "open",
+        }
+        raw_tokens = [re.sub(r'["\'*():^]', "", tok) for tok in re.split(r"[\s._\-/\\]+", q) if tok.strip()]
+        raw_tokens = [t for t in raw_tokens if t]
+        folded_all = [self._fold_search_text(t) for t in raw_tokens if self._fold_search_text(t)]
+        meaningful = [t for t, ft in zip(raw_tokens, folded_all) if ft not in _noise]
+        tokens = meaningful if meaningful else raw_tokens
+        folded_tokens = [self._fold_search_text(t) for t in tokens if self._fold_search_text(t)]
+
+        fts_and = " AND ".join(f'"{t}"*' for t in tokens) if tokens else ""
+        fts_or = " OR ".join(f'"{t}"*' for t in tokens) if len(tokens) > 1 else ""
+        has_cat = bool(category and category in CATEGORY_BY_KEY)
+
+        def _score_item(item: dict) -> tuple:
+            t_fold = self._fold_search_text(item.get("title", ""))
+            n_fold = self._fold_search_text(item.get("name", ""))
+            p_fold = self._fold_search_text(item.get("path", ""))
+            blob = " ".join(
+                self._fold_search_text(str(item.get(k, "")))
+                for k in ("title", "name", "path", "author", "album", "series_name", "excerpt")
+            )
+            hits = sum(1 for ft in folded_tokens if ft in blob)
+            title_hits = sum(1 for ft in folded_tokens if ft in t_fold or ft in n_fold)
+            path_hits = sum(1 for ft in folded_tokens if ft in p_fold)
+            return (hits, title_hits, path_hits)
 
         results = []
         with self._lock, self._connect() as conn:
-            if fts_q:
+            # 1) FTS5 sıkı AND araması
+            if fts_and:
                 try:
-                    if category and category in CATEGORY_BY_KEY:
+                    if has_cat:
                         rows = conn.execute("""
                             SELECT li.* FROM library_fts f
                             JOIN library_items li ON li.id = f.rowid
                             WHERE library_fts MATCH ? AND li.category = ?
                             ORDER BY bm25(library_fts) LIMIT ?
-                        """, (fts_q, category, int(limit))).fetchall()
+                        """, (fts_and, category, int(limit))).fetchall()
                     else:
                         rows = conn.execute("""
                             SELECT li.* FROM library_fts f
                             JOIN library_items li ON li.id = f.rowid
                             WHERE library_fts MATCH ?
                             ORDER BY bm25(library_fts) LIMIT ?
-                        """, (fts_q, int(limit))).fetchall()
+                        """, (fts_and, int(limit))).fetchall()
                     results = [self._row_to_dict(r) for r in rows]
                 except sqlite3.OperationalError:
                     results = []
 
-            if not results:
-                like_pat = f"%{q}%"
-                if category and category in CATEGORY_BY_KEY:
-                    rows = conn.execute("""
-                        SELECT * FROM library_items
-                        WHERE category = ? AND (title LIKE ? OR name LIKE ? OR author LIKE ? OR album LIKE ? OR series_name LIKE ? OR excerpt LIKE ?)
-                        ORDER BY title COLLATE NOCASE ASC LIMIT ?
-                    """, (category, like_pat, like_pat, like_pat, like_pat, like_pat, like_pat, int(limit))).fetchall()
-                else:
-                    rows = conn.execute("""
-                        SELECT * FROM library_items
-                        WHERE title LIKE ? OR name LIKE ? OR author LIKE ? OR album LIKE ? OR series_name LIKE ? OR excerpt LIKE ?
-                        ORDER BY title COLLATE NOCASE ASC LIMIT ?
-                    """, (like_pat, like_pat, like_pat, like_pat, like_pat, like_pat, int(limit))).fetchall()
+            # 2) Token bazlı LIKE araması (path / alt klasör adları dahil — yeniden indeksleme olmadan da bulur!)
+            if not results and tokens:
+                conds = []
+                params = []
+                if has_cat:
+                    conds.append("category = ?")
+                    params.append(category)
+                tok_clauses = []
+                for tok in tokens[:5]:
+                    lp = f"%{tok}%"
+                    tok_clauses.append(
+                        "(title LIKE ? OR name LIKE ? OR path LIKE ? OR author LIKE ? OR album LIKE ? OR series_name LIKE ? OR excerpt LIKE ?)"
+                    )
+                    params.extend([lp] * 7)
+                sql_and = "SELECT * FROM library_items WHERE " + " AND ".join(conds + tok_clauses) + " ORDER BY title COLLATE NOCASE ASC LIMIT ?"
+                rows = conn.execute(sql_and, params + [int(limit)]).fetchall()
                 results = [self._row_to_dict(r) for r in rows]
+
+            # 3) FTS5 gevşek OR araması (çok kelimeli sorgularda en yüksek eşleşmeli sonuçları öne al)
+            if not results and fts_or:
+                try:
+                    if has_cat:
+                        rows = conn.execute("""
+                            SELECT li.* FROM library_fts f
+                            JOIN library_items li ON li.id = f.rowid
+                            WHERE library_fts MATCH ? AND li.category = ?
+                            ORDER BY bm25(library_fts) LIMIT ?
+                        """, (fts_or, category, max(int(limit) * 2, 40))).fetchall()
+                    else:
+                        rows = conn.execute("""
+                            SELECT li.* FROM library_fts f
+                            JOIN library_items li ON li.id = f.rowid
+                            WHERE library_fts MATCH ?
+                            ORDER BY bm25(library_fts) LIMIT ?
+                        """, (fts_or, max(int(limit) * 2, 40))).fetchall()
+                    cands = [self._row_to_dict(r) for r in rows]
+                    cands.sort(key=_score_item, reverse=True)
+                    results = [c for c in cands if _score_item(c)[0] > 0][:int(limit)]
+                except sqlite3.OperationalError:
+                    results = []
+
+            # 4) Türkçe / aksan duyarsız alt klasör + dosya adı taraması (ör. "yuzuklerin" <-> "Yüzüklerin")
+            if not results and folded_tokens:
+                if has_cat:
+                    all_rows = conn.execute(
+                        "SELECT * FROM library_items WHERE category = ? LIMIT 4000", (category,)
+                    ).fetchall()
+                else:
+                    all_rows = conn.execute("SELECT * FROM library_items LIMIT 4000").fetchall()
+                scored = []
+                for r in all_rows:
+                    d = self._row_to_dict(r)
+                    sc = _score_item(d)
+                    if sc[0] > 0:
+                        scored.append((sc, d))
+                scored.sort(key=lambda x: x[0], reverse=True)
+                # Tüm tokenları eşleştiren varsa sadece onları önceliklendir
+                full_matches = [d for sc, d in scored if sc[0] == len(folded_tokens)]
+                results = (full_matches or [d for _, d in scored])[:int(limit)]
+
         return results
 
     def get_item_by_path(self, file_path: str) -> Optional[dict]:

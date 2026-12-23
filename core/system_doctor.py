@@ -7,7 +7,9 @@ import os
 import platform
 import shutil
 import subprocess
+import sys
 import time
+from pathlib import Path
 
 try:
     import psutil
@@ -92,6 +94,57 @@ def _disk_summary() -> list:
     return out
 
 
+def _runtime_summary() -> dict:
+    """Aktif Python çalışma ortamının (dahili runtime / venv / sistem) sağlığını raporlar."""
+    exe = sys.executable or ""
+    proj_root = Path(__file__).resolve().parent.parent
+    mode = "system"
+    if str(proj_root / "runtime") in exe:
+        mode = "bundled_runtime"
+    elif sys.prefix != getattr(sys, "base_prefix", sys.prefix):
+        mode = "venv"
+    return {
+        "mode": mode,
+        "python_version": platform.python_version(),
+        "executable": exe,
+        "prefix": sys.prefix,
+    }
+
+
+def _ai_engines_summary() -> dict:
+    """Kurulu ve eksik C++/Rust çıkarım motorlarını hızlıca özetler."""
+    try:
+        from core.engine_installer import ENGINES_CATALOG, is_engine_installed, get_installed_version
+        installed = {}
+        missing = []
+        for eng_id in ENGINES_CATALOG:
+            if is_engine_installed(eng_id):
+                installed[eng_id] = get_installed_version(eng_id) or "installed"
+            else:
+                missing.append(eng_id)
+        return {"installed": installed, "missing": missing, "installed_count": len(installed), "total": len(ENGINES_CATALOG)}
+    except Exception:
+        return {}
+
+
+def _gpu_summary() -> list:
+    """Linux GPU / APU (VRAM+GTT) özetini döndürür."""
+    try:
+        from core.hardware_detector import HardwareDetector
+        out = []
+        for g in (HardwareDetector.get_gpu_details() or []):
+            out.append({
+                "index": g.get("index", 0),
+                "name": g.get("name", "GPU"),
+                "vendor": g.get("vendor", ""),
+                "effective_vram_gb": round(float(g.get("effective_vram_gb") or 0.0), 1),
+                "is_igpu": bool(g.get("is_igpu", False)),
+            })
+        return out
+    except Exception:
+        return []
+
+
 def run_system_doctor(focus: str = "all") -> dict:
     """Kapsamlı, güvenli, salt-okunur Linux sistem sağlık teşhis raporu üretir."""
     f = (focus or "all").strip().lower()
@@ -105,6 +158,7 @@ def run_system_doctor(focus: str = "all") -> dict:
             "arch": platform.machine(),
             "cpu_cores": os.cpu_count() or 0,
         },
+        "python_runtime": _runtime_summary(),
         "warnings": [],
     }
 
@@ -159,5 +213,15 @@ def run_system_doctor(focus: str = "all") -> dict:
     if f in ("all", "network"):
         net_brief = _run_ro(["ip", "-brief", "addr"], timeout=3)
         report["network_interfaces"] = net_brief[:1200]
+
+    if f in ("all", "performance", "thermals", "ai"):
+        gpus = _gpu_summary()
+        if gpus:
+            report["gpus"] = gpus
+
+    if f in ("all", "engines", "ai"):
+        eng = _ai_engines_summary()
+        if eng:
+            report["engines"] = eng
 
     return report

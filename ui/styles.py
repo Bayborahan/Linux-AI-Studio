@@ -1455,4 +1455,133 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
     border-radius: 6px;
     padding: 8px;
 }}
+
+/* ---- DARALTILABİLİR SOL MENÜ (Compact Sidebar) ---- */
+#SidebarWidget[compact="true"] {{
+    min-width: 64px;
+    max-width: 64px;
+}}
+
+#SidebarWidget[compact="true"] QPushButton[class="nav-button"] {{
+    text-align: center;
+    padding: 10px 6px;
+    margin: 2px 6px;
+}}
+
+/* ---- MODERN SOHBET COMPOSER, KARŞILAMA, ARAÇ KARTI & AKILLI KAYDIRMA ---- */
+QFrame[class="composer-card"] {{
+    background-color: {bg_surface};
+    border: 1px solid {border};
+    border-radius: 12px;
+}}
+
+QFrame[class="composer-card"] QTextEdit#ChatInput {{
+    background-color: transparent;
+    border: none;
+    padding: 4px 6px;
+}}
+
+QListWidget[class="slash-popup"] {{
+    background-color: {bg_surface};
+    border: 1px solid {accent};
+    border-radius: 8px;
+    padding: 4px;
+}}
+
+QListWidget[class="slash-popup"]::item {{
+    padding: 6px 10px;
+    border-radius: 5px;
+}}
+
+QListWidget[class="slash-popup"]::item:selected {{
+    background-color: {accent};
+    color: #ffffff;
+}}
+
+QFrame[class="welcome-panel"] {{
+    background-color: transparent;
+    border: none;
+}}
+
+QPushButton[class="welcome-card-btn"] {{
+    background-color: {bg_surface};
+    color: {text};
+    border: 1px solid {border};
+    border-radius: 10px;
+    padding: 10px 14px;
+    text-align: left;
+    font-size: {max(fs_ui - 1, 11)}px;
+}}
+
+QPushButton[class="welcome-card-btn"]:hover {{
+    background-color: {bg_hover};
+    border-color: {accent};
+}}
+
+QFrame[class="tool-activity-card"] {{
+    background-color: {bg_surface};
+    border: 1px solid {border};
+    border-left: 3px solid {accent};
+    border-radius: 8px;
+    margin: 2px 12px;
+}}
+
+QPushButton[class="jump-bottom-btn"] {{
+    background-color: {accent};
+    color: #ffffff;
+    border: none;
+    border-radius: 14px;
+    padding: 5px 14px;
+    font-size: {max(fs_ui - 2, 11)}px;
+    font-weight: 700;
+}}
+
+QPushButton[class="jump-bottom-btn"]:hover {{
+    background-color: {accent_hover};
+}}
+
+QLabel[class="history-date-header"] {{
+    font-size: {max(fs_ui - 2, 10)}px;
+    font-weight: 700;
+    color: {text_muted};
+    background-color: transparent;
+}}
+
+QPushButton[class="badge"] {{
+    background-color: {bg_hover};
+    color: {accent};
+    border: 1px solid {border};
+    border-radius: 6px;
+    padding: 3px 9px;
+    font-size: {max(fs_ui - 2, 10)}px;
+    font-weight: 600;
+}}
+
+QPushButton[class="badge"]:hover {{
+    border-color: {accent};
+}}
+
+QPushButton[class="badge-live"] {{
+    background-color: rgba(63, 185, 80, 0.16);
+    color: #3fb950;
+    border: 1px solid rgba(63, 185, 80, 0.55);
+    border-radius: 6px;
+    padding: 3px 9px;
+    font-size: {max(fs_ui - 2, 10)}px;
+    font-weight: 700;
+}}
+
+QPushButton[class="badge-live"]:hover {{
+    background-color: rgba(63, 185, 80, 0.26);
+}}
+
+QLabel[class="badge-warn"] {{
+    background-color: rgba(245, 158, 11, 0.18);
+    color: #f59e0b;
+    border: 1px solid rgba(245, 158, 11, 0.5);
+    border-radius: 4px;
+    padding: 2px 6px;
+    font-size: {max(fs_ui - 2, 10)}px;
+    font-weight: 700;
+}}
 """

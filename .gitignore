@@ -1,10 +1,14 @@
 # Python & Virtual Environments
 venv/
 .venv/
+runtime/
 __pycache__/
 *.py[cod]
 *$py.class
 *.egg-info/
+
+# Packaged version stamp (generated dynamically by CI inside .deb/.rpm)
+/VERSION
 
 # Compiled Native Engines (installed on-demand via Setup Wizard / Settings)
 engines/*
@@ -30,4 +34,3 @@ context_*.md
 # Dev helpers & generated icons
 generate_full_context.sh
 packaging/icons/
-Linux-AI-Studio/

@@ -295,17 +295,30 @@ def clean_media_title(filename: str) -> tuple:
     return (cleaned or stem), year
 
 
+_VIDEO_EXTS_SUB = (".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts", ".wmv", ".flv")
+
+
 def find_external_subtitles(video_path: str) -> list:
-    """Videoyla aynı klasördeki veya Subs/Subtitles alt klasöründeki altyazıları bulur."""
+    """Videoyla aynı klasördeki veya Subs/Subtitles/Altyazı alt klasöründeki altyazıları bulur."""
     vp = Path(video_path)
     if not vp.parent.is_dir():
         return []
     vstem_low = vp.stem.lower()
     search_dirs = [vp.parent]
-    for sub_name in ("Subs", "subs", "Subtitles", "subtitles", "SUBS", vp.stem):
+    for sub_name in ("Subs", "subs", "Subtitles", "subtitles", "SUBS", "Altyazi", "Altyazı", "altyazi", vp.stem):
         sd = vp.parent / sub_name
         if sd.is_dir():
             search_dirs.append(sd)
+
+    # Klasörde tek video dosyası varsa adı farklı olsa da (örn. English.srt) aynı klasördeki altyazıyı eşleştir
+    video_count_in_dir = 0
+    try:
+        for entry in os.scandir(vp.parent):
+            if entry.is_file() and entry.name.lower().endswith(_VIDEO_EXTS_SUB):
+                video_count_in_dir += 1
+    except OSError:
+        video_count_in_dir = 0
+    single_video_folder = (video_count_in_dir <= 1)
 
     found = []
     seen = set()
@@ -317,8 +330,8 @@ def find_external_subtitles(video_path: str) -> list:
                 low = entry.name.lower()
                 if not low.endswith(_SUB_EXTS):
                     continue
-                # Aynı klasördeyse video kök adıyla eşleşmeli (veya klasörde tek video varsa al)
-                if d == vp.parent and not low.startswith(vstem_low[:min(len(vstem_low), 12)]):
+                # Aynı klasörde birden fazla video varsa video kök adıyla eşleşmeli; tek video varsa tüm altyazıları al
+                if d == vp.parent and (not single_video_folder) and not low.startswith(vstem_low[:min(len(vstem_low), 12)]):
                     continue
                 ap = os.path.abspath(entry.path)
                 if ap in seen:

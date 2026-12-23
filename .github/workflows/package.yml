@@ -7,6 +7,11 @@ on:
   pull_request:
     branches: [ "main" ]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Opsiyonel GitHub Release etiketi (örn: v1.1.5 — boş bırakılırsa yalnızca Artifact üretilir)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -17,22 +22,24 @@ jobs:
     steps:
       - name: Depoyu Çek (Checkout)
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Python Kurulumu
+      - name: Python Kurulumu (CI & Test)
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Sistem ve Paketleme Araçları
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1 libegl1 libxkbcommon-x11-0 libdbus-1-3 dpkg-dev rpm
+          sudo apt-get install -y libgl1 libegl1 libxkbcommon-x11-0 libdbus-1-3 libxcb-cursor0 dpkg-dev rpm
           python -m pip install --upgrade pip
           pip install -r requirements.txt flake8
 
       - name: Sözdizimi ve Derleme Kontrolü
         run: |
-          flake8 . --exclude=venv,engines,dist --count --select=E9,F63,F7,F82 --show-source --statistics
+          flake8 . --exclude=venv,runtime,engines,dist --count --select=E9,F63,F7,F82 --show-source --statistics
           python3 -m compileall -q main.py core ui tests
 
       - name: Birim Testleri (Core & Güvenlik)
@@ -45,23 +52,58 @@ jobs:
         run: |
           python3 packaging/build_icons.py
 
-      - name: Paket Sürümünü Belirle
+      - name: Paket Sürümünü Git Etiketinden Dinamik Belirle
         id: ver
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
         run: |
           RAW="${GITHUB_REF_NAME#v}"
-          FILE_VER="$(tr -d '[:space:]' < VERSION 2>/dev/null || echo '0.1.0')"
-          if echo "$RAW" | grep -Eq '^[0-9]+\.[0-9]+'; then
+          if [ -n "$INPUT_TAG" ]; then
+            PKG_VER="$(echo "${INPUT_TAG#v}" | tr '-' '.')"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]] && echo "$RAW" | grep -Eq '^[0-9]+\.[0-9]+'; then
             PKG_VER="$(echo "$RAW" | tr '-' '.')"
-            if [ "$FILE_VER" != "$PKG_VER" ]; then
-              echo "::warning::VERSION dosyası ($FILE_VER) ile git etiketi ($PKG_VER) farklı! Yeni sürüm öncesi 'python3 packaging/bump_version.py ${PKG_VER}' çalıştırılması önerilir."
-            fi
           else
-            PKG_VER="${FILE_VER:-0.1.0}"
+            LAST_TAG="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+            if [ -n "$LAST_TAG" ]; then
+              BASE_VER="$(echo "${LAST_TAG#v}" | tr '-' '.')"
+              AHEAD="$(git rev-list "${LAST_TAG}..HEAD" --count 2>/dev/null || echo 0)"
+              if [ "$AHEAD" -gt 0 ]; then
+                PKG_VER="${BASE_VER}.${AHEAD}"
+              else
+                PKG_VER="${BASE_VER}"
+              fi
+            else
+              PKG_VER="0.0.$(date -u +%Y%m%d)"
+            fi
           fi
           echo "version=${PKG_VER}" >> "$GITHUB_OUTPUT"
-          echo "Paket sürümü: ${PKG_VER}"
+          echo "Dinamik paket sürümü: ${PKG_VER}"
 
-      - name: .deb Paketi Oluştur (Debian / Ubuntu)
+      - name: uv Kurulumu (Taşınabilir Python Runtime İçin)
+        uses: astral-sh/setup-uv@v5
+
+      - name: Bağımsız Python Çalışma Ortamını Paket İçine Hazırla (Zero System Python Dependency)
+        run: |
+          rm -rf dist/bundled_runtime dist/uv_py
+          mkdir -p dist/uv_py
+          uv python install 3.12 --install-dir dist/uv_py
+          PY_DIR="$(find dist/uv_py -mindepth 1 -maxdepth 1 -type d -name 'cpython-*' | head -n 1)"
+          test -n "$PY_DIR"
+          cp -a "$PY_DIR" dist/bundled_runtime
+          uv pip install --system --python dist/bundled_runtime/bin/python3 --no-cache -r requirements.txt
+
+          # Gereksiz derleme/test önbelleklerini temizle (paket boyutunu küçült)
+          find dist/bundled_runtime -type d -name "__pycache__" -prune -exec rm -rf {} +
+          find dist/bundled_runtime/lib -type d -name "test" -prune -exec rm -rf {} + 2>/dev/null || true
+          find dist/bundled_runtime/lib -type d -name "tests" -prune -exec rm -rf {} + 2>/dev/null || true
+          rm -rf dist/bundled_runtime/include dist/bundled_runtime/share/man dist/uv_py
+
+          # Gömülü runtime doğrulama testi (izole)
+          PYTHONNOUSERSITE=1 QT_QPA_PLATFORM=offscreen dist/bundled_runtime/bin/python3 -c \
+            "import PyQt6.QtWidgets, PyQt6.QtMultimedia, PyQt6.QtSvg, requests, psutil, yaml, markdown, PIL, numpy; print('BUNDLED_RUNTIME_OK')"
+          du -sh dist/bundled_runtime
+
+      - name: .deb Paketi Oluştur (Debian / Ubuntu — Sıfır Python Bağımlılığı)
         run: |
           PKG_VER="${{ steps.ver.outputs.version }}"
           BUILD_DIR="dist/linux-ai-studio_${PKG_VER}_amd64"
@@ -73,6 +115,7 @@ jobs:
 
           cp -r main.py run.sh requirements.txt core ui lang assets "$BUILD_DIR/opt/linux-ai-studio/"
           cp engines/Music_TTS/repos.json "$BUILD_DIR/opt/linux-ai-studio/engines/Music_TTS/"
+          cp -a dist/bundled_runtime "$BUILD_DIR/opt/linux-ai-studio/runtime"
           echo "${PKG_VER}" > "$BUILD_DIR/opt/linux-ai-studio/VERSION"
           chmod 0755 "$BUILD_DIR/opt/linux-ai-studio/run.sh"
           ln -s /opt/linux-ai-studio/run.sh "$BUILD_DIR/usr/bin/linux-ai-studio"
@@ -86,13 +129,14 @@ jobs:
           Section: utils
           Priority: optional
           Architecture: amd64
-          Depends: python3, python3-venv, python3-pip, git, libvulkan1, libgl1, libxkbcommon-x11-0, libdbus-1-3
-          Recommends: ffmpeg, cmake, g++, glslc, libvulkan-dev, spirv-headers, cargo, poppler-utils, polkitd | policykit-1
+          Depends: libvulkan1, libgl1, libegl1, libxkbcommon-x11-0, libdbus-1-3, libxcb-cursor0
+          Recommends: git, ffmpeg, cmake, g++, glslc, libvulkan-dev, cargo, poppler-utils, polkitd | policykit-1
           Maintainer: Linux AI Studio Contributors
           Description: Native Local AI Studio for Linux (LLM, Music, Photo, Video, Cortiq)
-           All-in-one local AI desktop workspace for Linux with on-demand
-           C++/Rust inference engine installer (llama.cpp, stable-diffusion.cpp,
-           acemusic.cpp, acestep.cpp, yue2.cpp, minimaxmusic.cpp, LeVo2.cpp, audio.cpp, ltx.cpp, Cortiq).
+           Self-contained all-in-one local AI desktop workspace for Linux with bundled
+           Python/PyQt6 runtime (no host Python dependency) and on-demand C++/Rust
+           inference engines (llama.cpp, stable-diffusion.cpp, acemusic.cpp,
+           acestep.cpp, yue2.cpp, LeVo2.cpp, audio.cpp, ltx.cpp, Cortiq).
           CTRL
 
           cat << 'POSTINST' > "$BUILD_DIR/DEBIAN/postinst"
@@ -107,7 +151,7 @@ jobs:
           ls -lh dist/*.deb
           dpkg-deb --info "dist/linux-ai-studio_${PKG_VER}_amd64.deb"
 
-      - name: .rpm Paketi Oluştur (Fedora / openSUSE / RHEL)
+      - name: .rpm Paketi Oluştur (Fedora / openSUSE / RHEL — Sıfır Python Bağımlılığı)
         run: |
           PKG_VER="${{ steps.ver.outputs.version }}"
           TOPDIR="$(pwd)/dist/rpmbuild"
@@ -120,6 +164,7 @@ jobs:
 
           cp -r main.py run.sh requirements.txt core ui lang assets "$STAGE/opt/linux-ai-studio/"
           cp engines/Music_TTS/repos.json "$STAGE/opt/linux-ai-studio/engines/Music_TTS/"
+          cp -a dist/bundled_runtime "$STAGE/opt/linux-ai-studio/runtime"
           echo "${PKG_VER}" > "$STAGE/opt/linux-ai-studio/VERSION"
           chmod 0755 "$STAGE/opt/linux-ai-studio/run.sh"
           ln -s /opt/linux-ai-studio/run.sh "$STAGE/usr/bin/linux-ai-studio"
@@ -137,13 +182,15 @@ jobs:
           License:        MIT
           BuildArch:      x86_64
           AutoReqProv:    no
-          Requires:       python3, git, vulkan-loader
-          Recommends:     ffmpeg, cmake, gcc-c++, glslc, vulkan-headers, vulkan-loader-devel, spirv-headers-devel, cargo, polkit
+          Requires:       vulkan-loader
+          Recommends:     git, ffmpeg, cmake, gcc-c++, glslc, vulkan-headers, vulkan-loader-devel, cargo, polkit
 
           %description
-          Native Local AI Studio for Linux featuring local LLM chat with Agent Terminal & RAG,
-          Music Studio, Photo Studio, Video Studio, Hugging Face Hub, and on-demand C++/Rust
-          inference engine installer.
+          Self-contained native Local AI Studio for Linux with bundled Python/PyQt6
+          runtime (no system Python dependency), featuring local LLM chat with Agent
+          Terminal & RAG, Music Studio (ACE Music V1 Flash, ACE-Step, YuE 2, HeartMuLa,
+          LeVo 2, MiniMax 3), Photo Studio, Video Studio, Hugging Face Hub, and on-demand
+          C++/Rust inference engine installer.
 
           %install
           rm -rf %{buildroot}
@@ -177,10 +224,12 @@ jobs:
           name: linux-ai-studio-rpm
           path: dist/*.rpm
 
-      - name: GitHub Release Yayınla (Etiket Push)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: GitHub Release Yayınla (Etiket Push veya Manuel Release)
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
+          make_latest: true
           files: |
             dist/*.deb
             dist/*.rpm

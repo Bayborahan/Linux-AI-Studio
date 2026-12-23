@@ -170,12 +170,20 @@ class APIGatewayServer(QObject):
                             self._send_json(200, {"ok": True, "items": []})
                             return
                         rows = lib_mgr.search(q_str, limit=25) if q_str.strip() else lib_mgr.list_items(limit=25)
+                        is_remote = ip not in ("127.0.0.1", "::1")
+
+                        def _display_path(raw_p: str) -> str:
+                            if not raw_p or not is_remote:
+                                return raw_p
+                            parts = [p for p in str(raw_p).replace("\\", "/").split("/") if p]
+                            return "/".join(parts[-2:]) if len(parts) >= 2 else (parts[-1] if parts else "")
+
                         slim = [
                             {
                                 "category": r.get("category", ""),
                                 "title": r.get("title") or r.get("name") or os.path.basename(str(r.get("path", ""))),
                                 "name": r.get("name") or os.path.basename(str(r.get("path", ""))),
-                                "path": r.get("path", ""),
+                                "path": _display_path(str(r.get("path", ""))),
                             }
                             for r in (rows or [])
                         ]
@@ -294,6 +302,11 @@ class APIGatewayServer(QObject):
                             self._write_chunk((json.dumps(done_obj, ensure_ascii=False) + "\n").encode("utf-8"))
                             self.wfile.write(b"0\r\n\r\n")
                             self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError):
+                            ip = self._client_ip()
+                            is_remote = ip not in ("127.0.0.1", "::1")
+                            client_label = i18n.tr("logs.server.client_lan", ip=ip) if is_remote else i18n.tr("logs.server.client_local")
+                            gateway.log_received.emit(i18n.tr("logs.server.client_closed", client=client_label))
                         except Exception as e:
                             logger.warning("Ollama stream akışı hatası: %s", e)
                     else:

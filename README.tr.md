@@ -31,7 +31,7 @@ flowchart LR
     CORE["Hafif Python Çekirdeği (7 Bağımlılık)<br/>Komut Güvenliği • İkili Model Müfettişi • 6x İndirici<br/>Ses QA Kapısı • SQLite FTS5 RAG • Döngüsel Loglama"]
     GW["Hibrit Yerel API Ağ Geçidi<br/>OpenAI /v1/* + Ollama /api/*<br/>HMAC Doğrulama • Yerel CORS • Gövde Sınırı"]
     HW["Linux Donanım Yöneticisi<br/>/sys/class/drm VRAM+GTT (APU/iGPU)<br/>Kategori Bazlı Çoklu GPU Dağıtımı"]
-    ENG["Yerel C++ / Rust Motorları<br/>llama.cpp • stable-diffusion.cpp • ltx.cpp<br/>ACE-Step • YuE 2 • HeartMuLa • LeVo 2 • MiniMax 3 • Cortiq"]
+    ENG["Yerel C++ / Rust Motorları<br/>llama.cpp • stable-diffusion.cpp • ltx.cpp<br/>ACE Music Flash • ACE-Step • YuE 2 • HeartMuLa • LeVo 2 • MiniMax 3 • Cortiq"]
 
     UI --> CORE
     UI --> GW
@@ -47,7 +47,7 @@ flowchart LR
 | Çalışma Alanı | Öne Çıkan Yetenekler |
 | :--- | :--- |
 | **💬 Sohbet & Ajan Terminali** | Shell farkındalıklı **Komut Güvenlik Motoru** ile Native Tool Calling (`run_terminal`), katlanabilir `<think>` kartları, canlı **SVG**, **Mermaid**, **HTML**, **CSV/JSON Tablo**, **Diff/Patch**, **LaTeX Matematik**, **Paint Kanvası**, çalışan **Python + Grafik** kartları, **Ekran Yakala → Vision**, **Yerel TTS**, `Ctrl+F` arama ve **FTS5 RAG**. |
-| **🎵 Müzik Studio** | 6 yerel motor (**ACE-Step 1.5, YuE 2, HeartMuLa, LeVo 2, MiniMax 3, Cortiq**), **Çift Seed (`lm_seed` ≠ `seed`)**, **Ortak Ses QA Kapısı**, **Canlı Söz–Süre & Çelişki Analizörü**, **-14 LUFS Referans Ön-İşleme**, **4/6 Kanallı Canlı Mikser**, **MIDI Piano Roll** ve **Stüdyo Mastering**. |
+| **🎵 Müzik Studio** | 7 yerel motor (**ACE Music V1 Flash, ACE-Step 1.5, YuE 2, HeartMuLa, LeVo 2, MiniMax 3, Cortiq**), **Çift Seed (`lm_seed` ≠ `seed`)**, **Ortak Ses QA Kapısı**, **Canlı Söz–Süre & Çelişki Analizörü**, **-14 LUFS Referans Ön-İşleme**, **4/6 Kanallı Canlı Mikser**, **MIDI Piano Roll** ve **Stüdyo Mastering**. |
 | **🎨 Görsel Studio** | **Çoklu Referans (1–4 görsel)** yüz/sahne aktarımı, **Çoklu LoRA Yığını**, **Outpainting (Tuval Genişletme)**, maske dışını %100 koruyan **Inpaint Fırçası**, **Karşılaştırma Perdesi**, **ESRGAN / 2x Upscale**, **Modele Özel Prompt Zenginleştirici**, **8 Canlı Filtre** ve **Tam PNG Tarif Geri Yükleme**. |
 | **🎬 Video & Model Hub** | **Wan 2.1/2.2, HunyuanVideo, MiniMax-H3** (`sd.cpp`) ve native **ltx.cpp**, ikili başlık okuyan **Model Müfettişi** (`.gguf/.cmf/.safetensors/.onnx`), **6x Sıralı İndiricili Hugging Face Hub** ve otomatik başlayan **OpenAI + Ollama API Sunucusu**. |
 
@@ -101,7 +101,7 @@ flowchart LR
 | **llama.cpp** (`llama-server`) | CPU, Vulkan, CUDA | Yerel LLM sohbet, araç/ajan çağrısı ve iç API |
 | **stable-diffusion.cpp** (`sd-cli`) | CPU, Vulkan, CUDA | Görsel & video sentezi, çoklu ref (`-r`), çoklu LoRA, inpaint/outpaint, upscale |
 | **ltx.cpp** (`ltx-generate`) | CPU, Vulkan, CUDA | LTX-Video / LTX-2 yerel C++ video üretimi |
-| **Müzik Motorları** (`ACE-Step, YuE 2, HeartMuLa, LeVo 2, MiniMax 3`) | CPU, Vulkan, CUDA | Müzik üretimi, cover/referans ses, nota/akor/söz analizi |
+| **Müzik Motorları** (`ACE Music V1 Flash, ACE-Step, YuE 2, HeartMuLa, LeVo 2, MiniMax 3`) | CPU, Vulkan, CUDA | Müzik üretimi, cover/referans ses, nota/akor/söz analizi |
 | **Cortiq CMF** (`cortiq`) | Vulkan (wgpu), CUDA, CPU | Tek dosyalık `.cmf` sıfır-kopya mmap multimodal modeller |
 
 ---
@@ -118,7 +118,7 @@ cd Linux-AI-Studio
 `./run.sh` ilk açılışta `venv` ortamını oluşturur ve `requirements.txt` içindeki 7 bağımlılığı kurar. Çıkarım motorlarını ilk açılıştaki **Motor Kurulum Sihirbazı** veya **Ayarlar → Motor Yönetimi** sekmesinden donanımınıza göre tek tıkla kurabilirsiniz.
 
 ### Sistem Paketleri (`.deb` / `.rpm`) ve Masaüstü Kısayolu
-* Debian/Ubuntu (`.deb`) ve Fedora/openSUSE/RHEL (`.rpm`) paketleri [GitHub Releases](https://github.com/Bayborahan/Linux-AI-Studio/releases) üzerinden otomatik yayınlanır.
+* Debian/Ubuntu (`.deb`) ve Fedora/openSUSE/RHEL (`.rpm`) paketleri [GitHub Releases](https://github.com/Bayborahan/Linux-AI-Studio/releases) üzerinden otomatik yayınlanır. Paketler **gömülü taşınabilir Python + PyQt6 çalışma ortamını** içinde barındırır; sistemde `python3` / `pip` / `venv` kurulumu veya ilk açılışta internetten paket indirme gerektirmez.
 * Kaynak kurulumda uygulama menüsüne simge ve kısayol eklemek için:
   ```bash
   ./packaging/install_local_shortcut.sh

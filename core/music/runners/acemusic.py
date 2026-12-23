@@ -7,7 +7,7 @@ import random
 import shutil
 import tempfile
 from pathlib import Path
-from core.hardware_detector import HardwareDetector, build_ld_library_path
+from core.hardware_detector import HardwareDetector
 from core.i18n import i18n
 from core.music.audio_utils import (
     get_music_output_dir,
@@ -68,7 +68,8 @@ class AceMusicRunnerMixin:
         ref_mode = str(params.get("ref_mode") or "cover")
 
         dit_path = (params.get("model_path") or "").strip()
-        src_folder = Path(params.get("folder_path") or (Path(dit_path).parent if dit_path else ""))
+        folder_raw = (params.get("folder_path") or "").strip()
+        src_folder = Path(folder_raw) if folder_raw else (Path(dit_path).parent if dit_path else None)
 
         lm_path = (params.get("lm_path") or "").strip()
         if not (lm_path and os.path.isfile(lm_path)):
@@ -99,8 +100,7 @@ class AceMusicRunnerMixin:
         dit_dev = self._resolve_device_arg(active_backend, dit_gpu)
 
         out_dir = get_music_output_dir()
-        env = os.environ.copy()
-        env["LD_LIBRARY_PATH"] = build_ld_library_path(synth_bin.parent, active_backend, env)
+        env = self._build_env_for_gpu(active_backend, dit_gpu, synth_bin.parent)
 
         self.stage_changed.emit(1, i18n.tr("logs.music.stage_prep"))
         self.generation_progress.emit(6, i18n.tr("logs.music.preparing", engine="ACE Music V1 Flash", backend=active_backend.upper()))

@@ -13,6 +13,7 @@ import socket
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import parse_qs, quote_plus, unquote, urlparse
@@ -119,8 +120,9 @@ LIBRARY_AND_WEB_AGENT_TOOLS = [
         "function": {
             "name": "prepare_subtitle",
             "description": (
-                "Check, extract embedded MKV subtitle, or auto-translate an existing subtitle file into the user's language "
-                "(e.g. 'tr' or 'en') preserving exact timestamps, and save it alongside the movie/episode."
+                "Check, extract embedded MKV subtitle, or REALLY auto-translate an existing subtitle file into the user's language "
+                "(e.g. 'tr' or 'en') using Google Translate POST + Local LLM fallback while preserving exact timestamps and verifying "
+                "that lines were genuinely translated. Set force_retranslate=true to fix an untranslated/mislabeled .tr.srt file."
             ),
             "parameters": {
                 "type": "object",
@@ -132,6 +134,15 @@ LIBRARY_AND_WEB_AGENT_TOOLS = [
                     "target_lang": {
                         "type": "string",
                         "description": "Target ISO language code (e.g. 'tr', 'en', 'de'). Default: 'tr'.",
+                    },
+                    "force_retranslate": {
+                        "type": "boolean",
+                        "description": "If true, ignore existing target-language subtitle and re-translate cleanly from source.",
+                    },
+                    "backend": {
+                        "type": "string",
+                        "enum": ["auto", "google", "llm"],
+                        "description": "Translation backend ('auto' tries Google POST then active Local LLM; 'llm' translates 100% offline with local LLM).",
                     },
                 },
                 "required": ["video_path"],
@@ -172,8 +183,10 @@ LIBRARY_AND_WEB_AGENT_TOOLS = [
         "function": {
             "name": "web_search",
             "description": (
-                "Multi-engine live internet search (SearXNG, DuckDuckGo HTML/Lite, Bing, Wikipedia) with vertical specialists. "
-                "Use category='web' for general search, 'forums' for Reddit/HackerNews/StackOverflow/Linux/TR forums, "
+                "Multi-engine parallel live internet search (Google, Brave Search, DuckDuckGo HTML/Lite, SearXNG, Wikipedia) "
+                "with consensus ranking and automatic rich content excerpts from top results. "
+                "Use category='web' for general search, 'subtitles' for movie/TV subtitles (turkcealtyazi, OpenSubtitles, SubDL, Subsource), "
+                "'forums' for Reddit/HackerNews/StackOverflow/Linux/TR forums, "
                 "'images' for Openverse/Wikimedia/SearXNG images, 'videos' for YouTube/SearXNG videos, "
                 "'books' for Open Library/Project Gutenberg/Internet Archive/arXiv books & papers, "
                 "or 'torrents' for Internet Archive/Academic Torrents/FOSS/SearXNG open torrent & magnet files."
@@ -187,13 +200,13 @@ LIBRARY_AND_WEB_AGENT_TOOLS = [
                     },
                     "category": {
                         "type": "string",
-                        "enum": ["web", "forums", "images", "videos", "books", "torrents"],
+                        "enum": ["web", "subtitles", "forums", "images", "videos", "books", "torrents"],
                         "description": "Search vertical (default 'web').",
                     },
                     "engine": {
                         "type": "string",
-                        "enum": ["auto", "searxng", "duckduckgo", "bing", "wikipedia"],
-                        "description": "Preferred engine when category='web' (default 'auto' combines SearXNG + DuckDuckGo + Bing).",
+                        "enum": ["auto", "google", "brave", "duckduckgo", "searxng", "wikipedia"],
+                        "description": "Preferred engine when category='web' (default 'auto' runs Google + Brave + DuckDuckGo in parallel).",
                     },
                     "lang": {
                         "type": "string",
@@ -202,6 +215,10 @@ LIBRARY_AND_WEB_AGENT_TOOLS = [
                     "max_results": {
                         "type": "integer",
                         "description": "Maximum results (default 8, max 15).",
+                    },
+                    "enrich_top": {
+                        "type": "integer",
+                        "description": "Number of top results (0-3) to auto-fetch clean page excerpts & download links in parallel (default 2 for web/subtitles).",
                     },
                 },
                 "required": ["query"],
@@ -246,7 +263,7 @@ LIBRARY_AND_WEB_AGENT_TOOLS = [
         "function": {
             "name": "web_deep_research",
             "description": (
-                "Perform multi-source deep internet research: searches across SearXNG/DuckDuckGo/Bing, crawls top public pages in parallel, "
+                "Perform multi-source deep internet research: searches across Google/Brave/DuckDuckGo/SearXNG, crawls top public pages in parallel, "
                 "and returns clean cited excerpts from multiple sources so you can synthesize an in-depth report with links."
             ),
             "parameters": {
@@ -305,14 +322,31 @@ LIBRARY_AND_WEB_AGENT_TOOLS = [
         "function": {
             "name": "web_download_file",
             "description": (
-                "Download a public file from an HTTP/HTTPS URL safely into the user's Downloads/LinuxAIStudio folder "
-                "and return the saved path, size, and SHA256."
+                "Download a public file (e.g. subtitle .srt/.zip, document, archive) from an HTTP/HTTPS URL safely into "
+                "Downloads/LinuxAIStudio or directly into a user's movie/library folder (save_dir / target_video_path). "
+                "Automatically extracts .srt/.vtt subtitles from downloaded .zip files when extract_subtitles=true."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string", "description": "Public HTTP/HTTPS file URL."},
                     "filename": {"type": "string", "description": "Optional custom filename."},
+                    "save_dir": {
+                        "type": "string",
+                        "description": "Optional destination directory inside the user's home or indexed library folders (e.g. a movie folder).",
+                    },
+                    "target_video_path": {
+                        "type": "string",
+                        "description": "Optional local movie/episode path; saves/extracts downloaded subtitle directly alongside this video named <video>.<lang>.srt.",
+                    },
+                    "target_lang": {
+                        "type": "string",
+                        "description": "Subtitle language suffix when target_video_path is set (default 'tr').",
+                    },
+                    "extract_subtitles": {
+                        "type": "boolean",
+                        "description": "If true (default) and downloaded file is a .zip archive containing .srt/.vtt files, extract them into save_dir.",
+                    },
                 },
                 "required": ["url"],
             },
@@ -503,20 +537,28 @@ def web_search(
     engine: str = "auto",
     lang: str = "tr",
     use_cache: bool = True,
+    enrich_top: int = None,
 ) -> dict:
     """
-    Çok-motorlu canlı internet araması ve dikey uzman aramaları (10 dk oturum önbellekli):
-      - category='web'      : SearXNG + DuckDuckGo (HTML/Lite) + Bing RSS + Wikipedia
-      - category='forums'   : Reddit, Hacker News, StackOverflow, Linux/TR forumları
-      - category='images'   : Openverse, Wikimedia Commons, SearXNG görsel araması
-      - category='videos'   : SearXNG video, YouTube video araması
-      - category='books'    : Open Library, Project Gutenberg, Internet Archive, arXiv
-      - category='torrents' : Internet Archive .torrent, Academic Torrents, FOSS & SearXNG files
+    Çok-motorlu paralel canlı internet araması ve dikey uzman aramaları (10 dk oturum önbellekli):
+      - category='web'       : Google + Brave + DuckDuckGo (HTML/Lite) + SearXNG + Wikipedia (konsensüs sıralı + üst sonuç zenginleştirme)
+      - category='subtitles' : Türkçe/global film & dizi altyazı araması (turkcealtyazi, OpenSubtitles, SubDL, Subsource, Podnapisi)
+      - category='forums'    : Reddit, Hacker News, StackOverflow, Linux/TR forumları
+      - category='images'    : Openverse, Wikimedia Commons, SearXNG görsel araması
+      - category='videos'    : SearXNG video, YouTube video araması
+      - category='books'     : Open Library, Project Gutenberg, Internet Archive, arXiv
+      - category='torrents'  : Internet Archive .torrent, Academic Torrents, FOSS & SearXNG files
     """
     from core.web_search_engines import search_internet_vertical, web_cache_get, web_cache_set
 
+    cat_l = (category or "web").strip().lower()
+    if enrich_top is None:
+        eff_enrich = 2 if cat_l in ("web", "subtitles", "subtitle", "altyazi", "altyazı", "srt") else 0
+    else:
+        eff_enrich = max(0, min(3, int(enrich_top)))
+
     q_norm = (query or "").strip().lower()
-    ck = f"search::{(category or 'web').lower()}::{(engine or 'auto').lower()}::{(lang or 'tr').lower()}::{max_results}::{q_norm}"
+    ck = f"search::{cat_l}::{(engine or 'auto').lower()}::{(lang or 'tr').lower()}::{max_results}::{eff_enrich}::{q_norm}"
     if use_cache and q_norm:
         cached = web_cache_get(ck)
         if cached:
@@ -531,6 +573,35 @@ def web_search(
         engine=engine,
         timeout=timeout,
     )
+
+    # Üst N sonucun temiz makale özetini + indirme bağlantılarını paralel çek (LLM'e çok daha zengin bağlam verir)
+    if eff_enrich > 0 and res.get("ok") and res.get("results"):
+        top_items = [it for it in res["results"][:eff_enrich] if it.get("url")]
+
+        def _enrich_one(it):
+            try:
+                pg = fetch_webpage(
+                    it["url"],
+                    max_chars=1800,
+                    timeout=min(6, timeout),
+                    title_hint=str(it.get("title") or ""),
+                    use_cache=use_cache,
+                    include_links=True,
+                )
+                if pg.get("ok"):
+                    excerpt = str(pg.get("content") or "").strip()
+                    if len(excerpt) >= 120:
+                        it["page_excerpt"] = excerpt[:1600]
+                    dl_links = [lk for lk in (pg.get("links") or []) if lk.get("is_download")][:6]
+                    if dl_links:
+                        it["download_links"] = dl_links
+            except Exception:
+                pass
+
+        if top_items:
+            with ThreadPoolExecutor(max_workers=len(top_items)) as ex:
+                list(ex.map(_enrich_one, top_items))
+
     if use_cache and q_norm and res.get("ok") and res.get("count", 0) > 0:
         web_cache_set(ck, res)
     return res
@@ -543,18 +614,20 @@ def fetch_webpage(
     title_hint: str = "",
     source_domain: str = "",
     use_cache: bool = True,
+    include_links: bool = True,
 ) -> dict:
     """
-    Genel bir web sayfasının temiz makale metnini okur (SSRF korumalı):
+    Genel bir web sayfasının temiz makale metnini ve önemli/indirilebilir bağlantılarını okur (SSRF korumalı):
       - Oturum içi 10 dakikalık önbellek & alan adı bazlı nazik hız sınırı uygular.
       - Google News aracı linklerini (news.google.com/rss/articles/...) otomatik olarak gerçek yayıncı adresine çözer.
-      - JSON-LD articleBody / <article> / <main> öncelikli temiz içerik çıkarır.
+      - JSON-LD articleBody / <article> / <main> öncelikli temiz içerik + indirme/sayfa bağlantıları çıkarır.
       - Geçici 403/429/503 veya erişim engeli durumunda Internet Archive Wayback Machine açık arşiv yedeğini
         ve başlık ipucu varsa açık alternatif kaynağı otomatik dener.
     """
     from core.web_search_engines import (
         DEFAULT_BROWSER_HEADERS,
         extract_clean_article,
+        extract_page_links,
         fetch_wayback_snapshot_url,
         polite_domain_wait,
         resolve_google_news_url,
@@ -629,6 +702,7 @@ def fetch_webpage(
                 return {"ok": False, "url": target_url, "error": err_f}
 
         title, content = extract_clean_article(r.text, url=final_url, max_chars=lim)
+        page_links = extract_page_links(r.text, base_url=final_url, max_links=18) if include_links else []
 
         # Hâlâ Google News kabuğu veya çok kısa JS duvarı döndüyse başlık/Wayback yedeklerini dene
         if (
@@ -645,6 +719,8 @@ def fetch_webpage(
                         t2, c2 = extract_clean_article(r2.text, url=str(getattr(r2, "url", "") or alt_u), max_chars=lim)
                         if len(c2) > len(content):
                             title, content, final_url = t2, c2, str(getattr(r2, "url", "") or alt_u)
+                            if include_links:
+                                page_links = extract_page_links(r2.text, base_url=final_url, max_links=18)
                             resolved_from_gn = True
             if len(content) < 120:
                 wb = _try_wayback(final_url)
@@ -660,6 +736,8 @@ def fetch_webpage(
             "title": title,
             "content": content,
         }
+        if page_links:
+            out["links"] = page_links
         if use_cache and content:
             web_cache_set(cache_key, out)
         return out
@@ -916,12 +994,73 @@ def fetch_youtube_transcript(url: str, lang: str = "tr", max_chars: int = 24000)
         return {"ok": False, "url": u, "error": str(e)}
 
 
-def web_download_file(url: str, filename: str = "", save_dir: str = "", max_mb: int = 150, timeout: int = 30) -> dict:
-    """SSRF korumalı kamuya açık dosya indirici (Downloads/LinuxAIStudio içine güvenle kaydeder)."""
+def _is_allowed_save_dir(dir_path: Path) -> bool:
+    """Kullanıcı ev dizini, /tmp veya Kütüphane'ye eklenmiş klasörler dışındaki sistem dizinlerine yazmayı engeller."""
+    try:
+        resolved = dir_path.resolve()
+    except Exception:
+        return False
+    allowed_roots = [
+        Path(os.path.expanduser("~")).resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+    ]
+    try:
+        from core.config_manager import ConfigManager
+        lib_folders = ConfigManager().get("library_folders", {}) or {}
+        for lst in lib_folders.values():
+            if isinstance(lst, list):
+                for p in lst:
+                    if str(p).strip():
+                        allowed_roots.append(Path(os.path.expanduser(str(p))).resolve())
+    except Exception:
+        pass
+
+    for root in allowed_roots:
+        try:
+            resolved.relative_to(root)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def web_download_file(
+    url: str,
+    filename: str = "",
+    save_dir: str = "",
+    max_mb: int = 150,
+    timeout: int = 30,
+    target_video_path: str = "",
+    target_lang: str = "tr",
+    extract_subtitles: bool = True,
+) -> dict:
+    """
+    SSRF ve dizin korumalı dosya indirici:
+      - Varsayılan olarak Downloads/LinuxAIStudio içine indirir.
+      - save_dir veya target_video_path verilirse (kullanıcı ev dizini veya indekslenmiş Kütüphane
+        klasörü içinde olduğu doğrulandığında) doğrudan ilgili film/belge klasörüne kaydeder.
+      - İndirilen dosya .zip arşiviyse ve içinde .srt/.vtt varsa otomatik olarak çıkarır;
+        target_video_path verilmişse birincil altyazıyı <video>.<dil>.srt adıyla yanına kopyalar.
+    """
     ok_u, err_u = _is_safe_public_url(url)
     if not ok_u:
         return {"ok": False, "url": url, "error": err_u}
-    target_dir = Path(save_dir) if save_dir else (Path(os.path.expanduser("~")) / "Downloads" / "LinuxAIStudio")
+
+    tvp = Path(os.path.expanduser(target_video_path)).resolve() if (target_video_path or "").strip() else None
+    requested_dir = save_dir.strip() if (save_dir or "").strip() else (str(tvp.parent) if tvp and tvp.parent.is_dir() else "")
+
+    if requested_dir:
+        cand_dir = Path(os.path.expanduser(requested_dir))
+        if not _is_allowed_save_dir(cand_dir):
+            return {
+                "ok": False,
+                "url": url,
+                "error": f"Güvenlik: hedef klasör kullanıcı ev dizini veya kütüphane klasörleri dışında ({requested_dir}).",
+            }
+        target_dir = cand_dir
+    else:
+        target_dir = Path(os.path.expanduser("~")) / "Downloads" / "LinuxAIStudio"
+
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -936,7 +1075,7 @@ def web_download_file(url: str, filename: str = "", save_dir: str = "", max_mb: 
     try:
         with requests.get(
             url,
-            headers={"User-Agent": "Linux-AI-Studio/1.0"},
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"},
             stream=True,
             timeout=timeout,
             allow_redirects=True,
@@ -945,6 +1084,16 @@ def web_download_file(url: str, filename: str = "", save_dir: str = "", max_mb: 
             ok_final, err_final = _is_safe_public_url(r.url)
             if not ok_final:
                 return {"ok": False, "url": url, "error": err_final}
+            # Content-Disposition dosya adı varsa ve özel filename verilmediyse kullan
+            if not filename:
+                hdrs = getattr(r, "headers", None)
+                raw_cd = hdrs.get("Content-Disposition", "") if hasattr(hdrs, "get") else ""
+                cd = raw_cd if isinstance(raw_cd, str) else ""
+                m_cd = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?', cd, flags=re.IGNORECASE)
+                if m_cd:
+                    cd_name = re.sub(r"[^\w.\-]+", "_", os.path.basename(unquote(m_cd.group(1).strip()))).strip("._")
+                    if cd_name:
+                        dst = target_dir / cd_name
             h = hashlib.sha256()
             written = 0
             with open(dst, "wb") as f:
@@ -958,13 +1107,51 @@ def web_download_file(url: str, filename: str = "", save_dir: str = "", max_mb: 
                         return {"ok": False, "url": url, "error": f"Dosya {max_mb} MB güvenlik sınırını aştı."}
                     f.write(chunk)
                     h.update(chunk)
-        return {
+
+        extracted_subs = []
+        installed_sub = ""
+        tlang = (target_lang or "tr").strip().lower()
+        if extract_subtitles and (dst.suffix.lower() == ".zip" or zipfile.is_zipfile(dst)):
+            try:
+                with zipfile.ZipFile(dst, "r") as zf:
+                    for info in zf.infolist():
+                        if info.is_dir():
+                            continue
+                        bname = os.path.basename(info.filename)
+                        if not bname or not bname.lower().endswith((".srt", ".vtt", ".ass", ".ssa")):
+                            continue
+                        safe_sub = re.sub(r"[^\w.\-\s()]+", "_", bname).strip("._ ") or "subtitle.srt"
+                        out_sub = target_dir / safe_sub
+                        out_sub.write_bytes(zf.read(info.filename))
+                        extracted_subs.append(str(out_sub))
+            except Exception:
+                pass
+
+        # target_video_path verildiyse birincil altyazıyı doğrudan <video>.<dil>.srt olarak konumlandır
+        if tvp is not None:
+            sub_source = None
+            if extracted_subs:
+                sub_source = Path(extracted_subs[0])
+            elif dst.suffix.lower() in (".srt", ".vtt", ".ass", ".ssa"):
+                sub_source = dst
+            if sub_source and sub_source.is_file():
+                named_dst = tvp.with_name(f"{tvp.stem}.{tlang}{sub_source.suffix.lower()}")
+                if sub_source.resolve() != named_dst.resolve():
+                    shutil.copy2(sub_source, named_dst)
+                installed_sub = str(named_dst)
+
+        out = {
             "ok": True,
             "url": url,
             "saved_path": str(dst),
             "size_bytes": written,
             "sha256": h.hexdigest(),
         }
+        if extracted_subs:
+            out["extracted_subtitles"] = extracted_subs
+        if installed_sub:
+            out["installed_subtitle_path"] = installed_sub
+        return out
     except Exception as e:
         return {"ok": False, "url": url, "error": str(e)}
 

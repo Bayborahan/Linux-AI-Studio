@@ -9,15 +9,16 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QThread, QUrl, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QFont, QFontDatabase, QPixmap
+from PyQt6.QtCore import QEvent, QSize, Qt, QThread, QUrl, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QFont, QFontDatabase, QKeyEvent, QPixmap
 from PyQt6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy,
-    QSlider, QVBoxLayout, QWidget,
+    QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QPushButton, QSizePolicy, QSlider, QVBoxLayout, QWidget,
 )
 
 from core.i18n import i18n
 from core.library.subtitles import lookup_cue_at, parse_srt_cues, prepare_subtitle_for_video
+from ui.widgets.music.icons import load_svg_icon
 
 try:
     from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -41,20 +42,248 @@ def _fmt_hms(ms: int) -> str:
 _ACTIVE_SUB_WORKERS = set()
 
 
+_PLAYBACK_RATES = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+
+
 class _InlineSubWorker(QThread):
     ready = pyqtSignal(dict)
 
-    def __init__(self, video_path: str, target_lang: str, parent=None):
+    def __init__(
+        self,
+        video_path: str,
+        target_lang: str,
+        force_retranslate: bool = False,
+        preferred_backend: str = "auto",
+        parent=None,
+    ):
         super().__init__(parent)
         self.video_path = video_path
         self.target_lang = target_lang
+        self.force_retranslate = bool(force_retranslate)
+        self.preferred_backend = str(preferred_backend or "auto")
 
     def run(self):
-        self.ready.emit(prepare_subtitle_for_video(self.video_path, target_lang=self.target_lang))
+        self.ready.emit(
+            prepare_subtitle_for_video(
+                self.video_path,
+                target_lang=self.target_lang,
+                force_retranslate=self.force_retranslate,
+                preferred_backend=self.preferred_backend,
+            )
+        )
+
+
+class _FullscreenVideoDialog(QDialog):
+    """Sohbet içi video oynatıcı için canlı altyazı + tam kontrol çubuklu sinema tam ekran penceresi."""
+    exited = pyqtSignal()
+
+    def __init__(self, card: "InlineLibraryVideoCard", parent=None):
+        super().__init__(parent, Qt.WindowType.Window)
+        self._card = card
+        self._seeking = False
+        self._closed = False
+        self.setWindowTitle(os.path.basename(card.video_path))
+        self.setStyleSheet(
+            "QDialog { background: #05070c; color: #f1f5f9; }"
+            "QPushButton { background: rgba(30, 41, 59, 0.85); color: #f8fafc; border: 1px solid rgba(148, 163, 184, 0.25); "
+            "border-radius: 6px; padding: 4px 8px; font-weight: 600; }"
+            "QPushButton:hover { background: rgba(59, 130, 246, 0.45); border-color: #60a5fa; }"
+            "QPushButton:checked { background: rgba(37, 99, 235, 0.85); }"
+            "QComboBox { background: rgba(30, 41, 59, 0.9); color: #f8fafc; border: 1px solid rgba(148, 163, 184, 0.25); "
+            "border-radius: 6px; padding: 3px 8px; }"
+            "QLabel { color: #e2e8f0; }"
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 8, 10, 10)
+        root.setSpacing(6)
+
+        # Üst sinema çubuğu
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self.title_lbl = QLabel(f"🎬 {os.path.basename(card.video_path)}")
+        self.title_lbl.setStyleSheet("font-size: 14px; font-weight: 700; color: #f8fafc;")
+        top.addWidget(self.title_lbl, 1)
+
+        hint_lbl = QLabel(i18n.pick("Space: Oynat • ←/→: ±10sn • ↑/↓: Ses • M: Sessiz • C: CC • F / Esc: Çık",
+                                    "Space: Play • ←/→: ±10s • ↑/↓: Vol • M: Mute • C: CC • F / Esc: Exit"))
+        hint_lbl.setStyleSheet("font-size: 11px; color: #94a3b8;")
+        top.addWidget(hint_lbl)
+
+        self.exit_btn = QPushButton(i18n.tr("chat.video_exit_fs", "Tam Ekrandan Çık"))
+        self.exit_btn.setIcon(load_svg_icon("ui_fullscreen_exit.svg", "#f8fafc", 14))
+        self.exit_btn.clicked.connect(self.close)
+        top.addWidget(self.exit_btn)
+        root.addLayout(top)
+
+        # Video alanı
+        if HAS_VIDEO:
+            self.fs_video_widget = QVideoWidget(self)
+            self.fs_video_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            self.fs_video_widget.installEventFilter(self)
+            root.addWidget(self.fs_video_widget, 1)
+        else:
+            self.fs_video_widget = QLabel(i18n.pick("Video çıkışı kullanılamıyor", "Video output unavailable"))
+            self.fs_video_widget.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            root.addWidget(self.fs_video_widget, 1)
+
+        # Canlı Sinema Altyazı Bandı
+        self.fs_cc_lbl = QLabel("")
+        self.fs_cc_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.fs_cc_lbl.setWordWrap(True)
+        self.fs_cc_lbl.setMinimumHeight(46)
+        self.apply_cc_font_size(card._cc_font_size + 6)
+        self.fs_cc_lbl.setVisible(card._cc_enabled and bool(card._cues))
+        root.addWidget(self.fs_cc_lbl)
+
+        # Alt kontrol çubuğu
+        ctrl_frame = QFrame()
+        ctrl_frame.setStyleSheet("QFrame { background: rgba(15, 23, 42, 0.88); border-radius: 10px; }")
+        c_lay = QVBoxLayout(ctrl_frame)
+        c_lay.setContentsMargins(10, 6, 10, 6)
+        c_lay.setSpacing(6)
+
+        row1 = QHBoxLayout()
+        row1.setSpacing(6)
+        self.btn_back = QPushButton("-10s")
+        self.btn_back.setIcon(load_svg_icon("ui_rewind.svg", "#f8fafc", 13))
+        self.btn_back.clicked.connect(lambda: card.skip_seconds(-10))
+        row1.addWidget(self.btn_back)
+
+        self.btn_play = QPushButton()
+        self.btn_play.setFixedWidth(42)
+        self.btn_play.setIcon(load_svg_icon("music_play.svg", "#f8fafc", 14))
+        self.btn_play.clicked.connect(card._toggle_play)
+        row1.addWidget(self.btn_play)
+
+        self.btn_fwd = QPushButton("+10s")
+        self.btn_fwd.setIcon(load_svg_icon("ui_forward.svg", "#f8fafc", 13))
+        self.btn_fwd.clicked.connect(lambda: card.skip_seconds(10))
+        row1.addWidget(self.btn_fwd)
+
+        self.seek_slider = QSlider(Qt.Orientation.Horizontal)
+        self.seek_slider.setRange(0, 1000)
+        self.seek_slider.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
+        self.seek_slider.sliderReleased.connect(self._on_fs_seek)
+        row1.addWidget(self.seek_slider, 1)
+
+        self.time_lbl = QLabel(card.time_lbl.text())
+        self.time_lbl.setStyleSheet("font-family: monospace; font-size: 12px;")
+        row1.addWidget(self.time_lbl)
+        c_lay.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(6)
+        self.btn_mute = QPushButton()
+        self.btn_mute.setFixedWidth(36)
+        self.btn_mute.setIcon(load_svg_icon("music_mute.svg" if card._muted else "music_volume.svg", "#f8fafc", 14))
+        self.btn_mute.clicked.connect(card.toggle_mute)
+        row2.addWidget(self.btn_mute)
+
+        self.vol_slider = QSlider(Qt.Orientation.Horizontal)
+        self.vol_slider.setRange(0, 100)
+        self.vol_slider.setFixedWidth(100)
+        self.vol_slider.setValue(card.vol_slider.value())
+        self.vol_slider.valueChanged.connect(card.set_volume_percent)
+        row2.addWidget(self.vol_slider)
+
+        self.speed_combo = QComboBox()
+        for r in _PLAYBACK_RATES:
+            self.speed_combo.addItem(f"{r:g}×", r)
+        self.speed_combo.setCurrentIndex(card.speed_combo.currentIndex())
+        self.speed_combo.currentIndexChanged.connect(
+            lambda idx: card.set_playback_rate(self.speed_combo.itemData(idx) or 1.0)
+        )
+        row2.addWidget(self.speed_combo)
+
+        self.btn_cc = QPushButton(card.cc_toggle_btn.text())
+        self.btn_cc.setCheckable(True)
+        self.btn_cc.setChecked(card._cc_enabled)
+        self.btn_cc.toggled.connect(lambda chk: card.cc_toggle_btn.setChecked(chk))
+        row2.addWidget(self.btn_cc)
+
+        btn_sync_m = QPushButton("CC −0.5s")
+        btn_sync_m.clicked.connect(lambda: card.adjust_subtitle_offset(-500))
+        row2.addWidget(btn_sync_m)
+
+        self.sync_lbl = QLabel(card.sync_lbl.text())
+        self.sync_lbl.setStyleSheet("font-size: 11px; color: #cbd5e1;")
+        row2.addWidget(self.sync_lbl)
+
+        btn_sync_p = QPushButton("CC +0.5s")
+        btn_sync_p.clicked.connect(lambda: card.adjust_subtitle_offset(500))
+        row2.addWidget(btn_sync_p)
+
+        btn_font_m = QPushButton("A−")
+        btn_font_m.setFixedWidth(32)
+        btn_font_m.clicked.connect(lambda: card.adjust_cc_font_size(-2))
+        row2.addWidget(btn_font_m)
+
+        btn_font_p = QPushButton("A+")
+        btn_font_p.setFixedWidth(32)
+        btn_font_p.clicked.connect(lambda: card.adjust_cc_font_size(2))
+        row2.addWidget(btn_font_p)
+
+        row2.addStretch()
+        c_lay.addLayout(row2)
+        root.addWidget(ctrl_frame)
+
+    def apply_cc_font_size(self, px: int):
+        sz = max(14, min(36, int(px)))
+        self.fs_cc_lbl.setStyleSheet(
+            f"background: rgba(5, 8, 16, 0.88); color: #fef08a; font-size: {sz}px; "
+            f"font-weight: 700; padding: 8px 14px; border-radius: 8px;"
+        )
+
+    def _on_fs_seek(self):
+        self._seeking = False
+        if self._card._player and self._card._duration_ms > 0:
+            pos = int((self.seek_slider.value() / 1000.0) * self._card._duration_ms)
+            self._card._player.setPosition(pos)
+
+    def eventFilter(self, obj, event):
+        if obj is getattr(self, "fs_video_widget", None) and event.type() == QEvent.Type.MouseButtonDblClick:
+            self.close()
+            return True
+        return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event: QKeyEvent):
+        key = event.key()
+        if key in (Qt.Key.Key_Escape, Qt.Key.Key_F):
+            self.close()
+            return
+        if key == Qt.Key.Key_Space:
+            self._card._toggle_play()
+            return
+        if key == Qt.Key.Key_Left:
+            self._card.skip_seconds(-10)
+            return
+        if key == Qt.Key.Key_Right:
+            self._card.skip_seconds(10)
+            return
+        if key == Qt.Key.Key_Up:
+            self._card.set_volume_percent(min(100, self._card._volume_pct + 10))
+            return
+        if key == Qt.Key.Key_Down:
+            self._card.set_volume_percent(max(0, self._card._volume_pct - 10))
+            return
+        if key == Qt.Key.Key_M:
+            self._card.toggle_mute()
+            return
+        if key == Qt.Key.Key_C:
+            self._card.cc_toggle_btn.setChecked(not self._card.cc_toggle_btn.isChecked())
+            return
+        super().keyPressEvent(event)
+
+    def closeEvent(self, event):
+        if not self._closed:
+            self._closed = True
+            self.exited.emit()
+        super().closeEvent(event)
 
 
 class InlineLibraryVideoCard(QFrame):
-    """Sohbet içinde Film / Dizi oynatan, canlı .srt altyazı gösteren ve otomatik çeviren kart."""
+    """Sohbet içinde Film / Dizi oynatan, tam ekran destekli, canlı .srt altyazılı ve gelişmiş kontrollü oynatıcı."""
     watch_progress_updated = pyqtSignal(str, str, float, float)  # (path, category, pos_sec, dur_sec)
 
     def __init__(
@@ -68,6 +297,7 @@ class InlineLibraryVideoCard(QFrame):
     ):
         super().__init__(parent)
         self.setProperty("class", "studio-bridge-card")
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.video_path = video_path
@@ -76,11 +306,17 @@ class InlineLibraryVideoCard(QFrame):
         self.target_lang = (target_lang or i18n.current_lang or "tr").lower()
         self._cues = []
         self._cc_enabled = True
+        self._cc_font_size = 14
+        self._sub_offset_ms = 0
+        self._volume_pct = 85
+        self._muted = False
+        self._playback_rate = 1.0
         self._duration_ms = 0
         self._seeking = False
         self._player = None
         self._audio_out = None
         self._sub_worker = None
+        self._fs_dialog = None
         self._last_saved_sec = -10.0
 
         self._init_ui()
@@ -107,17 +343,26 @@ class InlineLibraryVideoCard(QFrame):
         self.sub_badge = QLabel("CC: —")
         self.sub_badge.setProperty("class", "badge")
         hdr.addWidget(self.sub_badge)
+
+        self.fullscreen_btn = QPushButton(i18n.tr("chat.video_fullscreen", "Tam Ekran"))
+        self.fullscreen_btn.setProperty("class", "mini-btn")
+        self.fullscreen_btn.setIcon(load_svg_icon("ui_fullscreen.svg", "#cbd5e1", 13))
+        self.fullscreen_btn.setToolTip(i18n.tr("chat.video_fullscreen_tip", "Tam ekran sinema modu (F veya çift tık)"))
+        self.fullscreen_btn.clicked.connect(self.toggle_fullscreen)
+        hdr.addWidget(self.fullscreen_btn)
         lay.addLayout(hdr)
 
+        self.video_widget = None
         if HAS_VIDEO and os.path.isfile(self.video_path):
             self.video_widget = QVideoWidget(self)
             self.video_widget.setMinimumHeight(240)
-            self.video_widget.setMaximumHeight(360)
+            self.video_widget.setMaximumHeight(380)
+            self.video_widget.installEventFilter(self)
             lay.addWidget(self.video_widget)
 
             self._player = QMediaPlayer(self)
             self._audio_out = QAudioOutput(self)
-            self._audio_out.setVolume(0.85)
+            self._audio_out.setVolume(self._volume_pct / 100.0)
             self._player.setAudioOutput(self._audio_out)
             self._player.setVideoOutput(self.video_widget)
             self._player.setSource(QUrl.fromLocalFile(self.video_path))
@@ -130,21 +375,36 @@ class InlineLibraryVideoCard(QFrame):
         self.cc_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.cc_lbl.setWordWrap(True)
         self.cc_lbl.setMinimumHeight(40)
-        self.cc_lbl.setStyleSheet(
-            "background: rgba(10, 14, 22, 0.92); color: #fef08a; font-size: 14px; "
-            "font-weight: 600; padding: 6px 10px; border-radius: 6px;"
-        )
+        self._apply_cc_style()
         self.cc_lbl.setVisible(False)
         lay.addWidget(self.cc_lbl)
 
-        # Kontroller
+        # Oynatma Kontrolleri Satır 1: -10s / Oynat / +10s / Seek / Zaman
         ctrl = QHBoxLayout()
-        ctrl.setSpacing(6)
-        self.play_btn = QPushButton("▶")
+        ctrl.setSpacing(5)
+        self.skip_back_btn = QPushButton()
+        self.skip_back_btn.setProperty("class", "mini-btn")
+        self.skip_back_btn.setFixedSize(30, 28)
+        self.skip_back_btn.setIcon(load_svg_icon("ui_rewind.svg", "#cbd5e1", 13))
+        self.skip_back_btn.setToolTip(i18n.tr("chat.video_rewind_tip", "10 saniye geri sar (←)"))
+        self.skip_back_btn.clicked.connect(lambda: self.skip_seconds(-10))
+        ctrl.addWidget(self.skip_back_btn)
+
+        self.play_btn = QPushButton()
         self.play_btn.setProperty("class", "primary-btn")
         self.play_btn.setFixedSize(34, 28)
+        self.play_btn.setIcon(load_svg_icon("music_play.svg", "#ffffff", 14))
+        self.play_btn.setToolTip(i18n.tr("chat.video_play_tip", "Oynat / Duraklat (Space)"))
         self.play_btn.clicked.connect(self._toggle_play)
         ctrl.addWidget(self.play_btn)
+
+        self.skip_fwd_btn = QPushButton()
+        self.skip_fwd_btn.setProperty("class", "mini-btn")
+        self.skip_fwd_btn.setFixedSize(30, 28)
+        self.skip_fwd_btn.setIcon(load_svg_icon("ui_forward.svg", "#cbd5e1", 13))
+        self.skip_fwd_btn.setToolTip(i18n.tr("chat.video_forward_tip", "10 saniye ileri sar (→)"))
+        self.skip_fwd_btn.clicked.connect(lambda: self.skip_seconds(10))
+        ctrl.addWidget(self.skip_fwd_btn)
 
         self.seek_slider = QSlider(Qt.Orientation.Horizontal)
         self.seek_slider.setRange(0, 1000)
@@ -157,23 +417,107 @@ class InlineLibraryVideoCard(QFrame):
         ctrl.addWidget(self.time_lbl)
         lay.addLayout(ctrl)
 
-        # Alt Aksiyon Satırı: Altyazı Çevir / CC / MPV-VLC
-        act = QHBoxLayout()
-        act.setSpacing(6)
+        # Kontroller Satır 2: Ses + Hız + CC + Senkron + Yazı Boyutu
+        ctrl2 = QHBoxLayout()
+        ctrl2.setSpacing(5)
+        self.mute_btn = QPushButton()
+        self.mute_btn.setProperty("class", "mini-btn")
+        self.mute_btn.setFixedSize(30, 26)
+        self.mute_btn.setIcon(load_svg_icon("music_volume.svg", "#cbd5e1", 14))
+        self.mute_btn.setToolTip(i18n.tr("chat.video_mute_tip", "Sesi Kapat / Aç (M)"))
+        self.mute_btn.clicked.connect(self.toggle_mute)
+        ctrl2.addWidget(self.mute_btn)
+
+        self.vol_slider = QSlider(Qt.Orientation.Horizontal)
+        self.vol_slider.setRange(0, 100)
+        self.vol_slider.setValue(self._volume_pct)
+        self.vol_slider.setFixedWidth(78)
+        self.vol_slider.setToolTip(i18n.pick("Ses düzeyi", "Volume"))
+        self.vol_slider.valueChanged.connect(self.set_volume_percent)
+        ctrl2.addWidget(self.vol_slider)
+
+        self.speed_combo = QComboBox()
+        for rate in _PLAYBACK_RATES:
+            self.speed_combo.addItem(f"{rate:g}×", rate)
+        self.speed_combo.setCurrentIndex(_PLAYBACK_RATES.index(1.0))
+        self.speed_combo.setFixedWidth(64)
+        self.speed_combo.setToolTip(i18n.pick("Oynatma hızı", "Playback speed"))
+        self.speed_combo.currentIndexChanged.connect(
+            lambda idx: self.set_playback_rate(self.speed_combo.itemData(idx) or 1.0)
+        )
+        ctrl2.addWidget(self.speed_combo)
+
         self.cc_toggle_btn = QPushButton(i18n.pick("CC: AÇIK", "CC: ON"))
         self.cc_toggle_btn.setProperty("class", "mini-btn")
         self.cc_toggle_btn.setCheckable(True)
         self.cc_toggle_btn.setChecked(True)
         self.cc_toggle_btn.toggled.connect(self._toggle_cc)
-        act.addWidget(self.cc_toggle_btn)
+        ctrl2.addWidget(self.cc_toggle_btn)
 
-        self.auto_sub_btn = QPushButton(i18n.pick(f"💬 Altyazı Hazırla ({self.target_lang.upper()})", f"💬 Prepare Subtitles ({self.target_lang.upper()})"))
+        self.sync_minus_btn = QPushButton("−0.5s")
+        self.sync_minus_btn.setProperty("class", "mini-btn")
+        self.sync_minus_btn.setToolTip(i18n.pick("Altyazıyı 0.5 sn erken göster", "Shift subtitles 0.5s earlier"))
+        self.sync_minus_btn.clicked.connect(lambda: self.adjust_subtitle_offset(-500))
+        ctrl2.addWidget(self.sync_minus_btn)
+
+        self.sync_lbl = QLabel("0.0s")
+        self.sync_lbl.setProperty("role", "model-meta")
+        ctrl2.addWidget(self.sync_lbl)
+
+        self.sync_plus_btn = QPushButton("+0.5s")
+        self.sync_plus_btn.setProperty("class", "mini-btn")
+        self.sync_plus_btn.setToolTip(i18n.pick("Altyazıyı 0.5 sn geç göster", "Shift subtitles 0.5s later"))
+        self.sync_plus_btn.clicked.connect(lambda: self.adjust_subtitle_offset(500))
+        ctrl2.addWidget(self.sync_plus_btn)
+
+        self.cc_font_minus_btn = QPushButton("A−")
+        self.cc_font_minus_btn.setProperty("class", "mini-btn")
+        self.cc_font_minus_btn.setFixedWidth(28)
+        self.cc_font_minus_btn.setToolTip(i18n.pick("Altyazı boyutunu küçült", "Decrease subtitle font size"))
+        self.cc_font_minus_btn.clicked.connect(lambda: self.adjust_cc_font_size(-2))
+        ctrl2.addWidget(self.cc_font_minus_btn)
+
+        self.cc_font_plus_btn = QPushButton("A+")
+        self.cc_font_plus_btn.setProperty("class", "mini-btn")
+        self.cc_font_plus_btn.setFixedWidth(28)
+        self.cc_font_plus_btn.setToolTip(i18n.pick("Altyazı boyutunu büyüt", "Increase subtitle font size"))
+        self.cc_font_plus_btn.clicked.connect(lambda: self.adjust_cc_font_size(2))
+        ctrl2.addWidget(self.cc_font_plus_btn)
+
+        ctrl2.addStretch()
+        lay.addLayout(ctrl2)
+
+        # Alt Aksiyon Satırı: .srt Yükle / Altyazı Hazırla / Yerel LLM ile Çevir / MPV-VLC
+        act = QHBoxLayout()
+        act.setSpacing(6)
+
+        self.load_sub_btn = QPushButton(i18n.tr("chat.video_load_srt", ".srt Seç"))
+        self.load_sub_btn.setProperty("class", "mini-btn")
+        self.load_sub_btn.setIcon(load_svg_icon("music_folder.svg", "#60a5fa", 13))
+        self.load_sub_btn.clicked.connect(self._pick_external_subtitle)
+        act.addWidget(self.load_sub_btn)
+
+        self.auto_sub_btn = QPushButton(i18n.tr("chat.video_prep_sub", "Altyazı Hazırla ({lang})", lang=self.target_lang.upper()))
         self.auto_sub_btn.setProperty("class", "mini-btn")
-        self.auto_sub_btn.clicked.connect(self._start_auto_subtitle)
+        self.auto_sub_btn.setIcon(load_svg_icon("ui_subtitles.svg", "#38bdf8", 13))
+        self.auto_sub_btn.clicked.connect(lambda: self._start_auto_subtitle(force_retranslate=False, preferred_backend="auto"))
         act.addWidget(self.auto_sub_btn)
 
-        self.ext_btn = QPushButton(i18n.pick("🎬 MPV / VLC'de Aç", "🎬 Open in MPV / VLC"))
+        self.llm_sub_btn = QPushButton(i18n.tr("chat.video_llm_translate", "Yerel LLM ile Çevir"))
+        self.llm_sub_btn.setProperty("class", "mini-btn")
+        self.llm_sub_btn.setIcon(load_svg_icon("music_sparkles.svg", "#f59e0b", 13))
+        self.llm_sub_btn.setToolTip(
+            i18n.tr(
+                "chat.video_llm_translate_tip",
+                "Altyazıyı internet olmadan aktif yerel LLM ile sıfırdan hedef dile çevirir",
+            )
+        )
+        self.llm_sub_btn.clicked.connect(lambda: self._start_auto_subtitle(force_retranslate=True, preferred_backend="llm"))
+        act.addWidget(self.llm_sub_btn)
+
+        self.ext_btn = QPushButton(i18n.tr("chat.video_open_ext", "MPV / VLC'de Aç"))
         self.ext_btn.setProperty("class", "mini-btn")
+        self.ext_btn.setIcon(load_svg_icon("video_external.svg", "#cbd5e1", 13))
         self.ext_btn.clicked.connect(self._open_external_with_sub)
         act.addWidget(self.ext_btn)
         act.addStretch()
@@ -184,6 +528,50 @@ class InlineLibraryVideoCard(QFrame):
         self.sub_status_lbl.setWordWrap(True)
         lay.addWidget(self.sub_status_lbl)
 
+    def _apply_cc_style(self):
+        self.cc_lbl.setStyleSheet(
+            f"background: rgba(10, 14, 22, 0.92); color: #fef08a; font-size: {self._cc_font_size}px; "
+            "font-weight: 600; padding: 6px 10px; border-radius: 6px;"
+        )
+        if self._fs_dialog is not None:
+            self._fs_dialog.apply_cc_font_size(self._cc_font_size + 6)
+
+    def eventFilter(self, obj, event):
+        if obj is getattr(self, "video_widget", None) and event.type() == QEvent.Type.MouseButtonDblClick:
+            self.toggle_fullscreen()
+            return True
+        return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event: QKeyEvent):
+        key = event.key()
+        if key == Qt.Key.Key_Space:
+            self._toggle_play()
+            return
+        if key == Qt.Key.Key_Left:
+            self.skip_seconds(-10)
+            return
+        if key == Qt.Key.Key_Right:
+            self.skip_seconds(10)
+            return
+        if key == Qt.Key.Key_M:
+            self.toggle_mute()
+            return
+        if key == Qt.Key.Key_F:
+            self.toggle_fullscreen()
+            return
+        super().keyPressEvent(event)
+
+    def _pick_external_subtitle(self):
+        start_dir = os.path.dirname(self.video_path) if self.video_path else os.path.expanduser("~")
+        fp, _ = QFileDialog.getOpenFileName(
+            self,
+            i18n.pick("Altyazı Dosyası Seç", "Select Subtitle File"),
+            start_dir,
+            "Subtitles (*.srt *.vtt);;All (*)",
+        )
+        if fp and os.path.isfile(fp):
+            self._load_subtitle(fp)
+
     def _load_subtitle(self, sub_path: str):
         self.subtitle_path = sub_path
         self._cues = parse_srt_cues(sub_path)
@@ -193,14 +581,35 @@ class InlineLibraryVideoCard(QFrame):
             self.sub_badge.style().unpolish(self.sub_badge)
             self.sub_badge.style().polish(self.sub_badge)
             self.cc_lbl.setVisible(self._cc_enabled)
+            if self._fs_dialog is not None:
+                self._fs_dialog.fs_cc_lbl.setVisible(self._cc_enabled)
             self.sub_status_lbl.setText(i18n.pick(f"✓ Altyazı yüklendi: {os.path.basename(sub_path)}", f"✓ Subtitles loaded: {os.path.basename(sub_path)}"))
 
-    def _start_auto_subtitle(self):
+    def _start_auto_subtitle(self, force_retranslate: bool = False, preferred_backend: str = "auto"):
         if self._sub_worker and self._sub_worker.isRunning():
             return
         self.auto_sub_btn.setEnabled(False)
-        self.sub_status_lbl.setText(i18n.pick(f"⏳ {self.target_lang.upper()} altyazı aranıyor / otomatik çevriliyor...", f"⏳ Finding / translating {self.target_lang.upper()} subtitles..."))
-        w = _InlineSubWorker(self.video_path, self.target_lang)
+        self.llm_sub_btn.setEnabled(False)
+        if preferred_backend == "llm":
+            self.sub_status_lbl.setText(
+                i18n.pick(
+                    f"⏳ Yerel LLM ile {self.target_lang.upper()} altyazı çevriliyor...",
+                    f"⏳ Translating {self.target_lang.upper()} subtitles with Local LLM...",
+                )
+            )
+        else:
+            self.sub_status_lbl.setText(
+                i18n.pick(
+                    f"⏳ {self.target_lang.upper()} altyazı aranıyor / otomatik çevriliyor...",
+                    f"⏳ Finding / translating {self.target_lang.upper()} subtitles...",
+                )
+            )
+        w = _InlineSubWorker(
+            self.video_path,
+            self.target_lang,
+            force_retranslate=force_retranslate,
+            preferred_backend=preferred_backend,
+        )
         self._sub_worker = w
         _ACTIVE_SUB_WORKERS.add(w)
         w.ready.connect(self._on_sub_ready, Qt.ConnectionType.QueuedConnection)
@@ -211,6 +620,7 @@ class InlineLibraryVideoCard(QFrame):
     @pyqtSlot(dict)
     def _on_sub_ready(self, res: dict):
         self.auto_sub_btn.setEnabled(True)
+        self.llm_sub_btn.setEnabled(True)
         if res.get("ok") and res.get("subtitle_path"):
             self._load_subtitle(res["subtitle_path"])
             self.sub_status_lbl.setText(f"✓ {res.get('message') or i18n.pick('Altyazı hazır', 'Subtitles ready')}")
@@ -226,10 +636,132 @@ class InlineLibraryVideoCard(QFrame):
         else:
             self._player.play()
 
+    def skip_seconds(self, delta_sec: int):
+        """Videoyu delta_sec saniye ileri veya geri sarar."""
+        if self._player is None:
+            return
+        cur = int(self._player.position())
+        nxt = max(0, cur + int(delta_sec) * 1000)
+        if self._duration_ms > 0:
+            nxt = min(self._duration_ms, nxt)
+        self._player.setPosition(nxt)
+
+    def set_volume_percent(self, pct: int):
+        pct = max(0, min(100, int(pct)))
+        self._volume_pct = pct
+        if pct > 0:
+            self._muted = False
+        if self._audio_out is not None:
+            self._audio_out.setMuted(self._muted)
+            self._audio_out.setVolume(pct / 100.0)
+        is_silent = self._muted or pct == 0
+        icon_name = "music_mute.svg" if is_silent else "music_volume.svg"
+        color = "#f87171" if is_silent else "#cbd5e1"
+        self.mute_btn.setIcon(load_svg_icon(icon_name, color, 14))
+        if self.vol_slider.value() != pct:
+            self.vol_slider.blockSignals(True)
+            self.vol_slider.setValue(pct)
+            self.vol_slider.blockSignals(False)
+        if self._fs_dialog is not None:
+            self._fs_dialog.btn_mute.setIcon(load_svg_icon(icon_name, "#f87171" if is_silent else "#f8fafc", 14))
+            if self._fs_dialog.vol_slider.value() != pct:
+                self._fs_dialog.vol_slider.blockSignals(True)
+                self._fs_dialog.vol_slider.setValue(pct)
+                self._fs_dialog.vol_slider.blockSignals(False)
+
+    def toggle_mute(self):
+        self._muted = not self._muted
+        if self._audio_out is not None:
+            self._audio_out.setMuted(self._muted)
+        icon_name = "music_mute.svg" if self._muted else "music_volume.svg"
+        self.mute_btn.setIcon(load_svg_icon(icon_name, "#f87171" if self._muted else "#cbd5e1", 14))
+        if self._fs_dialog is not None:
+            self._fs_dialog.btn_mute.setIcon(load_svg_icon(icon_name, "#f87171" if self._muted else "#f8fafc", 14))
+
+    def set_playback_rate(self, rate: float):
+        rate = max(0.25, min(3.0, float(rate)))
+        self._playback_rate = rate
+        if self._player is not None:
+            try:
+                self._player.setPlaybackRate(rate)
+            except Exception:
+                pass
+        if rate in _PLAYBACK_RATES:
+            idx = _PLAYBACK_RATES.index(rate)
+            if self.speed_combo.currentIndex() != idx:
+                self.speed_combo.blockSignals(True)
+                self.speed_combo.setCurrentIndex(idx)
+                self.speed_combo.blockSignals(False)
+            if self._fs_dialog is not None and self._fs_dialog.speed_combo.currentIndex() != idx:
+                self._fs_dialog.speed_combo.blockSignals(True)
+                self._fs_dialog.speed_combo.setCurrentIndex(idx)
+                self._fs_dialog.speed_combo.blockSignals(False)
+
+    def adjust_subtitle_offset(self, delta_ms: int):
+        self._sub_offset_ms = max(-30000, min(30000, self._sub_offset_ms + int(delta_ms)))
+        txt = f"{self._sub_offset_ms / 1000.0:+.1f}s" if self._sub_offset_ms != 0 else "0.0s"
+        self.sync_lbl.setText(txt)
+        if self._fs_dialog is not None:
+            self._fs_dialog.sync_lbl.setText(txt)
+        if self._player is not None and self._cc_enabled and self._cues:
+            cue_txt = lookup_cue_at(self._cues, max(0, int(self._player.position()) + self._sub_offset_ms))
+            self.cc_lbl.setText(cue_txt)
+            if self._fs_dialog is not None:
+                self._fs_dialog.fs_cc_lbl.setText(cue_txt)
+
+    def adjust_cc_font_size(self, delta_px: int):
+        self._cc_font_size = max(10, min(28, self._cc_font_size + int(delta_px)))
+        self._apply_cc_style()
+
+    def toggle_fullscreen(self):
+        if self._fs_dialog is not None:
+            self._exit_fullscreen()
+        else:
+            self._enter_fullscreen()
+
+    def _enter_fullscreen(self):
+        if self._fs_dialog is not None:
+            return
+        dlg = _FullscreenVideoDialog(self, parent=self.window())
+        dlg.exited.connect(self._exit_fullscreen)
+        self._fs_dialog = dlg
+        if self._player is not None and HAS_VIDEO:
+            self._player.setVideoOutput(dlg.fs_video_widget)
+            is_playing = self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+            dlg.btn_play.setIcon(load_svg_icon("music_pause.svg" if is_playing else "music_play.svg", "#f8fafc", 14))
+            if self._duration_ms > 0:
+                dlg.seek_slider.setValue(int((self._player.position() / float(self._duration_ms)) * 1000))
+        dlg.fs_cc_lbl.setText(self.cc_lbl.text())
+        dlg.fs_cc_lbl.setVisible(self._cc_enabled and bool(self._cues))
+        dlg.showFullScreen()
+
+    def _exit_fullscreen(self):
+        dlg = self._fs_dialog
+        self._fs_dialog = None
+        if self._player is not None and self.video_widget is not None:
+            try:
+                self._player.setVideoOutput(self.video_widget)
+            except Exception:
+                pass
+        if dlg is not None:
+            try:
+                if dlg.isVisible():
+                    dlg.close()
+                dlg.deleteLater()
+            except Exception:
+                pass
+
     def _toggle_cc(self, checked: bool):
         self._cc_enabled = bool(checked)
-        self.cc_toggle_btn.setText(i18n.pick("CC: AÇIK", "CC: ON") if checked else i18n.pick("CC: KAPALI", "CC: OFF"))
+        lbl = i18n.pick("CC: AÇIK", "CC: ON") if checked else i18n.pick("CC: KAPALI", "CC: OFF")
+        self.cc_toggle_btn.setText(lbl)
         self.cc_lbl.setVisible(checked and bool(self._cues))
+        if self._fs_dialog is not None:
+            self._fs_dialog.btn_cc.blockSignals(True)
+            self._fs_dialog.btn_cc.setChecked(checked)
+            self._fs_dialog.btn_cc.setText(lbl)
+            self._fs_dialog.btn_cc.blockSignals(False)
+            self._fs_dialog.fs_cc_lbl.setVisible(checked and bool(self._cues))
 
     def _on_seek(self):
         self._seeking = False
@@ -240,20 +772,31 @@ class InlineLibraryVideoCard(QFrame):
         self._duration_ms = max(0, int(dur_ms))
 
     def _on_pos(self, pos_ms: int):
+        slider_val = int((pos_ms / float(self._duration_ms)) * 1000) if self._duration_ms > 0 else 0
         if not self._seeking and self._duration_ms > 0:
-            self.seek_slider.setValue(int((pos_ms / float(self._duration_ms)) * 1000))
-        self.time_lbl.setText(f"{_fmt_hms(pos_ms)} / {_fmt_hms(self._duration_ms)}")
+            self.seek_slider.setValue(slider_val)
+        t_str = f"{_fmt_hms(pos_ms)} / {_fmt_hms(self._duration_ms)}"
+        self.time_lbl.setText(t_str)
+        if self._fs_dialog is not None:
+            if not self._fs_dialog._seeking and self._duration_ms > 0:
+                self._fs_dialog.seek_slider.setValue(slider_val)
+            self._fs_dialog.time_lbl.setText(t_str)
         if self._cc_enabled and self._cues:
-            cue_txt = lookup_cue_at(self._cues, pos_ms)
+            cue_txt = lookup_cue_at(self._cues, max(0, pos_ms + self._sub_offset_ms))
             if self.cc_lbl.text() != cue_txt:
                 self.cc_lbl.setText(cue_txt)
+            if self._fs_dialog is not None and self._fs_dialog.fs_cc_lbl.text() != cue_txt:
+                self._fs_dialog.fs_cc_lbl.setText(cue_txt)
         pos_sec = pos_ms / 1000.0
         if abs(pos_sec - self._last_saved_sec) >= 15.0 and pos_sec > 2.0:
             self._last_saved_sec = pos_sec
             self.watch_progress_updated.emit(self.video_path, self.category, pos_sec, self._duration_ms / 1000.0)
 
     def _on_state(self, state):
-        self.play_btn.setText("⏸" if state == QMediaPlayer.PlaybackState.PlayingState else "▶")
+        icon_name = "music_pause.svg" if state == QMediaPlayer.PlaybackState.PlayingState else "music_play.svg"
+        self.play_btn.setIcon(load_svg_icon(icon_name, "#ffffff", 14))
+        if self._fs_dialog is not None:
+            self._fs_dialog.btn_play.setIcon(load_svg_icon(icon_name, "#f8fafc", 14))
 
     def _open_external_with_sub(self):
         if not os.path.isfile(self.video_path):
@@ -272,6 +815,7 @@ class InlineLibraryVideoCard(QFrame):
             subprocess.Popen(["xdg-open", self.video_path], start_new_session=True)
 
     def stop_media(self):
+        self._exit_fullscreen()
         if self._player is not None:
             try:
                 self._player.stop()
@@ -329,8 +873,9 @@ class InlineLibraryFontCard(QFrame):
         tl.setProperty("role", "section-title")
         tl.setWordWrap(True)
         hdr.addWidget(tl, 1)
-        b_dir = QPushButton(i18n.pick("📂 Klasör", "📂 Folder"))
+        b_dir = QPushButton(i18n.tr("chat.studio_btn_folder", "Klasör"))
         b_dir.setProperty("class", "mini-btn")
+        b_dir.setIcon(load_svg_icon("music_folder.svg", "#60a5fa", 13))
         b_dir.clicked.connect(lambda: subprocess.Popen(["xdg-open", os.path.dirname(font_path)], start_new_session=True))
         hdr.addWidget(b_dir)
         lay.addLayout(hdr)
@@ -381,8 +926,9 @@ class InlineLibraryMusicCard(QFrame):
         tl.setWordWrap(True)
         hdr.addWidget(tl, 1)
 
-        b_play = QPushButton(i18n.pick("▶ Çal (Mini Çalar)", "▶ Play (Mini Player)"))
+        b_play = QPushButton(i18n.tr("chat.music_play_mini", "Çal (Mini Çalar)"))
         b_play.setProperty("class", "primary-btn")
+        b_play.setIcon(load_svg_icon("music_play.svg", "#ffffff", 13))
         b_play.clicked.connect(lambda: self.play_requested.emit(self.tracks, 0))
         hdr.addWidget(b_play)
         lay.addLayout(hdr)
