@@ -722,6 +722,7 @@ class TestProStudiosAndMCP(unittest.TestCase):
             with mock.patch.object(ei, "get_missing_build_tools", side_effect=missing_seq), \
                  mock.patch.object(ei, "detect_package_manager", return_value="apt"), \
                  mock.patch.object(ei.os, "geteuid", return_value=1000), \
+                 mock.patch.object(ei.time, "monotonic", return_value=15.0), \
                  mock.patch.object(ei, "_run_privileged_cmd", return_value=(True, "ok")) as m_priv:
                 ok, msg = ei.ensure_build_dependencies(backends=("cpu",), log_cb=lambda _s: None)
                 self.assertTrue(ok, msg)

@@ -164,7 +164,7 @@ _GH_COMMIT_CACHE = {}     # repo -> (monotonic_ts, sha)
 _GH_CACHE_TTL = 300.0
 
 _PRIVILEGE_PROMPTER = None  # callable(packages: list, pkg_mgr: str, has_pkexec: bool) -> dict
-_DEP_DECLINED_TS = 0.0      # Kullanıcı iptal ederse 90 sn boyunca tekrar sorma
+_DEP_DECLINED_TS = None     # Kullanıcı iptal ederse 90 sn boyunca tekrar sorma
 
 
 def clear_github_cache():
@@ -183,7 +183,7 @@ def register_privilege_prompter(callback):
 def reset_dependency_prompt_state():
     """Yeni bir kullanıcı kurulum isteğinde önceki 'iptal edildi' soğumasını sıfırlar."""
     global _DEP_DECLINED_TS
-    _DEP_DECLINED_TS = 0.0
+    _DEP_DECLINED_TS = None
 
 
 def _get_configured_github_token() -> str:
@@ -369,7 +369,7 @@ def ensure_build_dependencies(backends=ALL_BACKENDS, need_cargo: bool = False, l
         )
 
     # Kullanıcı aynı kurulum oturumunda iptal ettiyse üst üste tekrar sorma
-    if (time.monotonic() - _DEP_DECLINED_TS) < 90.0:
+    if _DEP_DECLINED_TS is not None and (time.monotonic() - _DEP_DECLINED_TS) < 90.0:
         return False, i18n.pick("Kullanıcı sistem paketi kurulumunu iptal etti.", "System package installation cancelled by user.")
 
     if os.geteuid() == 0:
