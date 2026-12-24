@@ -26,6 +26,8 @@ class Sidebar(QWidget):
         super().__init__(parent)
         self.setObjectName("SidebarWidget")
         self.setProperty("compact", "false")
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+        self.setFixedWidth(268)
         self.buttons = []
         self.llm_engine = llm_engine
         self.llm_card = None
@@ -131,12 +133,10 @@ class Sidebar(QWidget):
         self._title_text_wrap.setVisible(not compact)
         if compact:
             self._title_layout.setContentsMargins(8, 10, 8, 8)
-            self.setMinimumWidth(64)
-            self.setMaximumWidth(64)
+            self.setFixedWidth(64)
         else:
             self._title_layout.setContentsMargins(14, 14, 10, 12)
-            self.setMinimumWidth(256)
-            self.setMaximumWidth(276)
+            self.setFixedWidth(268)
         if self._llm_card_wrap is not None:
             self._llm_card_wrap.setVisible(not compact)
         self._refresh_button_labels()

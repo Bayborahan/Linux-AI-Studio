@@ -82,8 +82,12 @@ class _YouTubeThumbWorker(QThread):
 class _YtDlpInstallWorker(QThread):
     finished_install = pyqtSignal(dict)
 
+    def __init__(self, force_update: bool = False, parent=None):
+        super().__init__(parent)
+        self._force_update = bool(force_update)
+
     def run(self):
-        res = install_yt_dlp_binary()
+        res = install_yt_dlp_binary(force_update=self._force_update)
         if not self.isInterruptionRequested():
             self.finished_install.emit(res)
 
@@ -216,6 +220,7 @@ class InlineYouTubeVideoCard(QFrame):
             self._player.positionChanged.connect(self._on_pos)
             self._player.durationChanged.connect(self._on_dur)
             self._player.playbackStateChanged.connect(self._on_state)
+            self._player.mediaStatusChanged.connect(self._on_media_status)
             self._player.errorOccurred.connect(self._on_media_error)
 
         # ---- Canlı Altyazı Bandı ----
@@ -389,7 +394,12 @@ class InlineYouTubeVideoCard(QFrame):
         if not isinstance(res, dict) or not res.get("ok"):
             err = (res or {}).get("error") or i18n.pick("YouTube akışı alınamadı.", "Could not resolve YouTube stream.")
             self.status_lbl.setText(f"⚠ {err}")
-            if (res or {}).get("missing_ytdlp"):
+            if (res or {}).get("missing_ytdlp") or (res or {}).get("stale_ytdlp"):
+                self.install_ytdlp_btn.setText(
+                    i18n.pick("yt-dlp Güncelle (~3 MB)", "Update yt-dlp (~3 MB)")
+                    if (res or {}).get("stale_ytdlp")
+                    else i18n.tr("chat.yt_install_ytdlp", "yt-dlp Kur (~3 MB)")
+                )
                 self.install_ytdlp_btn.setVisible(True)
             else:
                 self.retry_btn.setVisible(True)
@@ -401,7 +411,7 @@ class InlineYouTubeVideoCard(QFrame):
             ch = str(res.get("channel") or "").strip()
             self.title_lbl.setText(f"{self.title}  •  {ch}" if ch else self.title)
 
-        self._stream_url = str(res.get("stream_url") or "")
+        self._stream_url = str(res.get("playback_url") or res.get("stream_url") or "")
         sub_p = str(res.get("subtitle_path") or "")
         if sub_p and os.path.isfile(sub_p):
             self._subtitle_path = sub_p
@@ -422,8 +432,6 @@ class InlineYouTubeVideoCard(QFrame):
         )
 
         if HAS_VIDEO and self._player and self.video_widget and self._stream_url:
-            self.poster_lbl.setVisible(False)
-            self.video_widget.setVisible(True)
             self._player.setSource(QUrl(self._stream_url))
             if self._autoplay:
                 self._player.play()
@@ -432,10 +440,25 @@ class InlineYouTubeVideoCard(QFrame):
                 i18n.pick("QtMultimedia çıkışı yok — tarayıcıda veya MPV'de açabilirsiniz.", "QtMultimedia unavailable — open in browser or MPV.")
             )
 
+    def _on_media_status(self, status):
+        if not HAS_VIDEO or self.video_widget is None:
+            return
+        ready_states = (
+            QMediaPlayer.MediaStatus.LoadedMedia,
+            QMediaPlayer.MediaStatus.BufferedMedia,
+            QMediaPlayer.MediaStatus.BufferingMedia,
+        )
+        if status in ready_states:
+            self.poster_lbl.setVisible(False)
+            self.video_widget.setVisible(True)
+        elif status == QMediaPlayer.MediaStatus.InvalidMedia:
+            self.video_widget.setVisible(False)
+            self.poster_lbl.setVisible(True)
+
     def _install_ytdlp_and_retry(self):
         self.install_ytdlp_btn.setEnabled(False)
         self.status_lbl.setText(i18n.tr("chat.yt_installing_ytdlp", "yt-dlp indiriliyor (~3 MB)..."))
-        w = _YtDlpInstallWorker()
+        w = _YtDlpInstallWorker(force_update=True)
         self._install_worker = w
         _ACTIVE_YT_WORKERS.add(w)
         w.finished_install.connect(self._on_ytdlp_installed)
@@ -461,6 +484,9 @@ class InlineYouTubeVideoCard(QFrame):
             self.start_resolve()
 
     def _on_media_error(self, _err, err_str: str):
+        if self.video_widget is not None:
+            self.video_widget.setVisible(False)
+        self.poster_lbl.setVisible(True)
         msg = err_str or i18n.pick("Video akışı oynatılamadı.", "Failed to play video stream.")
         self.status_lbl.setText(f"⚠ {msg}")
         self.retry_btn.setVisible(True)

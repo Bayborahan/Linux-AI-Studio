@@ -2,7 +2,7 @@ import threading
 import psutil
 from PyQt6.QtWidgets import (
     QFrame, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
-    QPushButton, QProgressBar, QInputDialog, QLineEdit, QMessageBox
+    QPushButton, QProgressBar, QInputDialog, QLineEdit, QMessageBox, QSizePolicy
 )
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, pyqtSlot
 from core.llama_engine import LlamaEngineManager
@@ -24,6 +24,8 @@ class LLMStatusCard(QFrame):
         super().__init__(parent)
         self.setObjectName("LLMStatusCard")
         self.setProperty("class", "llm-status-card")
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.llm_engine = llm_engine
         self.config = ConfigManager()
         self._is_loaded = False
@@ -70,12 +72,16 @@ class LLMStatusCard(QFrame):
         # 2. Bellek / VRAM Satırı
         self.mem_lbl = QLabel()
         self.mem_lbl.setProperty("class", "metric-box")
+        self.mem_lbl.setMinimumWidth(0)
+        self.mem_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         layout.addWidget(self.mem_lbl)
 
         # 3. Uzak İstemci / Sunucu Durumu
         self.client_lbl = QLabel()
         self.client_lbl.setProperty("role", "llm-mini-muted")
         self.client_lbl.setWordWrap(True)
+        self.client_lbl.setMinimumWidth(0)
+        self.client_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
         layout.addWidget(self.client_lbl)
 
         # 4. 2x2 Metrik Grid (Hız | Prompt / Token | Ctx)
@@ -91,6 +97,9 @@ class LLMStatusCard(QFrame):
         self.token_lbl.setProperty("class", "metric-pill-purple")
         self.ctx_lbl = QLabel("Ctx: 0 / 0")
         self.ctx_lbl.setProperty("class", "metric-pill-amber")
+        for _ml in (self.speed_lbl, self.prompt_lbl, self.token_lbl, self.ctx_lbl):
+            _ml.setMinimumWidth(0)
+            _ml.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
 
         grid.addWidget(self.speed_lbl, 0, 0)
         grid.addWidget(self.prompt_lbl, 0, 1)
@@ -101,6 +110,8 @@ class LLMStatusCard(QFrame):
         # 5. Araç / Ajan Çağrısı Satırı
         self.tool_lbl = QLabel()
         self.tool_lbl.setProperty("class", "metric-box")
+        self.tool_lbl.setMinimumWidth(0)
+        self.tool_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         layout.addWidget(self.tool_lbl)
 
         # 6. Ayırıcı & Aktif Model Durumu
@@ -205,13 +216,12 @@ class LLMStatusCard(QFrame):
         if self._tool_active:
             txt = i18n.tr("llm_card.tool_active", "● Araç / Ajan Çağrısı: Aktif")
             if detail:
-                txt = f"{txt} ({detail[:14]})"
+                txt = f"{txt} ({detail[:12]})"
             self.tool_lbl.setText(txt)
-            self.tool_lbl.setProperty("class", "metric-box-active")
+            self._set_prop_repolish(self.tool_lbl, "class", "metric-box-active")
         else:
             self.tool_lbl.setText(i18n.tr("llm_card.tool_idle", "○ Araç / Ajan Çağrısı: Pasif"))
-            self.tool_lbl.setProperty("class", "metric-box")
-        self._repolish(self.tool_lbl)
+            self._set_prop_repolish(self.tool_lbl, "class", "metric-box")
 
     def _get_live_vram_gb(self) -> float:
         try:

@@ -1002,8 +1002,8 @@ def fetch_youtube_transcript(url: str, lang: str = "tr", max_chars: int = 24000)
     ok_u, err_u = _is_safe_public_url(u)
     if not ok_u:
         return {"ok": False, "error": err_u}
-    from core.youtube_player import find_yt_dlp_binary
-    ytdlp_bin = shutil.which("yt-dlp") or find_yt_dlp_binary()
+    from core.youtube_player import _find_js_runtime_args, find_yt_dlp_binary
+    ytdlp_bin = find_yt_dlp_binary() or shutil.which("yt-dlp")
     if not ytdlp_bin:
         return {"ok": False, "error": "yt-dlp sistemde bulunamadı. Kurmak için: sudo apt install yt-dlp veya pip install yt-dlp"}
 
@@ -1014,6 +1014,8 @@ def fetch_youtube_transcript(url: str, lang: str = "tr", max_chars: int = 24000)
             out_tpl = os.path.join(td, "vid.%(ext)s")
             cmd = [
                 ytdlp_bin,
+                "--no-update",
+                *_find_js_runtime_args(),
                 "--skip-download",
                 "--write-subs",
                 "--write-auto-subs",

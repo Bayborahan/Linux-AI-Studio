@@ -95,8 +95,10 @@ class InlineToolActivityCard(QFrame):
         self.title_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
         top.addWidget(self.title_lbl, 1)
 
-        self.elapsed_lbl = QLabel(i18n.pick("çalışıyor...", "running..."))
+        self.elapsed_lbl = QLabel(i18n.pick("çalışıyor", "running"))
         self.elapsed_lbl.setProperty("role", "muted")
+        self.elapsed_lbl.setFixedWidth(122)
+        self.elapsed_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         top.addWidget(self.elapsed_lbl)
 
         self.toggle_btn = QPushButton(i18n.pick("Detay ▾", "Details ▾"))
@@ -110,12 +112,14 @@ class InlineToolActivityCard(QFrame):
         self.details_lbl = QLabel("")
         self.details_lbl.setProperty("role", "model-meta")
         self.details_lbl.setWordWrap(True)
+        self.details_lbl.setMinimumWidth(0)
+        self.details_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
         self.details_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.details_lbl.setVisible(False)
         lay.addWidget(self.details_lbl)
 
         self._timer = QTimer(self)
-        self._timer.setInterval(400)
+        self._timer.setInterval(500)
         self._timer.timeout.connect(self._tick_running)
         self._timer.start()
 
@@ -123,10 +127,8 @@ class InlineToolActivityCard(QFrame):
         if self._finished:
             self._timer.stop()
             return
-        self._dot_phase = (self._dot_phase + 1) % 4
-        dots = "." * self._dot_phase
         elapsed = time.monotonic() - self._started_at
-        self.elapsed_lbl.setText(f"{elapsed:.1f}s{dots}")
+        self.elapsed_lbl.setText(f"{elapsed:.1f} s")
 
     def mark_done(self, tool_msgs: list):
         self._finished = True

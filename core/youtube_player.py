@@ -1,14 +1,19 @@
 """
 Linux AI Studio — Sohbet İçi YouTube Video Akış & Altyazı Çözücü (Reklamsız Native Oynatma)
-yt-dlp aracılığıyla seçilen YouTube videosunun doğrudan QtMultimedia (QMediaPlayer) uyumlu
-birleşik akış bağlantısını, meta verilerini ve VTT/SRT altyazılarını çözer.
+yt-dlp (otomatik güncel ikili + JS runtime desteği) ve yerel 127.0.0.1 Range destekli
+akış köprüsüyle QtMultimedia (QMediaPlayer) üzerinden HTTP 403 olmadan reklamsız oynatır.
 """
+import http.server
 import json
 import os
 import re
+import secrets
 import shutil
+import socketserver
 import stat
 import subprocess
+import threading
+import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -23,6 +28,159 @@ YT_DLP_RELEASE_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/
 
 _YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
+
+# =====================================================================
+# 1. YEREL 127.0.0.1 HTTP RANGE AKIŞ KÖPRÜSÜ (QMediaPlayer <-> YouTube)
+# =====================================================================
+
+class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class _YouTubeStreamProxy:
+    """
+    QMediaPlayer'ın FFmpeg arka ucu YouTube'un istediği özel HTTP başlıklarını
+    (User-Agent / Sec-Fetch-Mode / Cookie) göndermediği için 403 alabilir.
+    Bu hafif loopback (127.0.0.1) köprüsü yalnızca aktif uygulama sürecine hizmet eder,
+    yt-dlp'nin birebir HTTP başlıklarını ve Range (ileri/geri sarma) isteklerini iletir.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._routes = {}  # token -> {"url": str, "headers": dict, "ext": str, "ts": float}
+        self._server = None
+        self._port = 0
+
+    def ensure_started(self) -> int:
+        with self._lock:
+            if self._server is not None and self._port > 0:
+                return self._port
+
+            proxy_ref = self
+
+            class _Handler(http.server.BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def log_message(self, fmt, *args):
+                    return
+
+                def _resolve_entry(self):
+                    clean_path = (self.path or "").split("?", 1)[0].strip("/")
+                    parts = clean_path.split("/")
+                    if len(parts) < 2 or parts[0] != "yt":
+                        return None
+                    tok = parts[1].split(".", 1)[0]
+                    return proxy_ref._get_route(tok)
+
+                def _serve(self, head_only: bool = False):
+                    entry = self._resolve_entry()
+                    if not entry:
+                        self.send_response(404)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+
+                    req_hdrs = dict(entry.get("headers") or {})
+                    rng = self.headers.get("Range")
+                    if rng:
+                        req_hdrs["Range"] = rng
+
+                    upstream = None
+                    try:
+                        upstream = requests.get(
+                            entry["url"],
+                            headers=req_hdrs,
+                            stream=True,
+                            timeout=(10, 30),
+                            allow_redirects=True,
+                        )
+                        status = upstream.status_code
+                        self.send_response(status)
+                        ct = upstream.headers.get("Content-Type") or "video/mp4"
+                        self.send_header("Content-Type", ct)
+                        self.send_header("Accept-Ranges", upstream.headers.get("Accept-Ranges") or "bytes")
+                        if upstream.headers.get("Content-Range"):
+                            self.send_header("Content-Range", upstream.headers["Content-Range"])
+                        if upstream.headers.get("Content-Length"):
+                            self.send_header("Content-Length", upstream.headers["Content-Length"])
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+
+                        if not head_only and status in (200, 206):
+                            for chunk in upstream.iter_content(chunk_size=65536):
+                                if not chunk:
+                                    continue
+                                try:
+                                    self.wfile.write(chunk)
+                                except (BrokenPipeError, ConnectionResetError, OSError):
+                                    break
+                    except Exception:
+                        try:
+                            self.send_response(502)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                        except Exception:
+                            pass
+                    finally:
+                        if upstream is not None:
+                            try:
+                                upstream.close()
+                            except Exception:
+                                pass
+
+                def do_HEAD(self):
+                    self._serve(head_only=True)
+
+                def do_GET(self):
+                    self._serve(head_only=False)
+
+            srv = _ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            self._port = int(srv.server_address[1])
+            self._server = srv
+            threading.Thread(target=srv.serve_forever, name="las-yt-proxy", daemon=True).start()
+            return self._port
+
+    def _get_route(self, token: str):
+        with self._lock:
+            return self._routes.get(token)
+
+    def register_stream(self, upstream_url: str, headers: dict = None, ext: str = "mp4") -> str:
+        port = self.ensure_started()
+        tok = secrets.token_urlsafe(12)
+        safe_ext = re.sub(r"[^a-zA-Z0-9]", "", ext or "mp4")[:6] or "mp4"
+        now = time.monotonic()
+        with self._lock:
+            # Eski kayıtları temizle (en fazla 24 aktif akış tut)
+            if len(self._routes) > 24:
+                stale = sorted(self._routes.items(), key=lambda kv: kv[1].get("ts", 0.0))[:8]
+                for k, _ in stale:
+                    self._routes.pop(k, None)
+            self._routes[tok] = {
+                "url": upstream_url,
+                "headers": dict(headers or {}),
+                "ext": safe_ext,
+                "ts": now,
+            }
+        return f"http://127.0.0.1:{port}/yt/{tok}.{safe_ext}"
+
+
+_LOCAL_STREAM_PROXY = _YouTubeStreamProxy()
+
+
+def register_local_stream_proxy(upstream_url: str, headers: dict = None, ext: str = "mp4") -> str:
+    """Harici video akışını yerel 127.0.0.1 Range destekli oynatma köprüsüne kaydeder."""
+    if not upstream_url:
+        return ""
+    try:
+        return _LOCAL_STREAM_PROXY.register_stream(upstream_url, headers=headers, ext=ext)
+    except Exception:
+        return upstream_url
+
+
+# =====================================================================
+# 2. YOUTUBE URL & YT-DLP YARDIMCILARI
+# =====================================================================
 
 def extract_youtube_video_id(url: str) -> str:
     """YouTube watch, youtu.be, shorts, embed veya live bağlantılarından 11 haneli video ID çıkarır."""
@@ -72,30 +230,41 @@ def youtube_thumbnail_url(url_or_id: str) -> str:
 
 
 def find_yt_dlp_binary() -> str:
-    """Sistemde veya uygulamanın kendi bin klasöründe kurulu yt-dlp ikilisini bulur."""
-    sys_bin = shutil.which("yt-dlp")
-    if sys_bin:
-        return sys_bin
+    """
+    Önce uygulamanın kendi güncel yt-dlp ikilisini (~/.config/linux_ai_studio/bin/yt-dlp),
+    sonra ~/.local/bin/yt-dlp ve sistem PATH'indeki yt-dlp'yi arar.
+    """
     for cand in (
         APP_BIN_DIR / "yt-dlp",
         Path(os.path.expanduser("~/.local/bin/yt-dlp")),
     ):
         if cand.is_file() and os.access(str(cand), os.X_OK):
             return str(cand)
+    sys_bin = shutil.which("yt-dlp")
+    if sys_bin:
+        return sys_bin
     return ""
 
 
-def install_yt_dlp_binary(timeout: int = 40) -> dict:
+def _find_js_runtime_args() -> list:
+    """YouTube'un güncel JS imzalama çözücüsü için sistemdeki deno/node/bun/qjs çalışma zamanını ekler."""
+    for rt in ("deno", "node", "bun", "qjs"):
+        p = shutil.which(rt)
+        if p:
+            return ["--js-runtimes", f"{rt}:{p}", "--remote-components", "ejs:github"]
+    return []
+
+
+def install_yt_dlp_binary(timeout: int = 40, force_update: bool = False) -> dict:
     """
-    Sistemde yt-dlp yoksa resmi tek-dosya Linux ikilisini (~3 MB)
-    ~/.config/linux_ai_studio/bin/yt-dlp konumuna güvenle indirip çalıştırılabilir yapar.
+    Resmi en güncel tek-dosya Linux yt-dlp ikilisini (~3 MB)
+    ~/.config/linux_ai_studio/bin/yt-dlp konumuna güvenle indirir/günceller.
     """
-    existing = find_yt_dlp_binary()
-    if existing:
-        return {"ok": True, "binary": existing, "installed": False}
+    target = APP_BIN_DIR / "yt-dlp"
+    if not force_update and target.is_file() and os.access(str(target), os.X_OK):
+        return {"ok": True, "binary": str(target), "installed": False}
     try:
         APP_BIN_DIR.mkdir(parents=True, exist_ok=True)
-        target = APP_BIN_DIR / "yt-dlp"
         tmp = APP_BIN_DIR / "yt-dlp.tmp"
         r = requests.get(
             YT_DLP_RELEASE_URL,
@@ -204,7 +373,6 @@ def _pick_subtitle_track(info: dict, preferred_lang: str = "tr") -> tuple:
         bucket = info.get(bucket_name) or {}
         if not isinstance(bucket, dict):
             continue
-        # Önce tercih edilen dil kodlarını, sonra prefix eşleşmelerini dene
         keys_to_try = list(lang_order)
         for k in bucket.keys():
             kl = str(k).lower()
@@ -242,7 +410,7 @@ def _download_subtitle_to_cache(video_id: str, lang: str, ext: str, sub_url: str
 
 
 def _format_selector_for_quality(quality: str) -> str:
-    """QMediaPlayer'ın tek URL ile hem görüntü hem ses çalabileceği en iyi akış seçicisi."""
+    """QMediaPlayer'ın tek URL ile hem görüntü hem ses çalabileceği en iyi progressive MP4 seçicisi."""
     q = str(quality or "720p").strip().lower()
     if q in ("360", "360p"):
         h = 360
@@ -253,11 +421,47 @@ def _format_selector_for_quality(quality: str) -> str:
     else:
         h = 720
     return (
+        f"best[height<={h}][protocol^=http][protocol!=m3u8_native][ext=mp4][vcodec!=none][acodec!=none]/"
         f"best[height<={h}][ext=mp4][vcodec!=none][acodec!=none]/"
-        f"best[height<={h}][vcodec!=none][acodec!=none]/"
-        f"best[ext=mp4][vcodec!=none][acodec!=none]/"
-        f"18/best"
+        f"18/best[vcodec!=none][acodec!=none]/best"
     )
+
+
+def _probe_stream_accessible(stream_url: str, headers: dict, timeout: int = 7) -> tuple:
+    """Çözülen video akışının gerçekten HTTP 200/206 döndürdüğünü (403 olmadığını) hızla doğrular."""
+    if not stream_url or not stream_url.startswith(("http://", "https://")):
+        return False, 0
+    try:
+        probe_hdrs = dict(headers or {})
+        probe_hdrs["Range"] = "bytes=0-2047"
+        r = requests.get(stream_url, headers=probe_hdrs, timeout=timeout, stream=True, allow_redirects=True)
+        code = int(r.status_code)
+        r.close()
+        return code in (200, 206), code
+    except Exception:
+        return False, 0
+
+
+def _run_ytdlp_dump_json(ytdlp_bin: str, canon_u: str, fmt_sel: str, timeout: int) -> tuple:
+    js_args = _find_js_runtime_args()
+    cmd = [
+        ytdlp_bin,
+        "--no-playlist",
+        "--no-warnings",
+        "--no-update",
+        *js_args,
+        "--dump-single-json",
+        "-f", fmt_sel,
+        canon_u,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        err_line = (proc.stderr or "").strip().splitlines()[-1:] or ["yt-dlp akışı çözemedi."]
+        return None, err_line[0][:240]
+    try:
+        return json.loads(proc.stdout), ""
+    except Exception as exc:
+        return None, str(exc)[:240]
 
 
 def resolve_youtube_stream(
@@ -265,11 +469,15 @@ def resolve_youtube_stream(
     preferred_lang: str = "tr",
     quality: str = "720p",
     fetch_subtitle: bool = True,
+    probe_stream: bool = True,
+    auto_update_on_403: bool = True,
+    use_local_proxy: bool = True,
     timeout: int = 25,
 ) -> dict:
     """
     YouTube video URL'sini QMediaPlayer ile sohbet içinde doğrudan oynatılabilir
-    birleşik akış bağlantısı + meta veri + canlı altyazı dosyasına çözer.
+    birleşik akış bağlantısı + yerel 127.0.0.1 HTTP köprüsü + canlı altyazı dosyasına çözer.
+    Sistemdeki apt yt-dlp eski olduğu için HTTP 403 alırsa en güncel yt-dlp'yi otomatik kurup bir kez yeniden dener.
     """
     raw_u = str(url or "").strip()
     vid = extract_youtube_video_id(raw_u)
@@ -293,34 +501,29 @@ def resolve_youtube_stream(
         }
 
     fmt_sel = _format_selector_for_quality(quality)
-    cmd = [
-        ytdlp,
-        "--no-playlist",
-        "--no-warnings",
-        "--dump-single-json",
-        "-f", fmt_sel,
-        canon_u,
-    ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
-        if proc.returncode != 0 or not (proc.stdout or "").strip():
-            err_line = (proc.stderr or "").strip().splitlines()[-1:] or ["yt-dlp akışı çözemedi."]
+        info, err_msg = _run_ytdlp_dump_json(ytdlp, canon_u, fmt_sel, timeout=timeout)
+        if not info:
             return {
                 "ok": False,
                 "video_id": vid,
                 "url": canon_u,
                 "thumbnail_url": youtube_thumbnail_url(vid),
-                "error": err_line[0][:240],
+                "error": err_msg,
             }
 
-        info = json.loads(proc.stdout)
-        stream_url = str(info.get("url") or info.get("manifest_url") or "").strip()
-        if not stream_url:
-            # Bazı durumlarda requested_formats içinde tekli akış dönebilir
-            req_fmts = info.get("requested_formats") or []
-            if isinstance(req_fmts, list) and req_fmts:
-                stream_url = str(req_fmts[0].get("url") or "").strip()
+        def _extract_url_and_headers(d: dict) -> tuple:
+            u = str(d.get("url") or d.get("manifest_url") or "").strip()
+            hdrs = dict(d.get("http_headers") or {})
+            if not u:
+                req_fmts = d.get("requested_formats") or []
+                if isinstance(req_fmts, list) and req_fmts:
+                    u = str(req_fmts[0].get("url") or "").strip()
+                    if not hdrs:
+                        hdrs = dict(req_fmts[0].get("http_headers") or {})
+            return u, hdrs
 
+        stream_url, http_headers = _extract_url_and_headers(info)
         if not stream_url:
             return {
                 "ok": False,
@@ -331,6 +534,40 @@ def resolve_youtube_stream(
                 "error": "Oynatılabilir tekli video akışı bulunamadı.",
             }
 
+        # Akış 403 dönüyorsa (ör. sistemdeki eski apt yt-dlp yüzünden) güncel yt-dlp'yi indirip 1 kez otomatik yenile!
+        if probe_stream:
+            ok_probe, status_code = _probe_stream_accessible(stream_url, http_headers)
+            if not ok_probe and status_code == 403 and auto_update_on_403:
+                app_bin = APP_BIN_DIR / "yt-dlp"
+                need_dl = (os.path.abspath(ytdlp) != os.path.abspath(str(app_bin)))
+                if not need_dl and app_bin.is_file():
+                    try:
+                        age_sec = time.time() - app_bin.stat().st_mtime
+                        need_dl = age_sec > 86400
+                    except OSError:
+                        need_dl = True
+                if need_dl:
+                    upd = install_yt_dlp_binary(timeout=35, force_update=True)
+                    if upd.get("ok") and upd.get("binary"):
+                        info2, _ = _run_ytdlp_dump_json(upd["binary"], canon_u, fmt_sel, timeout=timeout)
+                        if info2:
+                            s2, h2 = _extract_url_and_headers(info2)
+                            if s2:
+                                ok2, status_code = _probe_stream_accessible(s2, h2)
+                                if ok2:
+                                    info, stream_url, http_headers = info2, s2, h2
+                                    ok_probe = True
+            if not ok_probe and status_code == 403:
+                return {
+                    "ok": False,
+                    "stale_ytdlp": True,
+                    "video_id": vid,
+                    "url": canon_u,
+                    "title": str(info.get("title") or vid),
+                    "thumbnail_url": str(info.get("thumbnail") or youtube_thumbnail_url(vid)),
+                    "error": "YouTube akışı HTTP 403 döndürdü (yt-dlp güncellemesi gerekiyor veya video bölgesel/yaş kısıtlı).",
+                }
+
         sub_path = ""
         sub_lang = ""
         if fetch_subtitle:
@@ -340,16 +577,24 @@ def resolve_youtube_stream(
                 if sub_path:
                     sub_lang = s_lang
 
+        ext = str(info.get("ext") or "mp4")
+        proto = str(info.get("protocol") or "").lower()
+        playback_url = stream_url
+        if use_local_proxy and "m3u8" not in proto and stream_url.startswith(("http://", "https://")):
+            playback_url = register_local_stream_proxy(stream_url, headers=http_headers, ext=ext)
+
         return {
             "ok": True,
             "video_id": vid,
             "url": canon_u,
             "stream_url": stream_url,
+            "playback_url": playback_url,
+            "http_headers": http_headers,
             "title": str(info.get("title") or vid),
             "channel": str(info.get("channel") or info.get("uploader") or ""),
             "duration_sec": float(info.get("duration") or 0.0),
             "height": int(info.get("height") or 0),
-            "ext": str(info.get("ext") or "mp4"),
+            "ext": ext,
             "thumbnail_url": str(info.get("thumbnail") or youtube_thumbnail_url(vid)),
             "subtitle_path": sub_path,
             "subtitle_lang": sub_lang,
@@ -381,7 +626,7 @@ def search_youtube_with_ytdlp(query: str, max_results: int = 4, timeout: int = 1
     lim = max(1, min(8, int(max_results or 4)))
     try:
         proc = subprocess.run(
-            [ytdlp, "--flat-playlist", "--no-warnings", "--dump-json", f"ytsearch{lim}:{q}"],
+            [ytdlp, "--flat-playlist", "--no-warnings", "--no-update", "--dump-json", f"ytsearch{lim}:{q}"],
             capture_output=True,
             text=True,
             timeout=timeout,

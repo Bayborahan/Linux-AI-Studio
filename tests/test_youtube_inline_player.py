@@ -23,6 +23,7 @@ from core.youtube_player import (
     canonical_youtube_url,
     extract_youtube_video_id,
     is_youtube_url,
+    register_local_stream_proxy,
     resolve_youtube_stream,
     vtt_to_srt,
 )
@@ -91,6 +92,7 @@ class TestYouTubeStreamResolver(unittest.TestCase):
                  patch("core.youtube_player.is_safe_public_url", return_value=(True, "")), \
                  patch("core.youtube_player.find_yt_dlp_binary", return_value="/usr/bin/yt-dlp"), \
                  patch("core.youtube_player.subprocess.run", return_value=fake_proc), \
+                 patch("core.youtube_player._probe_stream_accessible", return_value=(True, 206)), \
                  patch("core.youtube_player.requests.get", return_value=fake_sub_resp):
                 res = resolve_youtube_stream(url, preferred_lang="tr", quality="720p")
 
@@ -98,8 +100,53 @@ class TestYouTubeStreamResolver(unittest.TestCase):
             self.assertEqual(res["title"], "Linux Kernel 6.12 Deep Dive")
             self.assertEqual(res["channel"], "Linux Channel")
             self.assertIn("googlevideo.com", res["stream_url"])
+            self.assertTrue(res["playback_url"].startswith("http://127.0.0.1:"))
             self.assertTrue(os.path.isfile(res["subtitle_path"]))
             self.assertIn("Merhaba çekirdek", Path(res["subtitle_path"]).read_text(encoding="utf-8"))
+
+        # 3) Eski sistem yt-dlp 403 verirse güncel yt-dlp otomatik indirilip tekrar denenmeli
+        with patch("core.youtube_player.is_safe_public_url", return_value=(True, "")), \
+             patch("core.youtube_player.find_yt_dlp_binary", return_value="/usr/bin/yt-dlp"), \
+             patch("core.youtube_player.subprocess.run", return_value=fake_proc), \
+             patch("core.youtube_player._probe_stream_accessible", side_effect=[(False, 403), (True, 206)]), \
+             patch("core.youtube_player.install_yt_dlp_binary", return_value={"ok": True, "binary": "/tmp/fresh-yt-dlp"}) as m_upd:
+            res_healed = resolve_youtube_stream(url, fetch_subtitle=False)
+        self.assertTrue(res_healed["ok"])
+        m_upd.assert_called_once()
+
+    def test_local_stream_proxy_forwards_headers_and_range(self):
+        import urllib.request
+
+        seen_headers = {}
+
+        def _fake_upstream(u, headers=None, **kwargs):
+            seen_headers.update(headers or {})
+            m = MagicMock()
+            m.status_code = 206
+            m.headers = {
+                "Content-Type": "video/mp4",
+                "Accept-Ranges": "bytes",
+                "Content-Range": "bytes 0-11/12",
+                "Content-Length": "12",
+            }
+            m.iter_content = lambda chunk_size=65536: iter([b"FAKE_MP4_OK!"])
+            return m
+
+        local_url = register_local_stream_proxy(
+            "https://example.org/demo.mp4",
+            headers={"User-Agent": "CustomYTAgent/1.0", "X-Test": "42"},
+            ext="mp4",
+        )
+        self.assertTrue(local_url.startswith("http://127.0.0.1:"))
+        req = urllib.request.Request(local_url, headers={"Range": "bytes=0-11"})
+        with patch("core.youtube_player.requests.get", side_effect=_fake_upstream):
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                status = resp.status
+                body = resp.read()
+        self.assertEqual(status, 206)
+        self.assertEqual(body, b"FAKE_MP4_OK!")
+        self.assertEqual(seen_headers.get("User-Agent"), "CustomYTAgent/1.0")
+        self.assertEqual(seen_headers.get("Range"), "bytes=0-11")
 
     def test_deep_research_includes_youtube_videos_and_tool_registered(self):
         self.assertIn("play_youtube_video", LIBRARY_WEB_TOOL_NAMES)
@@ -204,6 +251,25 @@ class TestYouTubeInlineUI(unittest.TestCase):
         card.summarize_btn.click()
         self.assertEqual(len(got_sum), 1)
         card.stop_media()
+
+    def test_sidebar_fixed_width_and_tool_activity_no_jitter(self):
+        from ui.sidebar import Sidebar
+        from ui.widgets.chat.tool_activity_card import InlineToolActivityCard
+
+        sb = Sidebar(llm_engine=None)
+        self.assertEqual(sb.minimumWidth(), sb.maximumWidth())
+        sb.set_compact(True, emit_signal=False)
+        self.assertEqual(sb.minimumWidth(), 64)
+        self.assertEqual(sb.maximumWidth(), 64)
+        sb.set_compact(False, emit_signal=False)
+        self.assertEqual(sb.minimumWidth(), sb.maximumWidth())
+
+        act = InlineToolActivityCard([("tc1", "web_deep_research", {"topic": "very long query " * 10}, True)])
+        w_before = act.elapsed_lbl.width()
+        act._tick_running()
+        self.assertEqual(act.elapsed_lbl.minimumWidth(), act.elapsed_lbl.maximumWidth())
+        self.assertEqual(act.elapsed_lbl.width(), w_before)
+        act.mark_done([{"name": "web_deep_research", "content": '{"ok": true, "count": 4}'}])
 
 
 if __name__ == "__main__":

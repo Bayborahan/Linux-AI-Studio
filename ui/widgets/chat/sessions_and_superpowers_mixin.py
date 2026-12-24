@@ -448,16 +448,41 @@ class ChatSessionsAndSuperpowersMixin:
         btn.move(x, y)
 
     def _on_scroll_value_changed(self, value: int):
+        if getattr(self, "_programmatic_scroll", False):
+            return
         sb = self.scroll_area.verticalScrollBar()
         max_v = sb.maximum()
-        scrolled_up = (max_v > 24) and (value < max_v - 40)
+        scrolled_up = (max_v > 24) and (value < max_v - 48)
         self._user_scrolled_up = scrolled_up
         btn = getattr(self, "jump_bottom_btn", None)
-        if btn is not None:
+        if btn is not None and btn.isVisible() != scrolled_up:
             btn.setVisible(scrolled_up)
             if scrolled_up:
                 self._position_jump_bottom_btn()
                 btn.raise_()
+
+    def _on_scroll_range_changed(self, _min_v: int, max_v: int):
+        if getattr(self, "_user_scrolled_up", False):
+            return
+        sb = self.scroll_area.verticalScrollBar()
+        if max_v > 0 and sb.value() != max_v:
+            self._programmatic_scroll = True
+            try:
+                sb.setValue(max_v)
+            finally:
+                self._programmatic_scroll = False
+
+    def _apply_scroll_to_bottom(self):
+        if getattr(self, "_user_scrolled_up", False):
+            return
+        sb = self.scroll_area.verticalScrollBar()
+        max_v = sb.maximum()
+        if sb.value() != max_v:
+            self._programmatic_scroll = True
+            try:
+                sb.setValue(max_v)
+            finally:
+                self._programmatic_scroll = False
 
     def _jump_to_bottom(self):
         self._user_scrolled_up = False
@@ -467,10 +492,14 @@ class ChatSessionsAndSuperpowersMixin:
         self._scroll_to_bottom(force=True)
 
     def _scroll_to_bottom(self, force: bool = False):
-        if getattr(self, "_user_scrolled_up", False) and not force:
+        if force:
+            self._user_scrolled_up = False
+        elif getattr(self, "_user_scrolled_up", False):
             return
-        sb = self.scroll_area.verticalScrollBar()
-        sb.setValue(sb.maximum())
+        self._apply_scroll_to_bottom()
+        tmr = getattr(self, "_scroll_timer", None)
+        if tmr is not None and not tmr.isActive():
+            tmr.start()
 
     def _load_sessions(self) -> dict:
         db_path = _get_chats_db_path()

@@ -160,6 +160,8 @@ class ChatView(
         super().__init__(parent)
         self.setObjectName("ChatView")
         self.setAcceptDrops(True)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         self.config = ConfigManager()
         self.llm_engine = llm_engine
         self.gateway = gateway
@@ -200,6 +202,11 @@ class ChatView(
         self._sessions = self._load_sessions()
         self._current_session_id = None
         self._user_scrolled_up = False
+        self._programmatic_scroll = False
+        self._scroll_timer = QTimer(self)
+        self._scroll_timer.setSingleShot(True)
+        self._scroll_timer.setInterval(28)
+        self._scroll_timer.timeout.connect(self._apply_scroll_to_bottom)
         self._pending_tool_activity_card = None
 
         i18n.language_changed.connect(self.retranslate_ui)
@@ -430,6 +437,7 @@ class ChatView(
 
         self.loop_badge = QLabel("")
         self.loop_badge.setProperty("class", "badge-live")
+        self.loop_badge.setMaximumWidth(230)
         self.loop_badge.setVisible(False)
 
         self.ctx_bar = QProgressBar()
@@ -496,6 +504,8 @@ class ChatView(
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        self.scroll_area.setMinimumWidth(0)
         self.messages_widget = QWidget()
         self.messages_widget.setObjectName("ChatContainer")
         self.messages_widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -519,6 +529,7 @@ class ChatView(
         self.scroll_area.setWidget(self.messages_widget)
         self.scroll_area.viewport().installEventFilter(self)
         self.scroll_area.verticalScrollBar().valueChanged.connect(self._on_scroll_value_changed)
+        self.scroll_area.verticalScrollBar().rangeChanged.connect(self._on_scroll_range_changed)
 
         # Akıllı kaydırma için yüzen "En Alta İn" butonu
         self.jump_bottom_btn = QPushButton(i18n.tr("chat.jump_bottom", "En Alta İn"), self.scroll_area.viewport())

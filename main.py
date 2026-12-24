@@ -13,7 +13,7 @@ try:
 except Exception:
     faulthandler.enable()
 
-from PyQt6.QtWidgets import QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QStackedWidget
+from PyQt6.QtWidgets import QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QStackedWidget, QSizePolicy
 from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
 from PyQt6.QtCore import Qt, QTimer, pyqtSlot
 
@@ -223,11 +223,15 @@ class LinuxAIStudio(QMainWindow):
         main_layout.addWidget(self.sidebar)
 
         right_container = QWidget()
+        right_container.setMinimumWidth(0)
+        right_container.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         right_layout = QVBoxLayout(right_container)
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(0)
 
         self.stacked_widget = QStackedWidget()
+        self.stacked_widget.setMinimumWidth(0)
+        self.stacked_widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         right_layout.addWidget(self.stacked_widget, 1)
 
         self.mini_player_bar = PersistentMiniPlayerBar(self)
