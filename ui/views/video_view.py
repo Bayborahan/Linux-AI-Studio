@@ -919,8 +919,8 @@ class VideoStudioView(QWidget):
         if not self.llm_engine or not self.llm_engine.is_running():
             QMessageBox.information(self, "Yerel LLM Gerekli", "AI Yaz için önce Modeller sekmesinden bir Dil Modeli (LLM) yükleyin.")
             return
-        port = self.gateway.port if self.gateway else self.llm_engine.internal_port
-        key = self.gateway.api_key if self.gateway else ""
+        from core.api_gateway import resolve_llm_endpoint
+        port, key = resolve_llm_endpoint(self.gateway, self.llm_engine)
         cfg = self.model_drawer.collect_config()
         self.ai_prompt_btn.setEnabled(False)
         self.status_lbl.setText("✨ Yerel LLM sinematik video istemi yazıyor...")
@@ -1067,8 +1067,8 @@ class VideoStudioView(QWidget):
         from ui.widgets.studio_pro_dialogs import DirectorStudioDialog
         gw, key, mname = "", "", ""
         if self.llm_engine and self.llm_engine.is_running():
-            port = self.gateway.port if self.gateway else self.llm_engine.internal_port
-            key = self.gateway.api_key if self.gateway else ""
+            from core.api_gateway import resolve_llm_endpoint
+            port, key = resolve_llm_endpoint(self.gateway, self.llm_engine)
             gw = f"http://127.0.0.1:{port}"
             mname = self.llm_engine.current_model_name or "local-model"
         dlg = DirectorStudioDialog(gateway_url=gw, api_key=key, model_name=mname, parent=self)

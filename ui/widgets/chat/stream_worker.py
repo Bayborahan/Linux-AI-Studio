@@ -320,11 +320,28 @@ class ChatStreamWorker(QThread):
             sess.trust_env = False
             req_payload = self.payload
 
-            with sess.post(self.url, headers=self.headers, json=req_payload, stream=True, timeout=600) as resp:
+            def _post_stream(target_url: str, target_headers: dict, body: dict):
+                return sess.post(target_url, headers=target_headers, json=body, stream=True, timeout=600)
+
+            active_url = self.url
+            active_headers = dict(self.headers or {})
+            try:
+                resp_ctx = _post_stream(active_url, active_headers, req_payload)
+            except requests.exceptions.ConnectionError:
+                int_port = int(getattr(self.llm_engine, "internal_port", 0) or 0)
+                direct_url = f"http://127.0.0.1:{int_port}/v1/chat/completions" if int_port else ""
+                if direct_url and direct_url != active_url and getattr(self.llm_engine, "is_running", lambda: False)():
+                    active_url = direct_url
+                    active_headers = {}
+                    resp_ctx = _post_stream(active_url, active_headers, req_payload)
+                else:
+                    raise
+
+            with resp_ctx as resp:
                 self._resp = resp
                 if resp.status_code in (400, 422, 500) and "tools" in req_payload:
                     fb_payload = self._strip_tools_fallback(req_payload)
-                    with sess.post(self.url, headers=self.headers, json=fb_payload, stream=True, timeout=600) as resp2:
+                    with _post_stream(active_url, active_headers, fb_payload) as resp2:
                         self._resp = resp2
                         if resp2.status_code != 200:
                             self.finished_stream.emit("", "", [], {}, f"Sunucu HTTP {resp2.status_code}: {resp2.text[:300]}")

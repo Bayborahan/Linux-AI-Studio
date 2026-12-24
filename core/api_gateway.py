@@ -80,6 +80,9 @@ class APIGatewayServer(QObject):
     def bind_host(self) -> str:
         return "0.0.0.0" if self.expose_lan else "127.0.0.1"
 
+    def is_running(self) -> bool:
+        return self._httpd is not None
+
     def start(self):
         with self._lock:
             self._stop_locked()
@@ -414,7 +417,12 @@ class APIGatewayServer(QObject):
                             gateway.llm_engine.state_changed.emit("loaded")
 
             try:
-                self._httpd = _ReusableThreadingHTTPServer((host, self.port), GatewayHandler)
+                try:
+                    self._httpd = _ReusableThreadingHTTPServer((host, self.port), GatewayHandler)
+                except OSError:
+                    # Hızlı yeniden başlatmada port kısa süre meşgul kalabilir -> 1 kez bekle ve yeniden dene
+                    time.sleep(0.3)
+                    self._httpd = _ReusableThreadingHTTPServer((host, self.port), GatewayHandler)
                 bound_port = self._httpd.server_port
                 if self.port == 0:
                     self.port = bound_port
@@ -452,3 +460,17 @@ class APIGatewayServer(QObject):
         if api_key is not None:
             self.api_key = api_key.strip()
         self.start()
+
+
+def resolve_llm_endpoint(gateway, llm_engine) -> tuple:
+    """
+    Aktif LLM isteği için ulaşılabilir (port, api_key) çiftini döndürür.
+    API Ağ Geçidi (varsayılan 8080) durdurulmuşsa veya port çakışması nedeniyle başlayamamışsa
+    doğrudan yerel llama-server iç portuna (18080) güvenle düşer.
+    """
+    if gateway is not None:
+        running = gateway.is_running() if hasattr(gateway, "is_running") else bool(getattr(gateway, "_httpd", None))
+        if running:
+            return int(gateway.port), str(getattr(gateway, "api_key", "") or "")
+    internal_port = int(getattr(llm_engine, "internal_port", 18080) or 18080)
+    return internal_port, ""

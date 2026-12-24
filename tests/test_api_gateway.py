@@ -3,6 +3,7 @@ import requests
 from core.api_gateway import (
     APIGatewayServer,
     is_allowed_cors_origin,
+    resolve_llm_endpoint,
     verify_bearer_token,
 )
 
@@ -42,6 +43,21 @@ class TestAPIGatewayHelpers(unittest.TestCase):
         self.assertEqual(is_allowed_cors_origin("http://127.0.0.1:8080", expose_lan=False), "http://127.0.0.1:8080")
         self.assertEqual(is_allowed_cors_origin("null", expose_lan=False), "null")
         self.assertEqual(is_allowed_cors_origin("https://any.example", expose_lan=True), "*")
+
+    def test_resolve_llm_endpoint_falls_back_when_gateway_stopped(self):
+        eng = _DummyLLMEngine(running=True)
+        gw = APIGatewayServer(llm_engine=eng, port=0, api_key="k1")
+        # Gateway henüz başlatılmadıysa doğrudan iç porta (18080) düşmeli
+        self.assertFalse(gw.is_running())
+        self.assertEqual(resolve_llm_endpoint(gw, eng), (18080, ""))
+        gw.start()
+        try:
+            self.assertTrue(gw.is_running())
+            self.assertEqual(resolve_llm_endpoint(gw, eng), (gw.port, "k1"))
+        finally:
+            gw.stop()
+        self.assertFalse(gw.is_running())
+        self.assertEqual(resolve_llm_endpoint(gw, eng), (18080, ""))
 
 
 class TestAPIGatewayServerHTTP(unittest.TestCase):

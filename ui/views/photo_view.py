@@ -1205,8 +1205,8 @@ class PhotoStudioView(QWidget, PhotoControlsMixin, PhotoCanvasGalleryMixin):
 
     def _llm_gateway_info(self) -> tuple:
         if self.llm_engine and self.llm_engine.is_running():
-            port = self.gateway.port if self.gateway else self.llm_engine.internal_port
-            key = self.gateway.api_key if self.gateway else ""
+            from core.api_gateway import resolve_llm_endpoint
+            port, key = resolve_llm_endpoint(self.gateway, self.llm_engine)
             return f"http://127.0.0.1:{port}", key, (self.llm_engine.current_model_name or "local-model")
         return "", "", ""
 

@@ -123,8 +123,8 @@ class MusicComposerMixin:
                 "AI Stil / Söz yazıcısını kullanmak için önce Modeller sekmesinden bir Dil Modeli (LLM) yükleyin."
             )
             return
-        port = self.gateway.port if self.gateway else self.llm_engine.internal_port
-        key = self.gateway.api_key if self.gateway else ""
+        from core.api_gateway import resolve_llm_endpoint
+        port, key = resolve_llm_endpoint(self.gateway, self.llm_engine)
         seed_txt = self.prompt_text.toPlainText().strip()
         self.ai_prompt_btn.setEnabled(False)
         self.ai_lyrics_btn.setEnabled(False)

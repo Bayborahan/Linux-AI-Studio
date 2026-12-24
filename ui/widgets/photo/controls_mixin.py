@@ -525,8 +525,8 @@ class PhotoControlsMixin:
         if not self.llm_engine or not self.llm_engine.is_running():
             QMessageBox.information(self, "Yerel LLM Gerekli", "AI Yaz özelliğini kullanmak için önce Modeller sekmesinden bir Dil Modeli (LLM) yükleyin.")
             return
-        port = self.gateway.port if self.gateway else self.llm_engine.internal_port
-        key = self.gateway.api_key if self.gateway else ""
+        from core.api_gateway import resolve_llm_endpoint
+        port, key = resolve_llm_endpoint(self.gateway, self.llm_engine)
         cfg = self.model_drawer.collect_config()
         self.ai_prompt_btn.setEnabled(False)
         self.status_lbl.setText("✨ Yerel LLM görsel istemi yazıyor...")
@@ -552,8 +552,8 @@ class PhotoControlsMixin:
         self.status_lbl.setText(i18n.pick("✨ İstem zenginleştiriliyor ve İngilizceye çevriliyor...", "✨ Enhancing prompt..."))
         cfg = self.model_drawer.collect_config() if hasattr(self, "model_drawer") else {}
         fam = str(cfg.get("preset_key") or cfg.get("family_label") or "flux")
-        gw_port = self.gateway.port if getattr(self, "gateway", None) else None
-        gw_key = self.gateway.api_key if getattr(self, "gateway", None) else None
+        from core.api_gateway import resolve_llm_endpoint
+        gw_port, gw_key = resolve_llm_endpoint(getattr(self, "gateway", None), getattr(self, "llm_engine", None))
         self._enh_thread = PromptEnhanceThread(raw, model_family=fam, port=gw_port, api_key=gw_key, parent=self)
         self._enh_thread.finished_prompt.connect(lambda ok, res: self._on_prompt_enhanced(field_widget, ok, res))
         self._enh_thread.start()

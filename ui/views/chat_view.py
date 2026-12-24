@@ -1244,8 +1244,8 @@ class ChatView(
             render_rich=False
         )
 
-        gw_port = self.gateway.port if self.gateway else self.llm_engine.internal_port
-        gw_key = self.gateway.api_key if self.gateway else ""
+        from core.api_gateway import resolve_llm_endpoint
+        gw_port, gw_key = resolve_llm_endpoint(self.gateway, self.llm_engine)
         url = f"http://127.0.0.1:{gw_port}/v1/chat/completions"
         headers = {"Authorization": f"Bearer {gw_key}"} if gw_key else {}
 
