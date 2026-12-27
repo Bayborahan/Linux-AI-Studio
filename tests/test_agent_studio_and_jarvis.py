@@ -316,6 +316,86 @@ class TestAgentStudioAndJarvis(unittest.TestCase):
         self.assertFalse(ok_ssrf)
         self.assertTrue("⛔" in txt_ssrf or "engellendi" in txt_ssrf.lower() or "private" in txt_ssrf.lower() or "local" in txt_ssrf.lower())
 
+    def test_wayback_lookup_and_internet_archive_search_and_node(self):
+        from core.internet_archive import internet_archive_search, wayback_lookup
+        from core.web_tools import LIBRARY_WEB_TOOL_NAMES, parse_fallback_lib_web_requests
+
+        # 1) Tool registration & fallback parser
+        self.assertIn("wayback_lookup", LIBRARY_WEB_TOOL_NAMES)
+        self.assertIn("internet_archive_search", LIBRARY_WEB_TOOL_NAMES)
+        parsed = parse_fallback_lib_web_requests(
+            '<tool_call>wayback_lookup{"url": "https://oldsite.example", "year_from": "2010", "year_to": "2014"}</tool_call>'
+        )
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["tool_name"], "wayback_lookup")
+
+        # 2) Wayback Machine CDX + snapshot read + SSRF guard
+        ok_priv = wayback_lookup("http://127.0.0.1/admin")
+        self.assertFalse(ok_priv["ok"])
+
+        fake_cdx = MagicMock(status_code=200)
+        fake_cdx.json.return_value = [
+            ["timestamp", "original", "statuscode", "mimetype"],
+            ["20120514123000", "https://oldsite.example/post", "200", "text/html"],
+            ["20140822180000", "https://oldsite.example/post", "200", "text/html"],
+        ]
+        fake_snap_html = MagicMock(
+            status_code=200,
+            text="<html><head><title>Old Archive Post</title></head><body><article><p>This defunct 2014 page was rescued from Wayback Machine.</p></article></body></html>",
+        )
+        with patch("core.internet_archive.requests.get", side_effect=[fake_cdx, fake_snap_html]), \
+             patch("core.web_tools._is_safe_public_url", return_value=(True, "")):
+            wb = wayback_lookup("https://oldsite.example/post", year_from="2010", year_to="2015", read_snapshot=True)
+            self.assertTrue(wb["ok"], wb.get("error"))
+            self.assertEqual(wb["snapshot_count"], 2)
+            self.assertEqual(wb["selected_snapshot"]["date"], "2014-08-22 18:00")
+            self.assertIn("rescued from Wayback Machine", wb["content"])
+
+        # 3) Internet Archive collection search + direct files + official torrent URL
+        fake_ia = MagicMock(status_code=200)
+        fake_ia.json.return_value = {
+            "response": {
+                "numFound": 42,
+                "docs": [
+                    {
+                        "identifier": "linux_history_1999",
+                        "title": "Linux Kernel History 1999",
+                        "creator": "Open Archive",
+                        "date": "1999-03-01T00:00:00Z",
+                        "mediatype": "texts",
+                        "description": "Classic open-source book about Linux.",
+                        "downloads": 12500,
+                    }
+                ],
+            }
+        }
+        fake_files = MagicMock(status_code=200)
+        fake_files.json.return_value = {
+            "result": [
+                {"name": "linux_history.pdf", "size": "2048000"},
+                {"name": "linux_history_1999_archive.torrent", "size": "18200"},
+            ]
+        }
+        with patch("core.internet_archive.requests.get", side_effect=[fake_ia, fake_files]):
+            ia = internet_archive_search("Linux Kernel", mediatype="texts", year_from="1995", year_to="2005", include_files=True)
+            self.assertTrue(ia["ok"], ia.get("error"))
+            self.assertEqual(ia["total_found"], 42)
+            self.assertEqual(ia["results"][0]["details_url"], "https://archive.org/details/linux_history_1999")
+            self.assertTrue(ia["results"][0]["torrent_url"].endswith("linux_history_1999_archive.torrent"))
+            self.assertEqual(len(ia["results"][0]["files"]), 2)
+
+        # 4) Ajan Studio `internet_archive` node execution
+        self.assertIn("internet_archive", NODE_CATALOG)
+        with patch("core.internet_archive.requests.get", return_value=fake_ia):
+            ok_nd, out_nd = execute_single_node(
+                {"id": "n_ia", "type": "internet_archive", "config": {"mode": "archive_search", "query_or_url": "Linux Kernel", "year_from": "1995", "year_to": "2005", "limit": 5}},
+                upstream_text="",
+                all_outputs={},
+            )
+            self.assertTrue(ok_nd, out_nd)
+            self.assertIn("Linux Kernel History 1999", out_nd)
+            self.assertIn("_archive.torrent", out_nd)
+
 
 if __name__ == "__main__":
     unittest.main()

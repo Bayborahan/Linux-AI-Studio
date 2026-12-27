@@ -401,6 +401,56 @@ LIBRARY_AND_WEB_AGENT_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "wayback_lookup",
+            "description": (
+                "Wayback Machine Time Machine (web.archive.org): search historical archived snapshots of a defunct, "
+                "deleted, or older webpage by URL and optional year/date range (e.g., year_from='2010', year_to='2015', "
+                "or target_date='2012-06-01'), and read the clean archived article text from that date."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Website or page URL to look up in Wayback Machine."},
+                    "year_from": {"type": "string", "description": "Optional start year or YYYYMMDD (e.g. '2010')."},
+                    "year_to": {"type": "string", "description": "Optional end year or YYYYMMDD (e.g. '2015')."},
+                    "target_date": {"type": "string", "description": "Optional exact/target date to find the closest snapshot (e.g. '2012-05-15' or '2008')."},
+                    "read_snapshot": {"type": "boolean", "description": "If true (default), fetch and extract clean text of the selected historical snapshot."},
+                    "max_snapshots": {"type": "integer", "description": "Max historical snapshots to list (default 8, max 20)."},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "internet_archive_search",
+            "description": (
+                "Search Internet Archive (archive.org) open collections for public-domain books/magazines ('texts'), "
+                "historic/open software & Linux ISOs ('software'), audio ('audio'), classic/open movies ('movies'), "
+                "images ('image'), or open datasets ('data'), with optional year range, official .torrent links, and direct file URLs."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query for Internet Archive collections."},
+                    "mediatype": {
+                        "type": "string",
+                        "enum": ["all", "texts", "software", "audio", "movies", "image", "data", "web"],
+                        "description": "Filter by Archive.org media type (default 'all').",
+                    },
+                    "year_from": {"type": "string", "description": "Optional start year (e.g. '1990')."},
+                    "year_to": {"type": "string", "description": "Optional end year (e.g. '2010')."},
+                    "include_files": {"type": "boolean", "description": "If true, also fetch direct downloadable file lists (PDF/EPUB/ISO/MP3/.torrent) for top results."},
+                    "limit": {"type": "integer", "description": "Max results (default 8, max 15)."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "save_user_memory",
             "description": (
                 "Save an important long-term fact or preference about the user (e.g., OS/distro, favorite languages, "
@@ -1286,6 +1336,9 @@ def get_weather_and_rates(kind: str, query: str, timeout: int = 10) -> dict:
         return {"ok": False, "error": f"Desteklenmeyen kind: {k}"}
     except Exception as e:
         return {"ok": False, "kind": k, "query": q, "error": str(e)}
+
+
+from core.internet_archive import internet_archive_search, wayback_lookup  # noqa: E402,F401
 
 
 def parse_fallback_lib_web_requests(text: str) -> list:

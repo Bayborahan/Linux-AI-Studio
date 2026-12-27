@@ -31,6 +31,8 @@ from core.web_tools import (
     fetch_webpage,
     fetch_youtube_transcript,
     get_weather_and_rates,
+    internet_archive_search,
+    wayback_lookup,
     web_deep_research,
     web_download_file,
     web_search,
@@ -532,6 +534,26 @@ class ChatToolsAndMediaMixin:
                             str(args.get("topic_or_url") or "yapay zeka"),
                             lang=str(args.get("lang") or i18n.current_lang or "tr"),
                             limit=int(args.get("limit") or 10),
+                        )
+
+                    elif fn_name == "wayback_lookup":
+                        res = wayback_lookup(
+                            url=str(args.get("url") or ""),
+                            year_from=str(args.get("year_from") or ""),
+                            year_to=str(args.get("year_to") or ""),
+                            target_date=str(args.get("target_date") or ""),
+                            read_snapshot=bool(args.get("read_snapshot", True)),
+                            max_snapshots=int(args.get("max_snapshots") or 8),
+                        )
+
+                    elif fn_name == "internet_archive_search":
+                        res = internet_archive_search(
+                            query=str(args.get("query") or ""),
+                            mediatype=str(args.get("mediatype") or "all"),
+                            year_from=str(args.get("year_from") or ""),
+                            year_to=str(args.get("year_to") or ""),
+                            include_files=bool(args.get("include_files", False)),
+                            limit=int(args.get("limit") or 8),
                         )
 
                     elif fn_name == "fetch_youtube_transcript":

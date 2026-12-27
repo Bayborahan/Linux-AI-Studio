@@ -139,6 +139,16 @@ NODE_CATALOG: Dict[str, dict] = {
         "has_out": True,
         "defaults": {"urls": "", "query": "", "limit": 6},
     },
+    "internet_archive": {
+        "category": "tool",
+        "title_tr": "Internet Archive & Wayback",
+        "title_en": "Internet Archive & Wayback",
+        "desc_tr": "Wayback Machine ile kapanmış/eski sayfaların tarihli kopyalarını okur veya archive.org açık koleksiyonlarında arama yapar.",
+        "desc_en": "Reads historical Wayback Machine snapshots by date or searches Internet Archive open collections.",
+        "has_in": True,
+        "has_out": True,
+        "defaults": {"mode": "archive_search", "query_or_url": "", "year_from": "", "year_to": "", "limit": 6},
+    },
     "system_doctor": {
         "category": "tool",
         "title_tr": "Sistem Doktoru",
@@ -691,6 +701,42 @@ def execute_single_node(
             lang=i18n.current_lang or "en",
             legacy_source=legacy_src,
         )
+
+    if ntype == "internet_archive":
+        from core.internet_archive import internet_archive_search, wayback_lookup
+        mode = str(cfg.get("mode") or "archive_search").strip().lower()
+        q_or_u = _render_template(str(cfg.get("query_or_url") or "{{input}}"), upstream_text, all_outputs).strip()
+        yf = str(cfg.get("year_from") or "").strip()
+        yt = str(cfg.get("year_to") or "").strip()
+        lim = max(1, min(15, int(cfg.get("limit") or 6)))
+        if mode == "wayback_url" or q_or_u.startswith(("http://", "https://")):
+            res = wayback_lookup(url=q_or_u, year_from=yf, year_to=yt, read_snapshot=True, max_snapshots=lim)
+            if not res.get("ok"):
+                return False, str(res.get("error") or "Wayback kaydı bulunamadı.")
+            sel = res.get("selected_snapshot") or {}
+            lines = [
+                f"## 🕰️ Wayback Machine — {res.get('url', q_or_u)}",
+                f"- **Seçili Kopya:** {sel.get('date', '')} ({sel.get('archive_url', '')})",
+                f"- **Bulunan Kopyalar ({res.get('snapshot_count', 0)}):**",
+            ]
+            for sn in (res.get("snapshots") or [])[:lim]:
+                lines.append(f"  - {sn.get('date', '')} → {sn.get('archive_url', '')}")
+            if res.get("content"):
+                lines.append(f"\n### {res.get('title') or 'Arşiv İçeriği'}\n{res['content'][:3200]}")
+            return True, "\n".join(lines)
+        res = internet_archive_search(query=q_or_u, year_from=yf, year_to=yt, limit=lim)
+        if not res.get("ok"):
+            return False, str(res.get("error") or "Internet Archive araması başarısız.")
+        items = res.get("results") or []
+        if not items:
+            return True, i18n.pick("Internet Archive'de eşleşen kayıt bulunamadı.", "No matching items found on Internet Archive.")
+        lines = [f"## 🏛️ Internet Archive — '{q_or_u}' ({res.get('total_found', len(items))} kayıt)"]
+        for it in items[:lim]:
+            lines.append(
+                f"- **{it.get('title', '')}** [{it.get('mediatype', '')} • {it.get('date', '')}] "
+                f"({it.get('details_url', '')}) — Torrent: {it.get('torrent_url', '')}"
+            )
+        return True, "\n".join(lines)
 
     if ntype == "file_inspector":
         folder = os.path.expanduser(_render_template(str(cfg.get("folder_path") or "~/Downloads"), upstream_text, all_outputs))

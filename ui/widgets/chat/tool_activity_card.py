@@ -42,6 +42,8 @@ def _tool_meta(fn_name: str, args: dict) -> tuple[str, str]:
         "fetch_webpage": ("🔗", i18n.pick("Web sayfası okunuyor", "Reading webpage")),
         "web_deep_research": ("🔬", i18n.pick("Derin web araştırması", "Deep web research")),
         "fetch_rss_news": ("📰", i18n.pick("Güncel haberler çekiliyor", "Fetching RSS news")),
+        "wayback_lookup": ("🕰️", i18n.pick("Wayback Machine arşivi taranıyor", "Looking up Wayback Machine archive")),
+        "internet_archive_search": ("🏛️", i18n.pick("Internet Archive'de aranıyor", "Searching Internet Archive")),
         "fetch_youtube_transcript": ("📺", i18n.pick("YouTube altyazısı alınıyor", "Fetching YouTube transcript")),
         "play_youtube_video": ("▶", i18n.pick("YouTube videosu hazırlanıyor", "Opening YouTube video")),
         "web_download_file": ("⬇", i18n.pick("Dosya indiriliyor", "Downloading file")),

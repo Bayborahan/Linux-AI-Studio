@@ -107,7 +107,7 @@ WORKSPACE_CAP_HINT = (
     "şarkı çalma / AI DJ listesi, altyazılı film/dizi açma, altyazı çevirme, e-kitap/ofis belgesi özetleme, font önizleme ve çift dosya raporlamasını doğrudan yapabilirsin. "
     "(6) Gelişmiş Çok-Motorlu Canlı İnternet hakimiyetin var: `web_search` (Google + Brave + DuckDuckGo + SearXNG + Wikipedia paralel konsensüs araması + üst sayfaların otomatik metin özeti ve indirme bağlantıları; `category` ile 'subtitles' [turkcealtyazi/OpenSubtitles/SubDL/Subsource], 'forums' [Reddit/HN/StackOverflow/Linux/TR forum], 'images' [Openverse/Wikimedia], 'videos' [YouTube/SearXNG], 'books' [Open Library/Gutenberg/Archive.org/arXiv] ve 'torrents' [Archive.org/AcademicTorrents/FOSS/SearXNG files] aramaları), "
     "`fetch_webpage` (temiz makale metni VE sayfadaki tıklanabilir/indirilebilir `links` listesi — Google News linklerini okurken `title_hint` ve `source_domain` vererek gerçek yayıncıyı otomatik çöz), `web_deep_research` (çoklu kaynak paralel derin araştırma), "
-    "`fetch_rss_news` (Webtekno/Technopat/ShiftDelete/BBC/Phoronix/ArsTechnica/HackerNews/arXiv/Google News/RSS), `fetch_youtube_transcript` (YouTube zaman damgalı döküm), `play_youtube_video` (YouTube videosunu sohbet içinde reklamsız ve canlı altyazılı oynatma), `get_weather_and_rates` (hava, döviz, kripto, GitHub) ve `web_download_file` (güvenli dosya/altyazı indirme; `target_video_path` veya `save_dir` ile doğrudan film klasörüne indirip .zip içindeki .srt dosyalarını otomatik çıkarabilir). "
+    "`fetch_rss_news` (Webtekno/Technopat/ShiftDelete/BBC/Phoronix/ArsTechnica/HackerNews/arXiv/Google News/RSS), `wayback_lookup` (Wayback Machine Zaman Makinesi — kapanmış/eski web sayfalarının belirli tarih/yıl aralığındaki arşiv kopyalarını bulma ve okuma), `internet_archive_search` (Internet Archive açık kitap, dergi, yazılım, ISO, medya ve resmi açık .torrent koleksiyonlarında arama), `fetch_youtube_transcript` (YouTube zaman damgalı döküm), `play_youtube_video` (YouTube videosunu sohbet içinde reklamsız ve canlı altyazılı oynatma), `get_weather_and_rates` (hava, döviz, kripto, GitHub) ve `web_download_file` (güvenli dosya/altyazı indirme; `target_video_path` veya `save_dir` ile doğrudan film klasörüne indirip .zip içindeki .srt dosyalarını otomatik çıkarabilir). "
     "(7) Süper güç araçların: `save_user_memory` / `recall_user_memory` (sohbetler arası kalıcı yerel kullanıcı hafızası), "
     "`run_python_data_lab` (izole Python/matplotlib ile gerçek hesaplama + sohbet içi grafik çizimi), "
     "`run_system_doctor` (sıcaklık, RAM, disk, süreç, journalctl tek tıkla Linux sistem teşhisi), "
@@ -1324,7 +1324,8 @@ class ChatView(
             "kripto", "kur", "fiyat", "borsa", "github", "indir", "güncel", "bugün", "son dakika",
             "weather", "news", "search", "price", "download", "url", "link", "rss",
             "forum", "reddit", "stackoverflow", "searx", "duckduckgo", "google", "brave", "magnet", "torrent",
-            "kitap", "book", "makale", "arxiv", "gutenberg", "archive", "kaynak", "detay", "içerik",
+            "kitap", "book", "makale", "arxiv", "gutenberg", "archive", "archive.org", "wayback", "zaman makinesi",
+            "kapanmış", "eski site", "snapshot", "arşiv", "tarihli", "kaynak", "detay", "içerik",
             "teknoloji", "webtekno", "technopat", "bbc", "phoronix", "altyazı", "subtitle", "srt", "çevir",
             "video", "izle", "watch",
         )
@@ -1343,7 +1344,7 @@ class ChatView(
         )
 
         lib_names = {"search_library", "read_library_item", "play_library_media", "prepare_subtitle", "library_insights"}
-        web_names = {"web_search", "fetch_webpage", "web_deep_research", "fetch_rss_news", "fetch_youtube_transcript", "play_youtube_video", "web_download_file", "get_weather_and_rates"}
+        web_names = {"web_search", "fetch_webpage", "web_deep_research", "fetch_rss_news", "wayback_lookup", "internet_archive_search", "fetch_youtube_transcript", "play_youtube_video", "web_download_file", "get_weather_and_rates"}
         super_names = {"save_user_memory", "recall_user_memory", "run_python_data_lab", "run_system_doctor", "transcribe_media", "open_live_artifact"}
         file_names = set(FILE_ALL_TOOL_NAMES)
 

@@ -489,6 +489,10 @@ class AgentStudioView(QWidget):
                 "urls": i18n.pick("Takip Edilecek Site / RSS URL'leri (her satıra bir URL):", "Tracked Site / RSS URLs (one URL per line):"),
                 "query": i18n.pick("Web Arama Sorgusu (opsiyonel):", "Web Search Query (optional):"),
                 "limit": i18n.pick("Maksimum Öğe Sayısı:", "Max Items:"),
+                "mode": i18n.pick("Arşiv Modu:", "Archive Mode:"),
+                "query_or_url": i18n.pick("Arama Sorgusu veya Eski Site URL'si:", "Search Query or Historical Site URL:"),
+                "year_from": i18n.pick("Başlangıç Yılı (örn. 2008):", "Start Year (e.g. 2008):"),
+                "year_to": i18n.pick("Bitiş Yılı (örn. 2016):", "End Year (e.g. 2016):"),
             }
             lbl = QLabel(nice_labels.get(k, k.replace("_", " ").title() + ":"))
             lbl.setProperty("role", "model-meta")
@@ -520,6 +524,15 @@ class AgentStudioView(QWidget):
                 u_wrap = QWidget()
                 u_wrap.setLayout(u_bar)
                 self.insp_form.addWidget(u_wrap)
+            elif k == "mode" and node_it.node_type == "internet_archive":
+                cb = QComboBox()
+                cb.addItem(i18n.pick("Internet Archive Koleksiyon Ara", "Search Internet Archive Collections"), "archive_search")
+                cb.addItem(i18n.pick("Wayback Machine (Eski Site URL)", "Wayback Machine (Historical URL)"), "wayback_url")
+                if (i_m := cb.findData(str(val))) >= 0:
+                    cb.setCurrentIndex(i_m)
+                cb.currentIndexChanged.connect(self._commit_inspector_to_node)
+                self.insp_form.addWidget(cb)
+                self._inspector_fields[k] = cb
             elif k in ("prompt", "system_prompt", "initial_input", "idea"):
                 ed = QTextEdit(str(val or ""))
                 ed.setFixedHeight(68 if k == "prompt" else 48)
