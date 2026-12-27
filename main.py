@@ -798,6 +798,8 @@ class LinuxAIStudio(QMainWindow):
                 _safe(eng.stop_generation)
         if hasattr(self, "mini_player_bar"):
             _safe(self.mini_player_bar.stop_and_hide)
+        from core.local_tts import LocalTTSSpeaker
+        _safe(LocalTTSSpeaker.stop)
         if hasattr(self, "agent_view"):
             _safe(self.agent_view.shutdown)
         if hasattr(self, "hf_view"):

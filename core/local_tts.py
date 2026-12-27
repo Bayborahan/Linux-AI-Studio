@@ -7,10 +7,11 @@ import os
 import re
 import shutil
 import signal
-import threading
 import subprocess
-from core.logger import get_logger
+import threading
+
 from core.i18n import i18n
+from core.logger import get_logger
 
 logger = get_logger("local_tts")
 
@@ -21,7 +22,12 @@ def strip_markdown_for_speech(text: str) -> str:
     s = re.sub(r"<think>.*?</think>", " ", s, flags=re.DOTALL | re.IGNORECASE)
     s = re.sub(r"```.*?```", i18n.tr("logs.safety.tts_code_block"), s, flags=re.DOTALL)
     s = re.sub(r"<svg\b[^>]*>.*?</svg>", i18n.tr("logs.safety.tts_drawing"), s, flags=re.DOTALL | re.IGNORECASE)
-    s = re.sub(r"\[(?:GEN_PHOTO|GEN_MUSIC|GEN_VIDEO|RUN_CMD|PAINT_DRAW)\].*?\[/(?:GEN_PHOTO|GEN_MUSIC|GEN_VIDEO|RUN_CMD|PAINT_DRAW)\]", " ", s, flags=re.DOTALL | re.IGNORECASE)
+    s = re.sub(
+        r"\[(?:GEN_PHOTO|GEN_MUSIC|GEN_VIDEO|RUN_CMD|PAINT_DRAW)\].*?\[/(?:GEN_PHOTO|GEN_MUSIC|GEN_VIDEO|RUN_CMD|PAINT_DRAW)\]",
+        " ",
+        s,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
     s = re.sub(r"https?://\S+", " ", s)
     s = re.sub(r"[`*_#>|~]", " ", s)
@@ -39,23 +45,65 @@ def detect_local_tts_backend() -> tuple:
 
 
 class LocalTTSSpeaker:
-    """Tek oturumlu, güvenli durdurulabilir arka plan yerel TTS okuyucusu."""
+    """Tek oturumlu, anında ve kesin durdurulabilir arka plan yerel TTS okuyucusu."""
     _active_proc = None
+    _active_kind = ""
+    _last_kind = ""
+    _active_on_done = None
+    _generation = 0
     _lock = threading.Lock()
 
     @classmethod
-    def stop(cls):
-        with cls._lock:
-            proc = cls._active_proc
-            cls._active_proc = None
-        if proc and proc.poll() is None:
+    def _terminate_proc(cls, proc):
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGTERM)
+        except Exception:
             try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                proc.terminate()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=0.18)
+        except Exception:
+            try:
+                pgid = os.getpgid(proc.pid)
+                os.killpg(pgid, signal.SIGKILL)
             except Exception:
                 try:
-                    proc.terminate()
+                    proc.kill()
                 except Exception:
                     pass
+
+    @classmethod
+    def stop(cls):
+        """Aktif sesli okumayı (espeak-ng / espeak / speech-dispatcher kuyruğu dahil) anında keser."""
+        with cls._lock:
+            cls._generation += 1
+            proc = cls._active_proc
+            kind = cls._active_kind or cls._last_kind
+            prev_cb = cls._active_on_done
+            cls._active_proc = None
+            cls._active_kind = ""
+            cls._active_on_done = None
+
+        cls._terminate_proc(proc)
+
+        # speech-dispatcher arka plan servisi spd-say kapansa bile kuyruğu okumaya devam eder; -C ile kesin iptal et!
+        spd = shutil.which("spd-say")
+        if spd and (kind == "spd-say" or proc is not None):
+            try:
+                subprocess.run([spd, "-C"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+            except Exception:
+                pass
+
+        if callable(prev_cb):
+            try:
+                prev_cb()
+            except Exception:
+                pass
 
     @classmethod
     def is_speaking(cls) -> bool:
@@ -79,28 +127,43 @@ class LocalTTSSpeaker:
         else:
             cmd = [bin_path, "-l", voice, "-w", clean]
 
-        def _worker():
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception as e:
+            logger.debug("Yerel TTS başlatma hatası: %s", e)
+            return False, str(e)
+
+        with cls._lock:
+            cls._generation += 1
+            my_gen = cls._generation
+            cls._active_proc = proc
+            cls._active_kind = kind
+            cls._last_kind = kind
+            cls._active_on_done = on_done
+
+        def _waiter():
             try:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                with cls._lock:
-                    cls._active_proc = proc
                 proc.wait()
             except Exception as e:
-                logger.debug("Yerel TTS hatası: %s", e)
+                logger.debug("Yerel TTS bekleme hatası: %s", e)
             finally:
+                cb = None
                 with cls._lock:
-                    if cls._active_proc and cls._active_proc.poll() is not None:
+                    if cls._generation == my_gen and cls._active_proc is proc:
                         cls._active_proc = None
-                if callable(on_done):
+                        cls._active_kind = ""
+                        cb = cls._active_on_done
+                        cls._active_on_done = None
+                if callable(cb):
                     try:
-                        on_done()
+                        cb()
                     except Exception:
                         pass
 
-        threading.Thread(target=_worker, daemon=True).start()
+        threading.Thread(target=_waiter, daemon=True).start()
         return True, kind

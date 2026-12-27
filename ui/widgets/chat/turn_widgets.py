@@ -3,8 +3,8 @@ import os
 import re
 import time
 
-from PyQt6.QtCore import QTimer, Qt, pyqtSignal
-from PyQt6.QtGui import QPixmap
+from PyQt6.QtCore import QTimer, Qt, QUrl, pyqtSignal
+from PyQt6.QtGui import QDesktopServices, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
@@ -31,6 +31,54 @@ from ui.widgets.chat.rich_cards import (
     StudioBridgeCard,
 )
 from ui.widgets.chat.terminal_card import ThinkingCard
+
+
+_BARE_URL_RE = re.compile(r"(?<!\()(?<!<)(?<!\[)(https?://[^\s<>)\]]+)", re.IGNORECASE)
+
+
+def _autolink_bare_urls(md_text: str) -> str:
+    """Markdown içinde köşeli parantezsiz yazılmış çıplak http/https URL'lerini tıklanabilir bağlantıya çevirir."""
+    if not md_text or "http" not in md_text.lower():
+        return md_text or ""
+
+    def _repl(m):
+        raw = m.group(1)
+        # Cümle sonundaki noktalama işaretlerini link dışına çıkar
+        trail = ""
+        while raw and raw[-1] in ".,;:!?)":
+            trail = raw[-1] + trail
+            raw = raw[:-1]
+        if not raw:
+            return m.group(0)
+        return f"[{raw}]({raw}){trail}"
+
+    # Mevcut [etiket](url) bloklarını bozmadan yalnızca dışarıdaki çıplak URL'leri dönüştür
+    parts = re.split(r"(\[[^\]]+\]\([^)]+\))", md_text)
+    for i in range(0, len(parts), 2):
+        parts[i] = _BARE_URL_RE.sub(_repl, parts[i])
+    return "".join(parts)
+
+
+def _open_chat_url(url: str) -> bool:
+    """Sohbet içindeki güvenli web / dosya / magnet bağlantılarını sistem tarayıcısında veya uygulamasında açar."""
+    u = (url or "").strip()
+    if not u:
+        return False
+    low = u.lower()
+    if not low.startswith(("http://", "https://", "mailto:", "magnet:", "file://")):
+        return False
+    qurl = QUrl(u)
+    if QDesktopServices.openUrl(qurl):
+        return True
+    try:
+        import shutil
+        import subprocess
+        if shutil.which("xdg-open"):
+            subprocess.Popen(["xdg-open", u], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+    except Exception:
+        pass
+    return False
 
 
 class UserTurnWidget(QWidget):
@@ -149,6 +197,7 @@ class AssistantTurnWidget(QWidget):
     fork_requested = pyqtSignal(str)
     studio_bridge_requested = pyqtSignal(str, str)
     sketch_attached = pyqtSignal(str)
+    _tts_done_sig = pyqtSignal()
 
     def __init__(
         self,
@@ -160,6 +209,7 @@ class AssistantTurnWidget(QWidget):
         parent=None,
     ):
         super().__init__(parent)
+        self._tts_done_sig.connect(self._on_tts_done)
         self.setMinimumWidth(0)
         self.msg_id = msg_id
         self._answer_text = initial_answer
@@ -270,8 +320,10 @@ class AssistantTurnWidget(QWidget):
         self.stream_label = None
         while self.answer_layout.count():
             it = self.answer_layout.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+            w = it.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
 
     def _add_paint_card(self, raw_json: str, pre_parsed_ops: list = None) -> bool:
         ops = pre_parsed_ops if pre_parsed_ops is not None else parse_paint_commands(raw_json)
@@ -281,6 +333,16 @@ class AssistantTurnWidget(QWidget):
             self.answer_layout.addWidget(pcard)
             return True
         return False
+
+    def _make_markdown_label(self, md_text: str) -> QLabel:
+        lbl = QLabel(_autolink_bare_urls(md_text))
+        lbl.setWordWrap(True)
+        lbl.setTextFormat(Qt.TextFormat.MarkdownText)
+        lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        lbl.setOpenExternalLinks(False)
+        lbl.linkActivated.connect(_open_chat_url)
+        lbl.setProperty("role", "chat-body")
+        return lbl
 
     def _add_prose_or_unfenced_paint(self, prose_chunk: str) -> bool:
         """Düz metin içindeki çitsiz paint bloklarını ve $$...$$ LaTeX matematik ifadelerini ayıklayıp kart olarak ekler."""
@@ -298,12 +360,7 @@ class AssistantTurnWidget(QWidget):
                 for mm in math_re.finditer(txt_piece):
                     before = txt_piece[m_pos:mm.start()].strip()
                     if before:
-                        lbl = QLabel(before)
-                        lbl.setWordWrap(True)
-                        lbl.setTextFormat(Qt.TextFormat.MarkdownText)
-                        lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-                        lbl.setProperty("role", "chat-body")
-                        self.answer_layout.addWidget(lbl)
+                        self.answer_layout.addWidget(self._make_markdown_label(before))
                         added = True
                     expr = mm.group(1).strip()
                     if expr:
@@ -312,12 +369,7 @@ class AssistantTurnWidget(QWidget):
                     m_pos = mm.end()
                 rem = txt_piece[m_pos:].strip()
                 if rem:
-                    lbl = QLabel(rem)
-                    lbl.setWordWrap(True)
-                    lbl.setTextFormat(Qt.TextFormat.MarkdownText)
-                    lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-                    lbl.setProperty("role", "chat-body")
-                    self.answer_layout.addWidget(lbl)
+                    self.answer_layout.addWidget(self._make_markdown_label(rem))
                     added = True
         return added
 
@@ -397,12 +449,7 @@ class AssistantTurnWidget(QWidget):
                 added_any = True
 
         if not added_any:
-            lbl = QLabel(cleaned or "—")
-            lbl.setWordWrap(True)
-            lbl.setTextFormat(Qt.TextFormat.MarkdownText)
-            lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            lbl.setProperty("role", "chat-body")
-            self.answer_layout.addWidget(lbl)
+            self.answer_layout.addWidget(self._make_markdown_label(cleaned or "—"))
 
         for cat, sprompt in studio_tags:
             scard = StudioBridgeCard(cat, sprompt, parent=self.answer_frame)
@@ -427,19 +474,24 @@ class AssistantTurnWidget(QWidget):
             self.stats_lbl.setText(answer_stats)
 
     def _toggle_tts(self):
-        if self._is_speaking_here and LocalTTSSpeaker.is_speaking():
-            LocalTTSSpeaker.stop()
+        # Zaten bu balon konuşuyorsa (veya genel TTS açıksa ve bu buton durdur modundaysa) KESİN DURDUR!
+        if self._is_speaking_here:
             self._is_speaking_here = False
+            LocalTTSSpeaker.stop()
+            self.tts_btn.setText("")
             self.tts_btn.setIcon(load_svg_icon("music_volume.svg", "#94a3b8", 13))
+            self.tts_btn.setToolTip(i18n.tr("chat.tts_speak_tip", "Yanıtı yerel TTS ile sesli oku / durdur"))
             return
         ok, msg = LocalTTSSpeaker.speak(
             self._answer_text or "",
             lang=i18n.current_lang,
-            on_done=lambda: QTimer.singleShot(0, self._on_tts_done),
+            on_done=self._tts_done_sig.emit,
         )
         if ok:
             self._is_speaking_here = True
+            self.tts_btn.setText(" " + i18n.pick("Durdur", "Stop"))
             self.tts_btn.setIcon(load_svg_icon("music_stop.svg", "#f85149", 13))
+            self.tts_btn.setToolTip(i18n.pick("Sesli okumayı hemen durdur", "Stop reading aloud immediately"))
         else:
             self.tts_btn.setToolTip(msg)
             self.tts_btn.setIcon(load_svg_icon("music_mute.svg", "#f59e0b", 13))
@@ -448,7 +500,9 @@ class AssistantTurnWidget(QWidget):
     def _on_tts_done(self):
         self._is_speaking_here = False
         if hasattr(self, "tts_btn"):
+            self.tts_btn.setText("")
             self.tts_btn.setIcon(load_svg_icon("music_volume.svg", "#94a3b8", 13))
+            self.tts_btn.setToolTip(i18n.tr("chat.tts_speak_tip", "Yanıtı yerel TTS ile sesli oku / durdur"))
 
     def _copy(self):
         QApplication.clipboard().setText(self._answer_text or "")
