@@ -36,6 +36,7 @@ from core.music.prompt_adapter import ENGINE_CAPABILITIES, describe_engine_param
 from core.music.library import ENGINE_SPEC_META
 from ui.widgets.music.analyzer_dialog import MusicAudioAnalyzerDialog
 from ui.widgets.music.mastering_dialog import MusicMasteringDialog
+from ui.widgets.music.visualizer import LiveSpectrumMonitorWidget
 from core.music.audio_utils import extract_waveform_and_duration
 from core.music.stem_mixer import LiveStemMixer
 from core.music.stem_midi import get_track_stem_dir
@@ -69,6 +70,7 @@ STRUCTURE_PRESETS = [
 class MusicStudioView(QWidget, MusicComposerMixin, MusicPlaybackMixin):
     hardware_changed = pyqtSignal()
     open_downloads_requested = pyqtSignal()
+    generate_album_cover_requested = pyqtSignal(str, dict)
 
     def __init__(self, llm_engine=None, gateway=None, download_manager=None, parent=None):
         super().__init__(parent)
@@ -125,6 +127,7 @@ class MusicStudioView(QWidget, MusicComposerMixin, MusicPlaybackMixin):
         self.stem_mixer.position_changed.connect(self._on_stem_mixer_position)
         self.stem_mixer.state_changed.connect(lambda _p: self._sync_all_card_states())
         self.stem_mixer.ended.connect(self._on_stem_mixer_ended)
+        self.stem_mixer.telemetry_updated.connect(self._on_stem_mixer_telemetry)
         self._using_stem_mixer = False
 
         i18n.language_changed.connect(self.retranslate_ui)
@@ -573,6 +576,13 @@ class MusicStudioView(QWidget, MusicComposerMixin, MusicPlaybackMixin):
         self.import_audio_btn.clicked.connect(self._pick_import_audio)
         top_bar.addWidget(self.import_audio_btn)
 
+        self.mixtape_btn = QPushButton(i18n.tr("music.btn_mixtape", "DJ Mixtape"))
+        self.mixtape_btn.setProperty("class", "mini-btn")
+        self.mixtape_btn.setIcon(load_svg_icon("music_loop.svg", "#22c55e", 14))
+        self.mixtape_btn.setToolTip(i18n.tr("music.btn_mixtape_tip", "Birden fazla parçayı DJ crossfade geçişiyle tek set halinde birleştir"))
+        self.mixtape_btn.clicked.connect(lambda: self._open_loop_mix_dialog(self._current_track_id, initial_tab=1))
+        top_bar.addWidget(self.mixtape_btn)
+
         self.out_dir_btn = QPushButton()
         self.out_dir_btn.setProperty("class", "music-icon-btn")
         self.out_dir_btn.setFixedSize(28, 28)
@@ -719,6 +729,8 @@ class MusicStudioView(QWidget, MusicComposerMixin, MusicPlaybackMixin):
         dl.addWidget(self.deck_title_lbl, 1)
         dl.addWidget(self.ab_repaint_btn)
         dl.addWidget(self.ab_clear_btn)
+        self.spectrum_monitor = LiveSpectrumMonitorWidget(parent=self)
+        dl.addWidget(self.spectrum_monitor)
         self.speed_combo = QComboBox()
         self.speed_combo.setFixedWidth(64)
         for sp_v in (0.75, 1.0, 1.25, 1.5):
@@ -861,6 +873,11 @@ class MusicStudioView(QWidget, MusicComposerMixin, MusicPlaybackMixin):
         if hasattr(self, "import_audio_btn"):
             self.import_audio_btn.setText(i18n.tr("music.import_btn", "İçe Aktar"))
             self.import_audio_btn.setToolTip(i18n.tr("music.import_tip", "Ses Dosyası İçe Aktar"))
+        if hasattr(self, "mixtape_btn"):
+            self.mixtape_btn.setText(i18n.tr("music.btn_mixtape", "DJ Mixtape"))
+            self.mixtape_btn.setToolTip(i18n.tr("music.btn_mixtape_tip", "Birden fazla parçayı DJ crossfade geçişiyle tek set halinde birleştir"))
+        if hasattr(self, "spectrum_monitor"):
+            self.spectrum_monitor.setToolTip(i18n.tr("music.spectrum_tip", "Canlı 24-Bant FFT Frekans Spektrumu & Stereo VU Monitör"))
         self.out_dir_btn.setToolTip(i18n.tr("music.folder_tip", "Klasörü Aç"))
         self.top_log_btn.setText(i18n.tr("music.logs", "Loglar"))
         self.top_log_btn.setToolTip(i18n.tr("music.logs_tip", "Motor Logları"))
@@ -942,7 +959,7 @@ class MusicStudioView(QWidget, MusicComposerMixin, MusicPlaybackMixin):
             return
 
         b_chk = check_bundle_missing_components(cfg.get("folder_path", ""), "music")
-        if b_chk and b_chk.get("missing_components"):
+        if b_chk and (b_chk.get("missing_components") or b_chk.get("corrupt_files") or b_chk.get("missing_shards")):
             dlg = MissingComponentsDialog(b_chk, "music", self.download_manager, parent=self)
             dlg.open_downloads_requested.connect(self.open_downloads_requested.emit)
             dlg.exec()

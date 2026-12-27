@@ -24,6 +24,8 @@ class MusicTrackCard(QFrame):
     rename_requested = pyqtSignal(str, str)
     mastering_requested = pyqtSignal(dict)
     analyze_requested = pyqtSignal(str)
+    loop_mix_requested = pyqtSignal(str)
+    video_export_requested = pyqtSignal(str)
     stem_mix_changed = pyqtSignal(str, dict, dict)
     stem_bounce_requested = pyqtSignal(str, dict, dict)
 
@@ -120,8 +122,14 @@ class MusicTrackCard(QFrame):
         self.stems_btn.setCheckable(True)
         self.stems_btn.toggled.connect(self._toggle_stems_drawer)
 
-        self.master_btn = self._make_icon_btn("music_mastering.svg", "#c084fc", "Stüdyo Mastering, 3-Bant EQ & Kırpma (Trim)")
+        self.master_btn = self._make_icon_btn("music_mastering.svg", "#c084fc", "Stüdyo Mastering, 3-Bant EQ, Pitch & Kırpma")
         self.master_btn.clicked.connect(lambda: self.mastering_requested.emit(dict(self.track)))
+
+        self.loop_btn = self._make_icon_btn("music_loop.svg", "#22c55e", "Kusursuz Döngü (Loop) & DJ Crossfade Mixtape")
+        self.loop_btn.clicked.connect(lambda: self.loop_mix_requested.emit(self.track_id))
+
+        self.clip_btn = self._make_icon_btn("video.svg", "#f472b6", "Albüm Kapağı & Müzik Klibi (Visualizer MP4)")
+        self.clip_btn.clicked.connect(lambda: self.video_export_requested.emit(self.track_id))
 
         self.analyze_btn = self._make_icon_btn("ui_music_note.svg", "#38bdf8", "Bu Parçadan Nota (ABC/MIDI), Söz & Stil Çıkar")
         self.analyze_btn.clicked.connect(lambda: self.analyze_requested.emit(self.track["path"]))
@@ -149,7 +157,7 @@ class MusicTrackCard(QFrame):
         self.del_btn = self._make_icon_btn("music_trash.svg", "#f85149", "Sil")
         self.del_btn.clicked.connect(lambda: self.delete_requested.emit(self.track_id))
 
-        for b in (self.fav_btn, self.stems_btn, self.info_btn, self.master_btn, self.analyze_btn, self.remix_btn, self.ref_btn, self.dl_btn, self.folder_btn, self.del_btn):
+        for b in (self.fav_btn, self.stems_btn, self.info_btn, self.master_btn, self.loop_btn, self.clip_btn, self.analyze_btn, self.remix_btn, self.ref_btn, self.dl_btn, self.folder_btn, self.del_btn):
             act_row.addWidget(b)
         top.addLayout(act_row)
         root.addLayout(top)
@@ -273,12 +281,20 @@ class MusicTrackCard(QFrame):
         self.track["favorite"] = is_fav
         self.fav_btn.setIcon(load_svg_icon("music_star_filled.svg" if is_fav else "music_star.svg", "#f59e0b" if is_fav else "#94a3b8", 14))
 
+    def set_stem_channel_levels(self, levels: dict):
+        if hasattr(self, "stem_drawer") and self.stem_drawer.isVisible():
+            self.stem_drawer.set_channel_levels(levels)
+
     def retranslate_ui(self):
         self.play_btn.setToolTip(i18n.tr("music.card_play_tip", "Oynat / Duraklat"))
         self.fav_btn.setToolTip(i18n.tr("music.card_fav_tip", "Favori"))
         self.stems_btn.setToolTip(i18n.tr("music.card_stems_tip", "Enstrüman Kanalları & MIDI"))
         self.info_btn.setToolTip(i18n.tr("music.card_info_tip", "Detaylar"))
         self.master_btn.setToolTip(i18n.tr("music.card_master_tip", "Stüdyo Mastering"))
+        if hasattr(self, "loop_btn"):
+            self.loop_btn.setToolTip(i18n.tr("music.card_loop_tip", "Kusursuz Döngü (Loop) & DJ Mixtape"))
+        if hasattr(self, "clip_btn"):
+            self.clip_btn.setToolTip(i18n.tr("music.card_clip_tip", "Albüm Kapağı & Müzik Klibi (MP4)"))
         self.analyze_btn.setToolTip(i18n.tr("music.card_analyze_tip", "Nota & Stil Analizi"))
         self.remix_btn.setToolTip(i18n.tr("music.card_remix_tip", "Remix"))
         self.ref_btn.setToolTip(i18n.tr("music.card_ref_tip", "Referans Sesi Yap"))

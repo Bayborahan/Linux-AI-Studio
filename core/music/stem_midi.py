@@ -41,6 +41,9 @@ def get_track_stem_dir(track_id: str) -> Path:
     return get_music_output_dir() / "stems" / safe
 
 
+STEM_DECODER_VERSION = 2
+
+
 def load_cached_stem_bundle(track_id: str, audio_path: str, num_stems: int = 0) -> dict:
     """Önbellekte mevcut ve kaynak dosyayla güncel ayrıştırma sonucu varsa anında döndürür."""
     sdir = get_track_stem_dir(track_id)
@@ -49,6 +52,8 @@ def load_cached_stem_bundle(track_id: str, audio_path: str, num_stems: int = 0) 
         return {}
     try:
         data = json.loads(meta_p.read_text(encoding="utf-8"))
+        if int(data.get("decoder_version") or 1) < STEM_DECODER_VERSION:
+            return {}
         st = os.stat(audio_path)
         if data.get("src_size") != st.st_size:
             return {}
@@ -62,8 +67,77 @@ def load_cached_stem_bundle(track_id: str, audio_path: str, num_stems: int = 0) 
     return {}
 
 
+def _read_wav_pcm_f32_native(audio_path: str) -> tuple:
+    """
+    Saf Python/NumPy WAV çözücü: FFmpeg olmadan 8-bit, 16-bit, 24-bit, 32-bit PCM
+    ve 32-bit IEEE Float WAV dosyalarının tamamını eksiksiz stereo float32 (-1..1) okur.
+    """
+    raw_hdr = Path(audio_path).read_bytes()
+    if len(raw_hdr) < 44 or raw_hdr[:4] != b"RIFF" or raw_hdr[8:12] != b"WAVE":
+        raise ValueError("Geçerli RIFF/WAVE dosyası değil.")
+
+    pos = 12
+    audio_fmt = 1
+    ch = 2
+    fsr = 44100
+    bps = 16
+    data_bytes = b""
+
+    while pos + 8 <= len(raw_hdr):
+        cid = raw_hdr[pos:pos + 4]
+        csz = struct.unpack_from("<I", raw_hdr, pos + 4)[0]
+        cstart = pos + 8
+        cend = min(len(raw_hdr), cstart + csz)
+        if cid == b"fmt " and csz >= 16:
+            audio_fmt, ch, fsr, _br, _ba, bps = struct.unpack_from("<HHIIHH", raw_hdr, cstart)
+            if audio_fmt == 0xFFFE and csz >= 40:
+                sub_fmt = struct.unpack_from("<H", raw_hdr, cstart + 24)[0]
+                audio_fmt = sub_fmt
+        elif cid == b"data":
+            data_bytes = raw_hdr[cstart:cend]
+            break
+        pos = cstart + csz + (csz & 1)
+
+    if not data_bytes:
+        raise ValueError("WAV data bloğu boş.")
+
+    ch = max(1, int(ch))
+    sw = max(1, int(bps) // 8)
+    frame_bytes = sw * ch
+    usable = len(data_bytes) - (len(data_bytes) % frame_bytes)
+    raw = data_bytes[:usable]
+
+    if audio_fmt == 3 and sw == 4:
+        a = np.frombuffer(raw, dtype="<f4").astype(np.float32, copy=False)
+    elif audio_fmt == 3 and sw == 8:
+        a = np.frombuffer(raw, dtype="<f8").astype(np.float32)
+    elif sw == 1:
+        a = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    elif sw == 2:
+        a = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    elif sw == 3:
+        b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+        signed24 = (
+            b[:, 0].astype(np.int32)
+            | (b[:, 1].astype(np.int32) << 8)
+            | (b[:, 2].astype(np.int8).astype(np.int32) << 16)
+        )
+        a = signed24.astype(np.float32) / 8388608.0
+    elif sw == 4:
+        a = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+    else:
+        raise ValueError(f"Desteklenmeyen WAV bit derinliği: {bps}-bit (fmt={audio_fmt})")
+
+    if ch == 1:
+        a = np.stack([a, a], axis=1)
+    else:
+        a = a.reshape(-1, ch)[:, :2]
+    a = np.nan_to_num(a, copy=True, nan=0.0, posinf=1.0, neginf=-1.0)
+    return np.ascontiguousarray(a, dtype=np.float32), int(fsr or 44100)
+
+
 def decode_audio_to_stereo_f32(audio_path: str, sr: int = 44100) -> tuple:
-    """Herhangi bir ses dosyasını FFmpeg (veya wave fallback) ile stereo float32 (-1..1) NumPy dizisine açar."""
+    """Herhangi bir ses dosyasını FFmpeg (veya tam 8/16/24/32-bit WAV çözücü) ile stereo float32 (-1..1) açar."""
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg:
         cmd = [
@@ -76,21 +150,8 @@ def decode_audio_to_stereo_f32(audio_path: str, sr: int = 44100) -> tuple:
             n = (len(arr) // 2) * 2
             if n > 0:
                 return arr[:n].reshape(-1, 2).copy(), sr
-    # WAV fallback
-    with wave.open(audio_path, "rb") as wf:
-        ch = wf.getnchannels()
-        sw = wf.getsampwidth()
-        fsr = wf.getframerate()
-        raw = wf.readframes(wf.getnframes())
-    if sw == 2:
-        a = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    else:
-        a = np.frombuffer(raw, dtype=np.uint8).astype(np.float32) / 128.0 - 1.0
-    if ch == 1:
-        a = np.stack([a, a], axis=1)
-    else:
-        a = a.reshape(-1, ch)[:, :2]
-    return a.copy(), fsr
+    # Saf Python/NumPy WAV fallback (8/16/24/32-bit PCM & 32-bit IEEE Float)
+    return _read_wav_pcm_f32_native(audio_path)
 
 
 def save_stereo_f32_wav(dst_path: str, data: np.ndarray, sr: int = 44100):
@@ -555,10 +616,11 @@ class StemMidiExtractionWorker(QThread):
     progress = pyqtSignal(int, str)
     finished_bundle = pyqtSignal(bool, str, dict)
 
-    def __init__(self, track: dict, num_stems: int = 4, parent=None):
+    def __init__(self, track: dict, num_stems: int = 4, engine_mode: str = "dsp", parent=None):
         super().__init__(parent)
         self.track = dict(track)
         self.num_stems = 6 if int(num_stems or 4) >= 6 else 4
+        self.engine_mode = str(engine_mode or "dsp").strip().lower()
 
     def run(self):
         tid = self.track.get("id", "track")
@@ -571,10 +633,25 @@ class StemMidiExtractionWorker(QThread):
         out_dir.mkdir(parents=True, exist_ok=True)
 
         try:
-            # 1) Enstrüman Kanalları Ayrıştırma (4-Stem)
-            stems_info, stem_engine, dur_sec = separate_stems_dsp(
-                src, out_dir, progress_cb=lambda p, m: self.progress.emit(p, m), num_stems=self.num_stems
-            )
+            # 1) Enstrüman Kanalları Ayrıştırma (İsteğe bağlı Demucs AI veya hızlı DSP STFT)
+            stems_info = None
+            stem_engine = ""
+            dur_sec = 0.0
+            if self.engine_mode in ("demucs", "auto"):
+                try:
+                    from core.music.studio_tools import detect_demucs_cli, separate_stems_demucs
+                    if detect_demucs_cli():
+                        stems_info, stem_engine, dur_sec = separate_stems_demucs(
+                            src, out_dir, progress_cb=lambda p, m: self.progress.emit(p, m), num_stems=self.num_stems
+                        )
+                    elif self.engine_mode == "demucs":
+                        self.progress.emit(10, "Demucs bulunamadı — hızlı DSP STFT motoruna geçiliyor...")
+                except Exception as exc:
+                    self.progress.emit(10, f"Demucs atlandı ({str(exc)[:60]}) — DSP STFT çalışıyor...")
+            if not stems_info:
+                stems_info, stem_engine, dur_sec = separate_stems_dsp(
+                    src, out_dir, progress_cb=lambda p, m: self.progress.emit(p, m), num_stems=self.num_stems
+                )
 
             # 2) MIDI & Akor Çıkarımı (Önce kurulu AI SheetSage2 / yue-transcribe, yoksa Spektral MIDI)
             midi_path = str(out_dir / "melody.mid")
@@ -620,6 +697,7 @@ class StemMidiExtractionWorker(QThread):
 
             st = os.stat(src)
             bundle = {
+                "decoder_version": STEM_DECODER_VERSION,
                 "track_id": tid,
                 "src_path": os.path.abspath(src),
                 "src_size": st.st_size,

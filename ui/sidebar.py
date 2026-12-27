@@ -12,10 +12,11 @@ PAGE_LIBRARY = 1
 PAGE_MUSIC = 2
 PAGE_PHOTO = 3
 PAGE_VIDEO = 4
-PAGE_MODELS = 5
-PAGE_HF = 6
-PAGE_SERVER = 7
-PAGE_SETTINGS = 8
+PAGE_AGENTS = 5
+PAGE_MODELS = 6
+PAGE_HF = 7
+PAGE_SERVER = 8
+PAGE_SETTINGS = 9
 
 
 class Sidebar(QWidget):
@@ -45,6 +46,7 @@ class Sidebar(QWidget):
             (i18n.tr("nav.music", "Müzik Studio"), PAGE_MUSIC, "music.svg"),
             (i18n.tr("nav.photo", "Görsel Studio"), PAGE_PHOTO, "photo.svg"),
             (i18n.tr("nav.video", "Video Studio"), PAGE_VIDEO, "video.svg"),
+            (i18n.tr("nav.agents", "Ajan Studio"), PAGE_AGENTS, "agents.svg"),
             (i18n.tr("nav.models", "Modeller"), PAGE_MODELS, "models.svg"),
             (i18n.tr("nav.hf", "Hugging Face"), PAGE_HF, "huggingface.svg"),
             (i18n.tr("nav.server", "Sunucu"), PAGE_SERVER, "server.svg"),

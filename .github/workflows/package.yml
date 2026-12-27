@@ -34,7 +34,7 @@ jobs:
       - name: Sistem ve Paketleme Araçları
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1 libegl1 libxkbcommon-x11-0 libdbus-1-3 libxcb-cursor0 libva2 libva-drm2 libva-x11-2 libpulse0 dpkg-dev rpm
+          sudo apt-get install -y libgl1 libegl1 libxkbcommon-x11-0 libxkbfile1 libdbus-1-3 libxcb-cursor0 libva2 libva-drm2 libva-x11-2 libpulse0 libnss3 libnspr4 libxcomposite1 libxdamage1 libxrandr2 libgbm1 libxtst6 libasound2t64 dpkg-dev rpm
           python -m pip install --upgrade pip
           pip install -r requirements.txt flake8
 
@@ -102,7 +102,7 @@ jobs:
 
           # Gömülü runtime doğrulama testi (izole)
           PYTHONNOUSERSITE=1 QT_QPA_PLATFORM=offscreen dist/bundled_runtime/bin/python3 -c \
-            "import PyQt6.QtWidgets, PyQt6.QtMultimedia, PyQt6.QtSvg, requests, psutil, yaml, markdown, PIL, numpy; print('BUNDLED_RUNTIME_OK')"
+            "import PyQt6.QtWidgets, PyQt6.QtMultimedia, PyQt6.QtSvg, PyQt6.QtWebEngineWidgets, requests, psutil, yaml, markdown, PIL, numpy; print('BUNDLED_RUNTIME_OK')"
           du -sh dist/bundled_runtime
 
       - name: .deb Paketi Oluştur (Debian / Ubuntu — Sıfır Python Bağımlılığı)
@@ -131,7 +131,7 @@ jobs:
           Section: utils
           Priority: optional
           Architecture: amd64
-          Depends: libvulkan1, libgl1, libegl1, libxkbcommon-x11-0, libdbus-1-3, libxcb-cursor0
+          Depends: libvulkan1, libgl1, libegl1, libxkbcommon-x11-0, libxkbfile1, libdbus-1-3, libxcb-cursor0, libnss3, libnspr4, libxcomposite1, libxdamage1, libxrandr2, libgbm1, libxtst6, libasound2t64 | libasound2
           Recommends: libva2, libva-drm2, git, ffmpeg, cmake, g++, glslc, libvulkan-dev, cargo, poppler-utils, polkitd | policykit-1
           Maintainer: Linux AI Studio Contributors
           Description: Native Local AI Studio for Linux (LLM, Music, Photo, Video, Cortiq)

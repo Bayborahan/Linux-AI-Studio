@@ -8,7 +8,8 @@ LOG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/linux_ai_studio"
 mkdir -p "$LOG_DIR"
 STARTUP_LOG="$LOG_DIR/startup.log"
 
-REQUIRED_IMPORTS="import PyQt6.QtWidgets, PyQt6.QtMultimedia, PyQt6.QtSvg, requests, psutil, yaml, markdown, PIL, numpy"
+CORE_IMPORTS="import PyQt6.QtWidgets, PyQt6.QtMultimedia, PyQt6.QtSvg, requests, psutil, yaml, markdown, PIL, numpy"
+REQUIRED_IMPORTS="import PyQt6.QtWidgets, PyQt6.QtMultimedia, PyQt6.QtSvg, PyQt6.QtWebEngineWidgets, requests, psutil, yaml, markdown, PIL, numpy"
 
 if [ -z "$QT_QPA_PLATFORM" ]; then
     export QT_QPA_PLATFORM="xcb;wayland"
@@ -22,7 +23,7 @@ export no_proxy="127.0.0.1,localhost"
 
 # 1) Paket içine gömülü bağımsız Python çalışma ortamı (.deb / .rpm kurulumları)
 BUNDLED_PY="$SCRIPT_DIR/runtime/bin/python3"
-if [ -x "$BUNDLED_PY" ] && PYTHONNOUSERSITE=1 "$BUNDLED_PY" -c "$REQUIRED_IMPORTS" 2>/dev/null; then
+if [ -x "$BUNDLED_PY" ] && PYTHONNOUSERSITE=1 "$BUNDLED_PY" -c "$CORE_IMPORTS" 2>/dev/null; then
     export PYTHONNOUSERSITE=1
     if [ ! -t 1 ]; then
         exec "$BUNDLED_PY" "$SCRIPT_DIR/main.py" "$@" >>"$STARTUP_LOG" 2>&1

@@ -11,6 +11,7 @@ import requests
 from PyQt6.QtCore import QThread, pyqtSignal
 from core.gguf_metadata import format_size_bytes, infer_quant_from_name
 from core.hf_hub_manager import HF_API, HF_BASE, get_hf_headers
+from core.hf.smart_helper import quick_check_model_file_integrity
 
 # Format rozeti haritası
 FORMAT_MAP = {
@@ -253,6 +254,15 @@ COMPANION_VARIATIONS = {
             {"label": "ACE-Music-V1-Flash-decoder-F32.gguf (Official F32)", "quant": "F32", "format": "GGUF", "size": "724 MB", "repo_id": "Serveurperso/ACE-Music-V1-Flash-GGUF", "rpath": "ACE-Music-V1-Flash-decoder-F32.gguf"},
         ]
     },
+    "ace_step_dit": {
+        "role_group": "main",
+        "role_label": "ACE-Step 1.5 DiT (Ana Müzik Sentezi)",
+        "desc_en": "Required ACE-Step 1.5 Diffusion Transformer (acestep-v15-turbo) to synthesize music audio.",
+        "variations": [
+            {"label": "acestep-v15-turbo-Q8_0.gguf (Official Recommended)", "quant": "Q8_0", "format": "GGUF", "size": "2.35 GB", "repo_id": "Serveurperso/ACE-Step-1.5-GGUF", "rpath": "acestep-v15-turbo-Q8_0.gguf"},
+            {"label": "acestep-v15-turbo-Q6_K.gguf (Balanced)", "quant": "Q6_K", "format": "GGUF", "size": "1.82 GB", "repo_id": "Serveurperso/ACE-Step-1.5-GGUF", "rpath": "acestep-v15-turbo-Q6_K.gguf"},
+        ]
+    },
     "ace_step_vae": {
         "role_group": "vae",
         "role_label": "ACE-Step 1.5 Audio VAE",
@@ -277,6 +287,12 @@ COMPANION_VARIATIONS = {
         "variations": [
             {"label": "YuE2-Vae-F32.gguf (Official)", "quant": "F32", "format": "GGUF", "size": "506 MB", "repo_id": "Serveurperso/YuE2-3B-GGUF", "rpath": "YuE2-Vae-F32.gguf"},
         ]
+    },
+    "ltx_vae": {
+        "role_group": "vae",
+        "role_label": "LTX-Video / LTX-2 Video VAE",
+        "desc_en": "Required 3D Video VAE for split/GGUF LTX-Video models when VAE is not bundled in a single checkpoint.",
+        "variations": []
     },
     "music_codec": {
         "role_group": "vae",
@@ -561,8 +577,22 @@ def classify_media_file(filepath: str, size_bytes: int, category: str) -> dict:
             role_label = "Main Model"
             desc_en = "Primary model weights file."
 
+    # Dosya bütünlüğü denetimi (0 bayt, kırık symlink, kesilmiş SafeTensors, HTML hata sayfası)
+    if size_bytes <= 0:
+        ok_int = False
+        c_code = "broken_symlink" if (os.path.islink(filepath) and not os.path.exists(filepath)) else "empty_zero"
+        c_reason = (
+            "Kırık sembolik bağlantı (hedef dosya taşınmış veya silinmiş)"
+            if c_code == "broken_symlink"
+            else "Dosya 0 bayt (taşınırken veya indirilirken bozulmuş)"
+        )
+    elif os.path.lexists(filepath):
+        ok_int, c_code, c_reason = quick_check_model_file_integrity(filepath)
+    else:
+        ok_int, c_code, c_reason = True, "ok", ""
+
     # İkili Başlık (Binary Header DNA) ile kesin rol doğrulaması (GGUF / SafeTensors)
-    header_dna = inspect_media_header(filepath) if ext in (".gguf", ".safetensors") else {"ok": False}
+    header_dna = inspect_media_header(filepath) if (ok_int and ext in (".gguf", ".safetensors")) else {"ok": False}
     if header_dna.get("ok") and category in ("photo", "video"):
         dk = header_dna.get("kind", "unknown")
         da = header_dna.get("arch", "")
@@ -639,6 +669,9 @@ def classify_media_file(filepath: str, size_bytes: int, category: str) -> dict:
         "desc_en": desc_en,
         "is_primary": is_primary,
         "header_dna": header_dna if header_dna.get("ok") else {},
+        "corrupt": not ok_int,
+        "corrupt_code": "" if ok_int else c_code,
+        "corrupt_reason": "" if ok_int else c_reason,
     }
 
 
@@ -964,8 +997,10 @@ def validate_companion_compatibility(family_id: str, category: str, file_info: d
 
 def _compute_missing_components(family_id: str, category: str, classified_files: list, folder_name: str, primary_dna: dict = None) -> list:
     """Mimariye göre klasörde eksik kalan zorunlu bileşenleri ve indirme varyasyonlarını döndürür."""
-    roles = {f["role_key"] for f in classified_files if f.get("compatible", True)}
-    formats = {f["format"] for f in classified_files}
+    # Yalnızca uyumlu VE bütünlüğü sağlam (bozuk/0-bayt olmayan) dosyalar zorunlu slotu doldurabilir!
+    valid_files = [f for f in classified_files if f.get("compatible", True) and not f.get("corrupt", False)]
+    roles = {f["role_key"] for f in valid_files}
+    formats = {f["format"] for f in valid_files}
     blob = (folder_name + " " + " ".join(f["filename"] for f in classified_files)).lower()
 
     # Tek dosya Cortiq CMF her şeyi içinde barındırır -> eksik yok!
@@ -1036,6 +1071,9 @@ def _compute_missing_components(family_id: str, category: str, classified_files:
     elif family_id == "ltx":
         if "t5" not in roles and "vlm_encoder" not in roles:
             missing_keys.append("t5_xxl")
+        valid_prim = [f for f in valid_files if f.get("is_primary")]
+        if "vae" not in roles and valid_prim and all(f["format"] == "GGUF" for f in valid_prim):
+            missing_keys.append("ltx_vae")
 
     elif family_id == "hunyuan_video":
         if "vae" not in roles:
@@ -1054,6 +1092,8 @@ def _compute_missing_components(family_id: str, category: str, classified_files:
             missing_keys.append("ace_music_decoder")
 
     elif family_id == "ace_step":
+        if "main_music" not in roles:
+            missing_keys.append("ace_step_dit")
         if "vae" not in roles and "audio_codec" not in roles:
             missing_keys.append("ace_step_vae")
         if "text_embedding" not in roles and "vlm_encoder" not in roles and "t5" not in roles:
@@ -1064,7 +1104,7 @@ def _compute_missing_components(family_id: str, category: str, classified_files:
             missing_keys.append("yue2_vae")
 
     elif family_id in ("heartmula", "levo2", "minimax_music"):
-        if "audio_codec" not in roles and "vae" not in roles and len(non_cfg) == 1:
+        if "audio_codec" not in roles and "vae" not in roles:
             missing_keys.append("music_codec")
 
     custom_dna_specs = []
@@ -1177,13 +1217,35 @@ def analyze_media_bundle(
             fi["compat_reason"] = ""
         missing = []
 
-    # Dosyaları role göre düzenli sırala: Ana -> VAE -> Text Encoder -> Codec -> LoRA -> Config
+    # Parçalı dosya (-00001-of-00004) eksik parça kontrolü
+    split_pat = re.compile(r"^(.*)-(\d{4,5})-of-(\d{4,5})\.(gguf|safetensors)$", re.IGNORECASE)
+    shard_groups = {}
+    for fi in classified:
+        m_sh = split_pat.match(fi["filename"])
+        if m_sh:
+            skey = (m_sh.group(1), len(m_sh.group(2)), int(m_sh.group(3)), m_sh.group(4))
+            shard_groups.setdefault(skey, set()).add(int(m_sh.group(2)))
+    missing_shards = []
+    for (s_stem, pad_l, tot_n, s_ext), found_set in shard_groups.items():
+        if 1 < tot_n <= 128:
+            for idx_i in range(1, tot_n + 1):
+                if idx_i not in found_set:
+                    missing_shards.append(f"{s_stem}-{idx_i:0{pad_l}d}-of-{tot_n:0{pad_l}d}.{s_ext}")
+
+    corrupt_files = [f for f in classified if f.get("corrupt")]
+    has_valid_main = any(
+        f.get("is_primary") and not f.get("corrupt")
+        and f["role_key"] in ("cmf_all", "main_dit", "main_music", "main", "music_lm")
+        for f in classified
+    )
+
+    # Dosyaları role göre düzenli sırala: Bozuk / Uyumsuz üste, sonra Ana -> VAE -> Text Encoder -> Codec -> LoRA -> Config
     role_rank = {
         "cmf_all": 0, "main_dit": 1, "main_music": 1, "main": 1,
         "music_lm": 2, "vae": 3, "audio_codec": 3, "t5": 4, "vlm_encoder": 4,
         "mmproj": 4, "clip_l": 5, "clip_g": 5, "clip_vision": 6, "controlnet": 7, "lora": 8, "upscaler": 9, "prompt_upsampler": 9, "config": 10
     }
-    classified.sort(key=lambda x: (not x.get("compatible", True), role_rank.get(x["role_key"], 99), -x["size_bytes"], x["filename"].lower()))
+    classified.sort(key=lambda x: (not x.get("corrupt", False), not x.get("compatible", True), role_rank.get(x["role_key"], 99), -x["size_bytes"], x["filename"].lower()))
 
     # Muhtemel HF repo tahmini (publisher/model_folder)
     guessed_repo = f"{publisher}/{model_folder}" if (publisher and model_folder) else ""
@@ -1191,6 +1253,7 @@ def analyze_media_bundle(
     return {
         "is_bundle": True,
         "has_main_model": has_main_model,
+        "has_valid_main": has_valid_main,
         "is_companion_pack": is_companion_pack,
         "companion_pack_label": companion_pack_label,
         "name": display_name,
@@ -1215,7 +1278,10 @@ def analyze_media_bundle(
         "missing_count": len(missing),
         "incompatible_files": incompatible_files,
         "incompatible_count": len(incompatible_files),
-        "is_ready": has_main_model and len(missing) == 0,
+        "corrupt_files": corrupt_files,
+        "corrupt_count": len(corrupt_files),
+        "missing_shards": missing_shards,
+        "is_ready": has_main_model and has_valid_main and len(missing) == 0 and len(corrupt_files) == 0 and len(missing_shards) == 0,
     }
 
 

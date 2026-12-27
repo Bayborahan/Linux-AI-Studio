@@ -20,6 +20,7 @@ from core.web_tools import (
     web_deep_research,
 )
 from core.youtube_player import (
+    build_youtube_embed_url,
     canonical_youtube_url,
     extract_youtube_video_id,
     is_youtube_url,
@@ -147,6 +148,19 @@ class TestYouTubeStreamResolver(unittest.TestCase):
         self.assertEqual(body, b"FAKE_MP4_OK!")
         self.assertEqual(seen_headers.get("User-Agent"), "CustomYTAgent/1.0")
         self.assertEqual(seen_headers.get("Range"), "bytes=0-11")
+
+    def test_youtube_local_embed_page_serves_iframe_with_referrer(self):
+        import urllib.request
+
+        embed_u = build_youtube_embed_url("https://youtu.be/dQw4w9WgXcQ", lang="tr", autoplay=True)
+        self.assertTrue(embed_u.startswith("http://127.0.0.1:"))
+        self.assertIn("/embed/dQw4w9WgXcQ", embed_u)
+        with urllib.request.urlopen(embed_u, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            html = resp.read().decode("utf-8")
+        self.assertIn("https://www.youtube.com/embed/dQw4w9WgXcQ", html)
+        self.assertIn("strict-origin-when-cross-origin", html)
+        self.assertIn("allowfullscreen", html)
 
     def test_deep_research_includes_youtube_videos_and_tool_registered(self):
         self.assertIn("play_youtube_video", LIBRARY_WEB_TOOL_NAMES)

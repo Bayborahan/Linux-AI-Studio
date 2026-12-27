@@ -946,7 +946,7 @@ class VideoStudioView(QWidget):
             self.status_lbl.setText("⚠ Sağ panelden bir video modeli seçin (veya Hugging Face'ten Wan 2.2 / LTX-2 indirin).")
             return
         b_chk = check_bundle_missing_components(cfg.get("folder_path", ""), "video")
-        if b_chk and b_chk.get("missing_components"):
+        if b_chk and (b_chk.get("missing_components") or b_chk.get("corrupt_files") or b_chk.get("missing_shards")):
             dlg = MissingComponentsDialog(b_chk, "video", self.download_manager, parent=self)
             dlg.open_downloads_requested.connect(self.open_downloads_requested.emit)
             dlg.exec()

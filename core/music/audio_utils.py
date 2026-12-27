@@ -50,31 +50,36 @@ def extract_waveform_and_duration(audio_path: str, num_bars: int = WAVEFORM_BARS
                 fr = wf.getframerate() or 44100
                 nframes = wf.getnframes()
                 duration_sec = nframes / float(fr)
-                if sw == 2 and nframes >= num_bars:
+                if sw in (2, 3, 4) and nframes >= num_bars:
+                    import numpy as np
                     seg_frames = nframes // num_bars
                     sample_frames = min(seg_frames, 3072)
                     bins = []
+                    frame_b = sw * nch
                     for i in range(num_bars):
                         wf.setpos(i * seg_frames)
                         raw = wf.readframes(sample_frames)
-                        if not raw:
+                        usable = len(raw) - (len(raw) % frame_b)
+                        if usable <= 0:
                             bins.append(0.0)
                             continue
-                        arr = array.array("h")
-                        arr.frombytes(raw[: len(raw) - (len(raw) % 2)])
-                        mono = arr[::nch]
-                        if not mono:
+                        raw = raw[:usable]
+                        if sw == 2:
+                            vals = np.frombuffer(raw, dtype="<i2").astype(np.float32)[::nch] / 32768.0
+                        elif sw == 3:
+                            b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)[::nch]
+                            vals = (
+                                b[:, 0].astype(np.int32)
+                                | (b[:, 1].astype(np.int32) << 8)
+                                | (b[:, 2].astype(np.int8).astype(np.int32) << 16)
+                            ).astype(np.float32) / 8388608.0
+                        else:
+                            vals = np.frombuffer(raw, dtype="<i4").astype(np.float32)[::nch] / 2147483648.0
+                        if vals.size == 0:
                             bins.append(0.0)
                             continue
-                        sq_sum = 0.0
-                        peak = 0
-                        for x in mono:
-                            ax = -x if x < 0 else x
-                            if ax > peak:
-                                peak = ax
-                            sq_sum += ax * ax
-                        rms = math.sqrt(sq_sum / len(mono)) / 32768.0
-                        pk = peak / 32768.0
+                        rms = float(np.sqrt(np.mean(vals * vals)))
+                        pk = float(np.max(np.abs(vals)))
                         bins.append(0.62 * rms + 0.38 * pk)
                     return _normalize_waveform_bins(bins), round(duration_sec, 2)
         except Exception:
@@ -275,11 +280,12 @@ def process_audio_mastering(
     stereo_width: float = 1.0,
     reverb_amt: float = 0.0,
     speed_rate: float = 1.0,
+    pitch_semitones: float = 0.0,
     normalize_lufs: bool = False,
     total_duration: float = 0.0,
     metadata: dict = None,
 ) -> tuple:
-    """FFmpeg DSP zinciri ile yıkıcı olmayan Mastering, 3-Bant EQ, Trim, Fade, Stereo, Reverb ve Tempo uygular."""
+    """FFmpeg DSP zinciri ile yıkıcı olmayan Mastering, 3-Bant EQ, Trim, Fade, Stereo, Reverb, Pitch Shift ve Tempo uygular."""
     import shutil
     import subprocess
 
@@ -317,7 +323,23 @@ def process_audio_mastering(
         af.append(f"aecho=0.82:0.86:55|110:{dec1}|{dec2}")
 
     sp = max(0.5, min(2.0, float(speed_rate or 1.0)))
-    if abs(sp - 1.0) >= 0.02:
+    semi = max(-12.0, min(12.0, float(pitch_semitones or 0.0)))
+    if abs(semi) >= 0.1:
+        # Yarım ton (Pitch Shift): hızı bozmadan perdeyi kaydır (asetrate + aresample + telafi atempo)
+        pitch_ratio = 2.0 ** (semi / 12.0)
+        new_sr = max(11025, min(192000, int(round(44100 * pitch_ratio))))
+        af.append(f"aresample=44100,asetrate={new_sr},aresample=44100")
+        eff_tempo = sp / pitch_ratio
+        # atempo filtresi 0.5..2.0 aralığı ister -> büyük kaymalarda zincirle
+        while eff_tempo > 2.0:
+            af.append("atempo=2.0")
+            eff_tempo /= 2.0
+        while eff_tempo < 0.5:
+            af.append("atempo=0.5")
+            eff_tempo /= 0.5
+        if abs(eff_tempo - 1.0) >= 0.01:
+            af.append(f"atempo={eff_tempo:.4f}")
+    elif abs(sp - 1.0) >= 0.02:
         af.append(f"atempo={sp:.2f}")
 
     eff_dur = (end_s - start_s) if (end_s > start_s + 0.5) else max(0.0, float(total_duration or 0.0) - start_s)

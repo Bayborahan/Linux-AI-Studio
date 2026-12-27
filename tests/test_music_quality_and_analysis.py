@@ -73,6 +73,44 @@ class TestMusicQualityAndAnalysis(unittest.TestCase):
         c4 = detect_prompt_conflicts("melodic techno, 126 bpm, instrumental", "[Intro]\n\n[Drop]\n\n[Outro]", bpm=126, vocal_mode="instrumental", target_dur=120)
         self.assertEqual([c for c in c4 if c["severity"] == "warn"], [])
 
+    def test_live_stem_mixer_byte_alignment_smooth_gain_and_soft_limiter(self):
+        from core.music.stem_mixer import LiveStemMixer, soft_limit_stereo
+
+        # 1) Soft limiter: <= 0.88 birebir şeffaf, > 1.5 aşırı kazançta sert kırpma yerine pürüzsüz sınırlama + NaN koruması
+        x = np.array([[0.25, -0.5], [2.5, -3.0], [np.nan, np.inf]], dtype=np.float32)
+        lim = soft_limit_stereo(x)
+        self.assertAlmostEqual(float(lim[0, 0]), 0.25, places=5)
+        self.assertAlmostEqual(float(lim[0, 1]), -0.5, places=5)
+        self.assertTrue(0.90 < float(lim[1, 0]) <= 0.991)
+        self.assertTrue(-0.991 <= float(lim[1, 1]) < -0.90)
+        self.assertEqual(float(lim[2, 0]), 0.0)
+        self.assertTrue(np.isfinite(lim).all())
+
+        # 2) LiveStemMixer readData(maxlen) ASLA maxlen'i aşmamalı ve HER ZAMAN 4 bayt katı döndürmeli
+        mixer = LiveStemMixer()
+        sr = 44100
+        t = np.linspace(0, 1.0, sr, endpoint=False, dtype=np.float32)
+        tone = np.stack([0.8 * np.sin(2 * np.pi * 440.0 * t), 0.8 * np.sin(2 * np.pi * 440.0 * t)], axis=1)
+        mixer._stems = {"vocals": tone.copy(), "bass": tone.copy(), "drums": tone.copy(), "other": tone.copy()}
+        mixer.n_frames = sr
+        mixer._mix_state = {k: {"gain": 1.0, "mute": False, "solo": False} for k in mixer._stems}
+        mixer._cur_gains = {k: 1.0 for k in mixer._stems}
+        mixer._is_playing = True
+        mixer._master_vol = 1.0
+        mixer._cur_master = 1.0
+
+        for bad_maxlen in (0, 1, 2, 3, 4, 7, 15, 255, 512, 513, 1022, 1023, 1024, 2049):
+            chunk = mixer._render_next_pcm_bytes(bad_maxlen)
+            self.assertLessEqual(len(chunk), bad_maxlen, f"Overflow for maxlen={bad_maxlen}")
+            self.assertEqual(len(chunk) % 4, 0, f"Misaligned stereo Int16 for maxlen={bad_maxlen}")
+
+        # 3) Aşırı kazanç (4 kanal x 1.8 = 5.76x) + ani sürgü değişimi yumuşak rampalanmalı ve kırpma taşması olmamalı
+        mixer.update_mix_state({k: {"gain": 1.8, "mute": False, "solo": False} for k in mixer._stems})
+        pcm_bytes = mixer._render_next_pcm_bytes(4096)
+        samples = np.frombuffer(pcm_bytes, dtype="<i2")
+        self.assertTrue(len(samples) == 2048)
+        self.assertLessEqual(int(np.max(np.abs(samples))), 32445)  # ceiling 0.99 * 32767 ~ 32439
+
 
 if __name__ == "__main__":
     unittest.main()

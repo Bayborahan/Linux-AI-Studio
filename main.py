@@ -15,7 +15,13 @@ except Exception:
 
 from PyQt6.QtWidgets import QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QStackedWidget, QSizePolicy
 from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
-from PyQt6.QtCore import Qt, QTimer, pyqtSlot
+from PyQt6.QtCore import Qt, QTimer, pyqtSlot, QCoreApplication
+try:
+    # Qt6 WebEngine OpenGL paylaşımını QApplication oluşturulmadan önce başlat
+    QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
+    import PyQt6.QtWebEngineWidgets  # noqa: F401
+except Exception:
+    pass
 
 from ui.styles import get_stylesheet
 from ui.sidebar import (
@@ -25,6 +31,7 @@ from ui.sidebar import (
     PAGE_MUSIC,
     PAGE_PHOTO,
     PAGE_VIDEO,
+    PAGE_AGENTS,
     PAGE_MODELS,
     PAGE_HF,
     PAGE_SERVER,
@@ -35,10 +42,12 @@ from ui.views.library_view import LibraryView
 from ui.views.music_view import MusicStudioView
 from ui.views.photo_view import PhotoStudioView
 from ui.views.video_view import VideoStudioView
+from ui.views.agent_studio_view import AgentStudioView
 from ui.views.models_view import ModelsView
 from ui.views.server_view import ServerView
 from ui.views.settings_view import SettingsView
 from ui.views.hf_view import HuggingFaceView
+from ui.widgets.agent_studio.jarvis_overlay import JarvisFloatingBar
 from ui.widgets.mini_player_bar import PersistentMiniPlayerBar
 from core.library import LibraryManager
 from core.logger import setup_logging, get_logger, install_global_excepthook
@@ -134,6 +143,17 @@ class LinuxAIStudio(QMainWindow):
         self.sidebar.set_compact(bool(self.config.get("sidebar_compact", False)), emit_signal=False)
         self.sidebar.compact_toggled.connect(lambda c: self.config.set("sidebar_compact", bool(c)))
         QShortcut(QKeySequence("Ctrl+K"), self).activated.connect(self._open_command_palette)
+        self.jarvis_bar = JarvisFloatingBar(
+            llm_engine=self.llm_engine,
+            gateway=self.api_gateway,
+            voice_controller=self.agent_view.voice_ctrl,
+            parent=self,
+        )
+        QShortcut(QKeySequence("Ctrl+Shift+Space"), self).activated.connect(self._toggle_jarvis_bar)
+        self.agent_view.open_jarvis_overlay_requested.connect(self._toggle_jarvis_bar)
+        self.agent_view.send_to_music_studio.connect(self._send_director_prompt_to_music)
+        self.agent_view.send_to_photo_studio.connect(self._send_director_prompt_to_photo)
+        i18n.language_changed.connect(self.agent_view.retranslate_ui)
         self.chat_view.studio_bridge_requested.connect(self._bridge_chat_to_studio)
         self.chat_view.studio_media_generated.connect(self._on_chat_studio_media_generated)
         self.chat_view.studio_open_result_requested.connect(self._on_chat_open_studio_result)
@@ -169,6 +189,7 @@ class LinuxAIStudio(QMainWindow):
         self.models_view.open_downloads_requested.connect(self._jump_to_hf_downloads)
         self.models_view.models_refreshed.connect(self._refresh_studio_models_only)
         self.music_view.open_downloads_requested.connect(self._jump_to_hf_downloads)
+        self.music_view.generate_album_cover_requested.connect(self._open_photo_studio_for_album_cover)
         self.photo_view.open_downloads_requested.connect(self._jump_to_hf_downloads)
         self.video_view.open_downloads_requested.connect(self._jump_to_hf_downloads)
         self.photo_view.send_to_video_i2v_requested.connect(self._send_photo_to_video_i2v)
@@ -244,6 +265,11 @@ class LinuxAIStudio(QMainWindow):
         self.music_view = MusicStudioView(llm_engine=self.llm_engine, gateway=self.api_gateway, download_manager=self.hf_view.dl_mgr)
         self.photo_view = PhotoStudioView(llm_engine=self.llm_engine, gateway=self.api_gateway, download_manager=self.hf_view.dl_mgr)
         self.video_view = VideoStudioView(llm_engine=self.llm_engine, gateway=self.api_gateway, download_manager=self.hf_view.dl_mgr)
+        self.agent_view = AgentStudioView(
+            llm_engine=self.llm_engine,
+            gateway=self.api_gateway,
+            mini_player_bar=self.mini_player_bar,
+        )
         self.models_view = ModelsView(llm_engine=self.llm_engine, download_manager=self.hf_view.dl_mgr)
         self.server_view = ServerView(llm_engine=self.llm_engine, gateway=self.api_gateway)
         self.settings_view = SettingsView(on_appearance_changed=self.apply_theme_and_font)
@@ -251,7 +277,7 @@ class LinuxAIStudio(QMainWindow):
 
         for v in (
             self.chat_view, self.library_view, self.music_view, self.photo_view, self.video_view,
-            self.models_view, self.hf_view, self.server_view, self.settings_view
+            self.agent_view, self.models_view, self.hf_view, self.server_view, self.settings_view
         ):
             self.stacked_widget.addWidget(v)
 
@@ -272,6 +298,33 @@ class LinuxAIStudio(QMainWindow):
     def _jump_to_hf_downloads(self):
         self.sidebar._handle_click(PAGE_HF)
         self.hf_view.main_tabs.setCurrentIndex(self.hf_view.downloads_tab_idx)
+
+    def _open_photo_studio_for_album_cover(self, prompt: str, track: dict):
+        self.sidebar._handle_click(PAGE_PHOTO)
+        if hasattr(self.photo_view, "prompt_text") and prompt:
+            self.photo_view.prompt_text.setPlainText(prompt)
+        if hasattr(self.photo_view, "status_lbl"):
+            t_name = (track or {}).get("title", "")
+            self.photo_view.status_lbl.setText(
+                i18n.pick(
+                    f"🎨 '{t_name}' albüm kapağı istemi hazır! Görsel üretip Müzik Klibi penceresinden seçebilirsiniz.",
+                    f"🎨 Album cover prompt ready for '{t_name}'! Generate it and select it in the Music Video dialog.",
+                )
+            )
+
+    def _toggle_jarvis_bar(self):
+        if hasattr(self, "jarvis_bar"):
+            self.jarvis_bar.toggle_overlay()
+
+    def _send_director_prompt_to_music(self, prompt_text: str):
+        self.sidebar._handle_click(PAGE_MUSIC)
+        if hasattr(self.music_view, "prompt_text") and prompt_text:
+            self.music_view.prompt_text.setPlainText(prompt_text)
+
+    def _send_director_prompt_to_photo(self, prompt_text: str):
+        self.sidebar._handle_click(PAGE_PHOTO)
+        if hasattr(self.photo_view, "prompt_text") and prompt_text:
+            self.photo_view.prompt_text.setPlainText(prompt_text)
 
     def _open_library_media_in_chat(self, payload: dict):
         self.sidebar._handle_click(PAGE_CHAT)
@@ -649,6 +702,14 @@ class LinuxAIStudio(QMainWindow):
         ]
         actions.extend([
             {
+                "id": "act_jarvis",
+                "category": cat_act,
+                "title": i18n.pick("Jarvis Yüzen Komut Çubuğu (Ctrl+Shift+Space)", "Jarvis Floating Command Bar (Ctrl+Shift+Space)"),
+                "subtitle": i18n.pick("Sesli asistan, ekran analizi ve hızlı soru", "Voice assistant, screen vision & quick ask"),
+                "keywords": "jarvis voice ses ekran screen spotlight overlay ajan agent",
+                "callback": self._toggle_jarvis_bar,
+            },
+            {
                 "id": "act_new_chat",
                 "category": cat_act,
                 "title": i18n.pick("Yeni Sohbet Başlat", "Start New Chat"),
@@ -737,6 +798,8 @@ class LinuxAIStudio(QMainWindow):
                 _safe(eng.stop_generation)
         if hasattr(self, "mini_player_bar"):
             _safe(self.mini_player_bar.stop_and_hide)
+        if hasattr(self, "agent_view"):
+            _safe(self.agent_view.shutdown)
         if hasattr(self, "hf_view"):
             _safe(self.hf_view.shutdown)
         _safe(self.api_gateway.stop)

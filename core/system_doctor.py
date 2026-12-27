@@ -225,3 +225,55 @@ def run_system_doctor(focus: str = "all") -> dict:
             report["engines"] = eng
 
     return report
+
+
+def collect_system_doctor_snapshot() -> dict:
+    """Ajan Studio ve Telegram köprüsü için standartlaştırılmış sistem sağlık özeti döndürür."""
+    snap = run_system_doctor("all")
+    snap["ram"] = dict(snap.get("memory") or {})
+    temps = snap.get("temperatures") or {}
+    gpu_temp = 0.0
+    for chip, entries in temps.items():
+        if isinstance(entries, list) and any(k in chip.lower() for k in ("amdgpu", "nvidia", "radeon", "nouveau", "gpu")):
+            for e in entries:
+                gpu_temp = max(gpu_temp, float(e.get("current_c") or 0.0))
+    for g in (snap.get("gpus") or []):
+        if "temp_c" not in g:
+            g["temp_c"] = round(gpu_temp, 1)
+    return snap
+
+
+def format_system_doctor_markdown(snap: dict) -> str:
+    """Sistem Doktoru raporunu okunabilir Markdown özetine dönüştürür."""
+    if not isinstance(snap, dict):
+        return "Sistem verisi alınamadı."
+    sys_i = snap.get("system") or {}
+    mem = snap.get("memory") or snap.get("ram") or {}
+    lines = [
+        f"## 🩺 Linux Sistem Doktoru ({snap.get('timestamp', '')})",
+        f"- **Sistem:** {sys_i.get('os', '')} ({sys_i.get('cpu_cores', 0)} çekirdek)",
+        f"- **CPU Kullanımı:** %{snap.get('cpu_percent', 0)}",
+    ]
+    if mem:
+        lines.append(
+            f"- **RAM:** {mem.get('used_gb', 0)} / {mem.get('total_gb', 0)} GB (%{mem.get('percent', 0)}) • "
+            f"Swap: {mem.get('swap_used_gb', 0)} / {mem.get('swap_total_gb', 0)} GB"
+        )
+    gpus = snap.get("gpus") or []
+    if gpus:
+        for g in gpus:
+            t_str = f" • {g['temp_c']}°C" if g.get("temp_c") else ""
+            lines.append(f"- **GPU:** {g.get('name', 'GPU')} ({g.get('effective_vram_gb', 0)} GB{t_str})")
+    disks = snap.get("disks") or []
+    if disks:
+        lines.append("\n### Diskler")
+        for d in disks[:6]:
+            lines.append(f"- `{d.get('mount', '/')}`: {d.get('used_gb', 0)} / {d.get('total_gb', 0)} GB (%{d.get('percent', 0)})")
+    warns = snap.get("warnings") or []
+    if warns:
+        lines.append("\n### ⚠ Uyarılar")
+        for w in warns:
+            lines.append(f"- {w}")
+    else:
+        lines.append("\n✅ Kritik sistem uyarısı tespit edilmedi.")
+    return "\n".join(lines)

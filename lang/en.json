@@ -7,6 +7,7 @@
     "music": "Music Studio",
     "photo": "Photo Studio",
     "video": "Video Studio",
+    "agents": "Agent Studio",
     "models": "Models",
     "hf": "Hugging Face",
     "server": "Server",
@@ -373,7 +374,9 @@
     "card_fav_tip": "Favorite",
     "card_stems_tip": "Toggle Instrument Stems & MIDI Piano Roll Drawer",
     "card_info_tip": "Show / Hide Prompt & Lyrics Details",
-    "card_master_tip": "Studio Mastering, 3-Band EQ & Trim",
+    "card_master_tip": "Studio Mastering, 3-Band EQ, Pitch Shift & Trim",
+    "card_loop_tip": "Seamless Loop & DJ Crossfade Mixtape",
+    "card_clip_tip": "Album Cover & Music Video (Visualizer MP4)",
     "card_analyze_tip": "Extract MIDI/ABC Score, Lyrics & Style from this Track",
     "card_remix_tip": "Load settings into left panel (Remix)",
     "card_ref_tip": "Use as Cover / Extend Reference Audio",
@@ -392,7 +395,19 @@
     "stems_bounce_tip": "Save current Solo/Mute/Gain mix as a new track in your library",
     "stems_mode_6": "6 Stems (Pro)",
     "stems_mode_4": "4 Stems (Fast)",
-    "stems_midi_dl": "Save .mid"
+    "stems_midi_dl": "Save .mid",
+    "btn_mixtape": "DJ Mixtape",
+    "btn_mixtape_tip": "Merge multiple tracks into one set with smooth DJ crossfade transitions",
+    "spectrum_tip": "Live 24-Band FFT Frequency Spectrum & Stereo VU Monitor",
+    "loop_mix_title": "Seamless Loop & DJ Mixtape Studio",
+    "btn_create_loop": "Create Seamless Loop WAV",
+    "tab_seamless_loop": "Seamless Loop",
+    "btn_merge_mix": "Merge with Crossfade & Add to Library",
+    "tab_dj_mix": "DJ Crossfade Mixtape",
+    "video_export_title": "Album Cover & Music Video (Visualizer MP4)",
+    "btn_ai_cover": "Generate AI Cover in Photo Studio",
+    "btn_embed_cover": "Embed Cover into Audio Metadata (ID3/FLAC)",
+    "btn_render_mp4": "Render MP4 Video"
   },
   "video": {
     "title": "Video Studio",
@@ -430,7 +445,10 @@
     "tab_video": "Video Models",
     "tab_music": "Music / TTS Models",
     "empty_msg": "No model files found in this category yet.",
-    "tab_cortiq": "Cortiq (.cmf)"
+    "tab_cortiq": "Cortiq (.cmf)",
+    "corrupt_banner_title": "⚠ Corrupt / Missing Model Files Detected ({count})",
+    "btn_redownload_all_corrupt": "Re-Download All",
+    "btn_redownload_file": "Re-Download"
   },
   "hf": {
     "title": "Hugging Face Model Hub",
@@ -1031,5 +1049,24 @@
     "sort_recent": "Newest First",
     "no_items_in_cat": "No indexed files in this category yet.",
     "browse_hdr": "📂 Showing {n} files in this category:"
+  },
+  "agents": {
+    "title": "Agent Studio — Visual Flows & Jarvis",
+    "open_jarvis_bar": "Jarvis Bar (Ctrl+Shift+Space)",
+    "tab_flows": "Flow Studio",
+    "tab_jarvis": "Jarvis Voice & Vision",
+    "tab_brain": "Second Brain (RAG)",
+    "tab_bridges": "Telegram & Director",
+    "btn_new_flow": "New Flow",
+    "btn_save_flow": "Save",
+    "chk_auto_bg": "Run Automatically",
+    "btn_run_flow": "Run Flow",
+    "btn_jarvis_listen": "Listen to Jarvis (Speak)",
+    "btn_screen_vision": "See Screen & Analyze",
+    "btn_add_brain_folder": "Add Folder (Obsidian / Notes / Code)",
+    "tg_title": "Telegram Remote Jarvis Bridge",
+    "btn_tg_start": "Start Bridge",
+    "dir_title": "AI Music Video & Short Film Director",
+    "btn_dir_plan": "Generate Scene & Music Plan"
   }
 }

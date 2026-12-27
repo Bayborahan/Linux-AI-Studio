@@ -3,6 +3,7 @@ import re
 import json
 from pathlib import Path
 from core.gguf_metadata import analyze_model_file
+from core.hf.smart_helper import quick_check_model_file_integrity
 
 VALID_EXTENSIONS = (".gguf", ".cmf", ".safetensors", ".onnx", ".pt", ".pth", ".bin")
 IGNORE_FILENAMES = {
@@ -129,9 +130,12 @@ class ModelScanner:
                 try:
                     fsize = fp.stat().st_size
                 except OSError:
-                    continue
-                # Çok küçük yardımcı .bin/.pt dosyalarını ele (< 100 KB)
-                if low.endswith((".bin", ".pt", ".pth")) and fsize < 100 * 1024:
+                    if os.path.islink(fp):
+                        fsize = 0
+                    else:
+                        continue
+                # Çok küçük yardımcı .bin/.pt dosyalarını ele (0 bayt bozuk dosyaları ASLA atlama!)
+                if low.endswith((".bin", ".pt", ".pth")) and 0 < fsize < 100 * 1024:
                     continue
                 raw_files.append((fp, fsize))
 
@@ -162,7 +166,7 @@ class ModelScanner:
         cache_dirty = False
         models = []
 
-        def _get_or_analyze(fp: Path, total_sz: int, parts_cnt: int = 1) -> dict:
+        def _get_or_analyze(fp: Path, total_sz: int, parts_cnt: int = 1, missing_shards: list = None, corrupt_parts: list = None) -> dict:
             nonlocal cache_dirty
             paired_mm = cls._find_matching_mmproj(fp, mmproj_by_dir)
             pub, m_folder, q_folder = cls._extract_hierarchy(root_path, fp)
@@ -170,7 +174,13 @@ class ModelScanner:
                 mtime = int(fp.stat().st_mtime)
             except OSError:
                 mtime = 0
-            ckey = f"v7|{fp}|{category}|{mtime}|{total_sz}|{paired_mm}|{pub}|{m_folder}|{q_folder}|{parts_cnt}"
+            ok_int, c_code, c_reason = quick_check_model_file_integrity(fp)
+            if corrupt_parts:
+                ok_int = False
+                c_code = corrupt_parts[0][1]
+                c_reason = f"{os.path.basename(corrupt_parts[0][0])}: {corrupt_parts[0][2]}"
+            m_shards = list(missing_shards or [])
+            ckey = f"v8|{fp}|{category}|{mtime}|{total_sz}|{paired_mm}|{pub}|{m_folder}|{q_folder}|{parts_cnt}|{ok_int}|{c_code}|{len(m_shards)}"
             cached = cache.get(ckey)
             if isinstance(cached, dict):
                 info = dict(cached)
@@ -187,6 +197,11 @@ class ModelScanner:
                 )
                 if parts_cnt > 1:
                     info["parts_count"] = parts_cnt
+                info["corrupt"] = not ok_int
+                info["corrupt_code"] = "" if ok_int else c_code
+                info["corrupt_reason"] = "" if ok_int else c_reason
+                info["missing_shards"] = m_shards
+                info["guessed_repo"] = f"{pub}/{m_folder}" if (pub and m_folder) else ""
                 cache[ckey] = info
                 cache_dirty = True
             return info
@@ -194,11 +209,25 @@ class ModelScanner:
         for fp, fsize in standalone_files:
             models.append(_get_or_analyze(fp, fsize, parts_cnt=1))
 
-        for _, parts in split_groups.items():
+        for (_, stem_l, ext_l), parts in split_groups.items():
             parts.sort(key=lambda x: x[0])
             first_fp = parts[0][1]
             total_sz = sum(sz for _, _, sz in parts)
-            models.append(_get_or_analyze(first_fp, total_sz, parts_cnt=len(parts)))
+            m0 = split_pattern.match(first_fp.name)
+            m_shards = []
+            if m0:
+                orig_stem, pad_len, tot_n, orig_ext = m0.group(1), len(m0.group(2)), int(m0.group(3)), m0.group(4)
+                found_idxs = {idx for idx, _, _ in parts}
+                if 1 < tot_n <= 128:
+                    for idx_i in range(1, tot_n + 1):
+                        if idx_i not in found_idxs:
+                            m_shards.append(f"{orig_stem}-{idx_i:0{pad_len}d}-of-{tot_n:0{pad_len}d}.{orig_ext}")
+            c_parts = []
+            for _, pfp, _ in parts:
+                ok_p, pc, pr = quick_check_model_file_integrity(pfp)
+                if not ok_p:
+                    c_parts.append((str(pfp), pc, pr))
+            models.append(_get_or_analyze(first_fp, total_sz, parts_cnt=len(parts), missing_shards=m_shards, corrupt_parts=c_parts))
 
         if cache_dirty:
             cls._save_cache()
@@ -300,8 +329,11 @@ class ModelScanner:
                 try:
                     fsize = fp.stat().st_size
                 except OSError:
-                    continue
-                if low.endswith((".bin", ".pt", ".pth")) and fsize < 100 * 1024:
+                    if os.path.islink(fp):
+                        fsize = 0
+                    else:
+                        continue
+                if low.endswith((".bin", ".pt", ".pth")) and 0 < fsize < 100 * 1024:
                     continue
 
                 try:

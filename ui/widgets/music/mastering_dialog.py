@@ -15,12 +15,12 @@ from core.music.audio_utils import (
 from ui.widgets.music.icons import load_svg_icon, fmt_mmss
 
 MASTERING_PRESETS = [
-    ("flat", "Flat / Reset", {"bass": 0, "mid": 0, "treble": 0, "stereo": 100, "reverb": 0, "speed": 100, "lufs": False}),
-    ("club", "Club Master (-14 LUFS)", {"bass": 3, "mid": 0, "treble": 2, "stereo": 125, "reverb": 10, "speed": 100, "lufs": True}),
-    ("warm", "Warm Analog", {"bass": 2, "mid": 1, "treble": -1, "stereo": 115, "reverb": 18, "speed": 100, "lufs": True}),
-    ("bass", "Deep Bass Boost", {"bass": 6, "mid": -1, "treble": 1, "stereo": 110, "reverb": 8, "speed": 100, "lufs": True}),
-    ("slowed", "Slowed + Reverb", {"bass": 2, "mid": 0, "treble": -2, "stereo": 135, "reverb": 55, "speed": 86, "lufs": True}),
-    ("lofi", "Lo-Fi Radio", {"bass": -2, "mid": 3, "treble": -5, "stereo": 80, "reverb": 25, "speed": 96, "lufs": True}),
+    ("flat", "Flat / Reset", {"bass": 0, "mid": 0, "treble": 0, "stereo": 100, "reverb": 0, "speed": 100, "pitch": 0, "lufs": False}),
+    ("club", "Club Master (-14 LUFS)", {"bass": 3, "mid": 0, "treble": 2, "stereo": 125, "reverb": 10, "speed": 100, "pitch": 0, "lufs": True}),
+    ("warm", "Warm Analog", {"bass": 2, "mid": 1, "treble": -1, "stereo": 115, "reverb": 18, "speed": 100, "pitch": 0, "lufs": True}),
+    ("bass", "Deep Bass Boost", {"bass": 6, "mid": -1, "treble": 1, "stereo": 110, "reverb": 8, "speed": 100, "pitch": 0, "lufs": True}),
+    ("slowed", "Slowed + Reverb", {"bass": 2, "mid": 0, "treble": -2, "stereo": 135, "reverb": 55, "speed": 86, "pitch": -2, "lufs": True}),
+    ("lofi", "Lo-Fi Radio", {"bass": -2, "mid": 3, "treble": -5, "stereo": 80, "reverb": 25, "speed": 96, "pitch": 0, "lufs": True}),
 ]
 
 
@@ -143,6 +143,7 @@ class MusicMasteringDialog(QDialog):
             ("stereo", i18n.pick("Stereo Genişlik:", "Stereo Width:"), 50, 200, 100, "%"),
             ("reverb", i18n.pick("Warm Reverb:", "Warm Reverb:"), 0, 100, 0, "%"),
             ("speed", i18n.pick("Tempo / Hız:", "Speed / Tempo:"), 70, 140, 100, "%"),
+            ("pitch", i18n.pick("Ton (Pitch Shift):", "Pitch Shift:"), -12, 12, 0, " st"),
         ]
         for row_i, (k, lbl, mn, mx, dv, suf) in enumerate(specs):
             dg.addWidget(QLabel(lbl), row_i, 0)
@@ -190,7 +191,7 @@ class MusicMasteringDialog(QDialog):
         root.addLayout(foot)
 
     def _apply_preset(self, vals: dict):
-        for k in ("bass", "mid", "treble", "stereo", "reverb", "speed"):
+        for k in ("bass", "mid", "treble", "stereo", "reverb", "speed", "pitch"):
             if k in vals and k in self._sliders:
                 self._sliders[k].setValue(int(vals[k]))
         if "lufs" in vals:
@@ -211,6 +212,7 @@ class MusicMasteringDialog(QDialog):
             "stereo_width": self._sliders["stereo"].value() / 100.0,
             "reverb_amt": self._sliders["reverb"].value() / 100.0,
             "speed_rate": self._sliders["speed"].value() / 100.0,
+            "pitch_semitones": float(self._sliders["pitch"].value()),
             "normalize_lufs": self.lufs_chk.isChecked(),
             "total_duration": self.dur_sec,
         }

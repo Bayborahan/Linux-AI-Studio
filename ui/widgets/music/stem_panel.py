@@ -208,8 +208,36 @@ class PianoRollWidget(QWidget):
         p.end()
 
 
+class _MiniVUBar(QWidget):
+    """Tek bir enstrüman kanalı için canlı ince seviye (Peak VU) çubuğu."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._level = 0.0
+        self.setFixedSize(44, 10)
+
+    def set_level(self, val: float):
+        v = max(0.0, min(1.0, float(val or 0.0)))
+        self._level = v if v >= self._level else (self._level * 0.72 + v * 0.28)
+        self.update()
+
+    def paintEvent(self, event):
+        w, h = self.width(), self.height()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(20, 26, 38, 200))
+        p.drawRoundedRect(QRectF(0, 1, w, h - 2), 3, 3)
+        fw = self._level * w
+        if fw > 0.5:
+            col = QColor("#ef4444") if self._level > 0.92 else (QColor("#f59e0b") if self._level > 0.72 else QColor("#22c55e"))
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(0, 1, fw, h - 2), 3, 3)
+        p.end()
+
+
 class StemChannelRow(QFrame):
-    """Kompakt tek enstrüman kanalı satırı: İsim + S + M + Gain + Mini Dalga Formu + WAV + Ref."""
+    """DAW Kanal Şeridi: İsim + S/M + Gain + Canlı VU + Pan + Açılır 3-Bant EQ/Reverb + Dalga Formu + WAV + Ref."""
     mix_changed = pyqtSignal()
     seek_requested = pyqtSignal(float)
     use_as_ref_requested = pyqtSignal(str)
@@ -217,13 +245,16 @@ class StemChannelRow(QFrame):
     def __init__(self, stem_info: dict, parent=None):
         super().__init__(parent)
         self.setProperty("class", "bundle-file-row")
-        self.setFixedHeight(38)
         self.info = dict(stem_info)
         self.key = stem_info["key"]
 
-        row = QHBoxLayout(self)
-        row.setContentsMargins(6, 4, 6, 4)
-        row.setSpacing(6)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 4, 6, 4)
+        outer.setSpacing(4)
+
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(5)
 
         dot = QLabel("●")
         dot.setStyleSheet(f"color: {stem_info.get('color', '#38bdf8')}; font-size: 12px;")
@@ -231,13 +262,13 @@ class StemChannelRow(QFrame):
 
         self.name_lbl = QLabel(i18n.pick(stem_info.get("label_tr", self.key), stem_info.get("label_en", self.key)))
         self.name_lbl.setProperty("role", "meter-device-name")
-        self.name_lbl.setFixedWidth(124)
+        self.name_lbl.setFixedWidth(104)
         row.addWidget(self.name_lbl)
 
         self.solo_btn = QPushButton("S")
         self.solo_btn.setProperty("class", "mini-btn")
         self.solo_btn.setCheckable(True)
-        self.solo_btn.setFixedSize(24, 24)
+        self.solo_btn.setFixedSize(22, 22)
         self.solo_btn.setToolTip(i18n.pick("Yalnızca bu kanalı dinle (Solo)", "Solo this stem"))
         self.solo_btn.toggled.connect(self._on_sm_changed)
         row.addWidget(self.solo_btn)
@@ -245,7 +276,7 @@ class StemChannelRow(QFrame):
         self.mute_btn = QPushButton("M")
         self.mute_btn.setProperty("class", "mini-btn")
         self.mute_btn.setCheckable(True)
-        self.mute_btn.setFixedSize(24, 24)
+        self.mute_btn.setFixedSize(22, 22)
         self.mute_btn.setToolTip(i18n.pick("Bu kanalı sustur (Mute)", "Mute this stem"))
         self.mute_btn.toggled.connect(self._on_sm_changed)
         row.addWidget(self.mute_btn)
@@ -253,10 +284,35 @@ class StemChannelRow(QFrame):
         self.gain_slider = QSlider(Qt.Orientation.Horizontal)
         self.gain_slider.setRange(0, 150)
         self.gain_slider.setValue(100)
-        self.gain_slider.setFixedWidth(68)
+        self.gain_slider.setFixedWidth(60)
         self.gain_slider.setToolTip(i18n.pick("Kanal Ses Seviyesi (%0–150)", "Stem Gain (0–150%)"))
         self.gain_slider.valueChanged.connect(lambda _v: self.mix_changed.emit())
         row.addWidget(self.gain_slider)
+
+        self.vu_bar = _MiniVUBar(self)
+        row.addWidget(self.vu_bar)
+
+        self.pan_slider = QSlider(Qt.Orientation.Horizontal)
+        self.pan_slider.setRange(-100, 100)
+        self.pan_slider.setValue(0)
+        self.pan_slider.setFixedWidth(48)
+        self.pan_slider.setToolTip(i18n.pick("Stereo Pan (Sol ↔ Merkez ↔ Sağ)", "Stereo Pan (Left ↔ Center ↔ Right)"))
+        self.pan_slider.valueChanged.connect(self._on_pan_changed)
+        row.addWidget(self.pan_slider)
+
+        self.pan_lbl = QLabel("C")
+        self.pan_lbl.setProperty("role", "model-meta")
+        self.pan_lbl.setFixedWidth(24)
+        self.pan_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        row.addWidget(self.pan_lbl)
+
+        self.fx_btn = QPushButton("FX")
+        self.fx_btn.setProperty("class", "mini-btn")
+        self.fx_btn.setCheckable(True)
+        self.fx_btn.setFixedSize(28, 22)
+        self.fx_btn.setToolTip(i18n.pick("Kanal 3-Bant EQ (Bas/Orta/Tiz) ve Reverb Send aç/kapat", "Toggle Channel 3-Band EQ & Reverb Send"))
+        self.fx_btn.toggled.connect(self._toggle_fx_strip)
+        row.addWidget(self.fx_btn)
 
         self.wf = MiniStemWaveform(stem_info.get("peaks"), stem_info.get("color", "#38bdf8"), parent=self)
         self.wf.seek_requested.connect(self.seek_requested.emit)
@@ -279,12 +335,111 @@ class StemChannelRow(QFrame):
         b_ref.setToolTip(i18n.pick("Bu kanalı Cover/Extend Referans Sesi yap", "Use this stem as Reference Audio"))
         b_ref.clicked.connect(lambda: self.use_as_ref_requested.emit(self.info["path"]))
         row.addWidget(b_ref)
+        outer.addLayout(row)
+
+        # Açılır / Kapanır Kanal FX & 3-Bant EQ Şeridi
+        self.fx_strip = QWidget()
+        self.fx_strip.setVisible(False)
+        fx_l = QHBoxLayout(self.fx_strip)
+        fx_l.setContentsMargins(16, 2, 4, 2)
+        fx_l.setSpacing(6)
+
+        self.eq_low_lbl = QLabel(i18n.pick("Bas:", "Low:"))
+        self.eq_low_lbl.setProperty("role", "model-meta")
+        self.eq_low_sl = QSlider(Qt.Orientation.Horizontal); self.eq_low_sl.setRange(-12, 12); self.eq_low_sl.setValue(0); self.eq_low_sl.setFixedWidth(58)
+        self.eq_low_sl.valueChanged.connect(lambda _v: self.mix_changed.emit())
+
+        self.eq_mid_lbl = QLabel(i18n.pick("Orta:", "Mid:"))
+        self.eq_mid_lbl.setProperty("role", "model-meta")
+        self.eq_mid_sl = QSlider(Qt.Orientation.Horizontal); self.eq_mid_sl.setRange(-12, 12); self.eq_mid_sl.setValue(0); self.eq_mid_sl.setFixedWidth(58)
+        self.eq_mid_sl.valueChanged.connect(lambda _v: self.mix_changed.emit())
+
+        self.eq_hi_lbl = QLabel(i18n.pick("Tiz:", "High:"))
+        self.eq_hi_lbl.setProperty("role", "model-meta")
+        self.eq_hi_sl = QSlider(Qt.Orientation.Horizontal); self.eq_hi_sl.setRange(-12, 12); self.eq_hi_sl.setValue(0); self.eq_hi_sl.setFixedWidth(58)
+        self.eq_hi_sl.valueChanged.connect(lambda _v: self.mix_changed.emit())
+
+        self.rev_lbl = QLabel("Rev:")
+        self.rev_lbl.setProperty("role", "model-meta")
+        self.rev_sl = QSlider(Qt.Orientation.Horizontal); self.rev_sl.setRange(0, 100); self.rev_sl.setValue(0); self.rev_sl.setFixedWidth(58)
+        self.rev_sl.valueChanged.connect(lambda _v: self.mix_changed.emit())
+
+        self.fx_reset_btn = QPushButton(i18n.pick("Sıfırla", "Reset"))
+        self.fx_reset_btn.setProperty("class", "mini-btn")
+        self.fx_reset_btn.clicked.connect(self.reset_fx)
+
+        for w in (
+            self.eq_low_lbl, self.eq_low_sl,
+            self.eq_mid_lbl, self.eq_mid_sl,
+            self.eq_hi_lbl, self.eq_hi_sl,
+            self.rev_lbl, self.rev_sl,
+        ):
+            fx_l.addWidget(w)
+        fx_l.addStretch()
+        fx_l.addWidget(self.fx_reset_btn)
+        outer.addWidget(self.fx_strip)
+
+    def _toggle_fx_strip(self, checked: bool):
+        self.fx_strip.setVisible(bool(checked))
+
+    def _on_pan_changed(self, v: int):
+        if abs(v) < 4:
+            self.pan_lbl.setText("C")
+        elif v < 0:
+            self.pan_lbl.setText(f"L{abs(v) // 10}")
+        else:
+            self.pan_lbl.setText(f"R{v // 10}")
+        self.mix_changed.emit()
+
+    def reset_fx(self):
+        for sl in (self.pan_slider, self.eq_low_sl, self.eq_mid_sl, self.eq_hi_sl, self.rev_sl):
+            sl.blockSignals(True)
+            sl.setValue(0)
+            sl.blockSignals(False)
+        self.pan_lbl.setText("C")
+        self.mix_changed.emit()
+
+    def apply_state(self, state: dict, emit_change: bool = False):
+        st = state or {}
+        for w in (self.solo_btn, self.mute_btn, self.gain_slider, self.pan_slider, self.eq_low_sl, self.eq_mid_sl, self.eq_hi_sl, self.rev_sl):
+            w.blockSignals(True)
+        self.solo_btn.setChecked(bool(st.get("solo", False)))
+        self.mute_btn.setChecked(bool(st.get("mute", False)))
+        self.gain_slider.setValue(int(round(float(st.get("gain", 1.0)) * 100)))
+        pan_i = int(round(float(st.get("pan", 0.0)) * 100))
+        self.pan_slider.setValue(max(-100, min(100, pan_i)))
+        self.eq_low_sl.setValue(int(round(float(st.get("eq_low", 0.0)))))
+        self.eq_mid_sl.setValue(int(round(float(st.get("eq_mid", 0.0)))))
+        self.eq_hi_sl.setValue(int(round(float(st.get("eq_high", 0.0)))))
+        self.rev_sl.setValue(int(round(float(st.get("reverb", 0.0)) * 100)))
+        for w in (self.solo_btn, self.mute_btn, self.gain_slider, self.pan_slider, self.eq_low_sl, self.eq_mid_sl, self.eq_hi_sl, self.rev_sl):
+            w.blockSignals(False)
+        self.solo_btn.setStyleSheet("background-color: #ca8a04; color: #ffffff; font-weight: 700;" if self.solo_btn.isChecked() else "")
+        self.mute_btn.setStyleSheet("background-color: #dc2626; color: #ffffff; font-weight: 700;" if self.mute_btn.isChecked() else "")
+        self.wf.set_muted(self.mute_btn.isChecked())
+        if abs(pan_i) < 4:
+            self.pan_lbl.setText("C")
+        elif pan_i < 0:
+            self.pan_lbl.setText(f"L{abs(pan_i) // 10}")
+        else:
+            self.pan_lbl.setText(f"R{pan_i // 10}")
+        if emit_change:
+            self.mix_changed.emit()
+
+    def set_live_level(self, level: float):
+        self.vu_bar.set_level(level)
 
     def retranslate_ui(self):
         self.name_lbl.setText(i18n.pick(self.info.get("label_tr", self.key), self.info.get("label_en", self.key)))
         self.solo_btn.setToolTip(i18n.pick("Yalnızca bu kanalı dinle (Solo)", "Solo this stem"))
         self.mute_btn.setToolTip(i18n.pick("Bu kanalı sustur (Mute)", "Mute this stem"))
         self.gain_slider.setToolTip(i18n.pick("Kanal Ses Seviyesi (%0–150)", "Stem Gain (0–150%)"))
+        self.pan_slider.setToolTip(i18n.pick("Stereo Pan (Sol ↔ Merkez ↔ Sağ)", "Stereo Pan (Left ↔ Center ↔ Right)"))
+        self.fx_btn.setToolTip(i18n.pick("Kanal 3-Bant EQ (Bas/Orta/Tiz) ve Reverb Send aç/kapat", "Toggle Channel 3-Band EQ & Reverb Send"))
+        self.eq_low_lbl.setText(i18n.pick("Bas:", "Low:"))
+        self.eq_mid_lbl.setText(i18n.pick("Orta:", "Mid:"))
+        self.eq_hi_lbl.setText(i18n.pick("Tiz:", "High:"))
+        self.fx_reset_btn.setText(i18n.pick("Sıfırla", "Reset"))
         self.b_wav.setToolTip(i18n.pick("Bu kanalı WAV olarak kaydet", "Save this stem as WAV"))
         self.b_ref.setToolTip(i18n.pick("Bu kanalı Cover/Extend Referans Sesi yap", "Use this stem as Reference Audio"))
 
@@ -295,10 +450,16 @@ class StemChannelRow(QFrame):
         self.mix_changed.emit()
 
     def get_state(self) -> dict:
+        pan_val = self.pan_slider.value() / 100.0
         return {
             "gain": self.gain_slider.value() / 100.0,
             "mute": self.mute_btn.isChecked(),
             "solo": self.solo_btn.isChecked(),
+            "pan": 0.0 if abs(pan_val) < 0.04 else pan_val,
+            "eq_low": float(self.eq_low_sl.value()),
+            "eq_mid": float(self.eq_mid_sl.value()),
+            "eq_high": float(self.eq_hi_sl.value()),
+            "reverb": self.rev_sl.value() / 100.0,
         }
 
     def set_progress(self, ratio: float):
@@ -357,6 +518,16 @@ class TrackStemMidiDrawer(QFrame):
         self.mode_combo.setToolTip(i18n.pick("4 Stem: Vokal, Davul, Bas, Enstrüman\n6 Stem: Vokal, Kick, Snare/Zil, Bas, Piyano/Akor, Synth/Gitar", "Choose 4-Stem or 6-Stem separation"))
         top.addWidget(self.mode_combo)
 
+        self.engine_combo = QComboBox()
+        self.engine_combo.setFixedWidth(106)
+        self.engine_combo.addItem(i18n.pick("DSP (Hızlı)", "DSP (Fast)"), "dsp")
+        self.engine_combo.addItem(i18n.pick("Demucs AI", "Demucs AI"), "demucs")
+        self.engine_combo.setToolTip(i18n.pick(
+            "DSP (Hızlı): Ek kurulum olmadan anında çalışır.\nDemucs AI: Sistemde kuruluysa (pip install demucs) nöral stüdyo ayrıştırma yapar.",
+            "DSP (Fast): Zero-dependency instant separation.\nDemucs AI: Neural studio separation if 'demucs' is installed."
+        ))
+        top.addWidget(self.engine_combo)
+
         self.run_btn = QPushButton(i18n.pick("Ayrıştır", "Separate"))
         self.run_btn.setProperty("class", "primary-btn")
         self.run_btn.setIcon(load_svg_icon("music_stems.svg", "#ffffff", 13))
@@ -383,12 +554,35 @@ class TrackStemMidiDrawer(QFrame):
         self.tabs.setProperty("class", "drawer-tabs")
         self.tabs.setVisible(False)
 
-        # Sekme 1: Enstrüman Kanalları (kompakt, boşluksuz)
+        # Sekme 1: Enstrüman Kanalları + Tek Tık DAW Miks Presetleri
         t_stems = QWidget()
-        self.stems_layout = QVBoxLayout(t_stems)
-        self.stems_layout.setContentsMargins(4, 6, 4, 4)
+        t_stems_outer = QVBoxLayout(t_stems)
+        t_stems_outer.setContentsMargins(4, 6, 4, 4)
+        t_stems_outer.setSpacing(6)
+
+        preset_bar = QHBoxLayout()
+        preset_bar.setSpacing(4)
+        self._preset_btns = []
+        for pkey, ptr, pen in (
+            ("karaoke", "Karaoke", "Karaoke"),
+            ("acapella", "Acapella", "Acapella"),
+            ("bass_boost", "Bas Vurgulu", "Bass Boost"),
+            ("wide_stage", "Geniş Sahne", "Wide Stage"),
+            ("reset", "Sıfırla", "Reset"),
+        ):
+            pb = QPushButton(i18n.pick(ptr, pen))
+            pb.setProperty("class", "quick-filter-pill")
+            pb.clicked.connect(lambda _c=False, pk=pkey: self.apply_mix_preset(pk))
+            preset_bar.addWidget(pb)
+            self._preset_btns.append((pb, ptr, pen))
+        preset_bar.addStretch()
+        t_stems_outer.addLayout(preset_bar)
+
+        self.stems_layout = QVBoxLayout()
+        self.stems_layout.setContentsMargins(0, 0, 0, 0)
         self.stems_layout.setSpacing(5)
         self.stems_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        t_stems_outer.addLayout(self.stems_layout)
         self.tabs.addTab(t_stems, i18n.pick("Enstrüman Kanalları", "Instrument Stems"))
 
         # Sekme 2: Geniş & Zoomlu MIDI Piano Roll (&& ile alt çizgi hatası yok!)
@@ -464,9 +658,43 @@ class TrackStemMidiDrawer(QFrame):
             chords = self.bundle.get("chords") or []
             ch_prev = " → ".join(c["label"] for c in chords[:8]) if chords else "—"
             self.midi_meta_lbl.setText(i18n.pick(f"{len(notes)} nota  •  Akorlar: {ch_prev}", f"{len(notes)} notes  •  Chords: {ch_prev}"))
+        for pb, ptr, pen in getattr(self, "_preset_btns", []):
+            pb.setText(i18n.pick(ptr, pen))
         for row in self._stem_rows.values():
             row.retranslate_ui()
         self.piano_roll.update()
+
+    def set_channel_levels(self, levels: dict):
+        for k, row in self._stem_rows.items():
+            row.set_live_level(float((levels or {}).get(k, 0.0)))
+
+    def apply_mix_preset(self, preset_key: str):
+        if not self._stem_rows:
+            return
+        pk = str(preset_key or "reset").lower()
+        for k, row in self._stem_rows.items():
+            base = {"gain": 1.0, "mute": False, "solo": False, "pan": 0.0, "eq_low": 0.0, "eq_mid": 0.0, "eq_high": 0.0, "reverb": 0.0}
+            if pk == "karaoke":
+                if k == "vocals":
+                    base["mute"] = True
+            elif pk == "acapella":
+                if k == "vocals":
+                    base["solo"] = True
+                    base["gain"] = 1.15
+                    base["reverb"] = 0.22
+            elif pk == "bass_boost":
+                if k == "bass":
+                    base["gain"] = 1.35
+                    base["eq_low"] = 4.0
+                elif k in ("drums", "kick"):
+                    base["gain"] = 1.15
+            elif pk == "wide_stage":
+                pan_map = {"piano_mid": -0.45, "other": -0.35, "synth_high": 0.45, "percussion": 0.30, "drums": 0.15}
+                base["pan"] = pan_map.get(k, 0.0)
+                if k in ("vocals", "piano_mid", "synth_high", "other"):
+                    base["reverb"] = 0.22
+            row.apply_state(base, emit_change=False)
+        self._on_any_mix_changed()
 
     def _set_piano_zoom(self, factor: int):
         self._zoom_factor = max(1, int(factor))
@@ -507,12 +735,14 @@ class TrackStemMidiDrawer(QFrame):
         if self._worker and self._worker.isRunning():
             return
         n_st = int(self.mode_combo.currentData() or 6)
+        eng_mode = str(self.engine_combo.currentData() or "dsp")
         self.run_btn.setEnabled(False)
         self.mode_combo.setEnabled(False)
+        self.engine_combo.setEnabled(False)
         self.pbar.setVisible(True)
         self.pbar.setValue(5)
         self.pbar.setFormat(i18n.pick(f"{n_st}-Kanal ayrıştırma başlatılıyor...", f"Starting {n_st}-Stem separation..."))
-        self._worker = StemMidiExtractionWorker(self.track, num_stems=n_st, parent=self)
+        self._worker = StemMidiExtractionWorker(self.track, num_stems=n_st, engine_mode=eng_mode, parent=self)
         self._worker.progress.connect(self._on_prog, Qt.ConnectionType.QueuedConnection)
         self._worker.finished_bundle.connect(self._on_done, Qt.ConnectionType.QueuedConnection)
         self._worker.start()
@@ -526,6 +756,7 @@ class TrackStemMidiDrawer(QFrame):
     def _on_done(self, ok: bool, msg: str, bundle: dict):
         self.run_btn.setEnabled(True)
         self.mode_combo.setEnabled(True)
+        self.engine_combo.setEnabled(True)
         self.pbar.setVisible(False)
         if not ok or not bundle:
             self.badge_lbl.setText(f"⚠ {msg}")

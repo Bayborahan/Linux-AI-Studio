@@ -68,6 +68,49 @@ class LLMDrawerMixin:
         # 1. Kompakt Model Özeti
         self.body_layout.addWidget(self._build_metadata_summary_box(m))
 
+        # 1b. Bozuk / 0-Bayt veya Eksik Parçalı LLM Uyarısı + Tek Tıkla Yeniden İndirme
+        if m.get("corrupt") or m.get("missing_shards"):
+            cor_llm = QFrame()
+            cor_llm.setProperty("class", "missing-warn-card")
+            cll = QVBoxLayout(cor_llm)
+            cll.setContentsMargins(10, 8, 10, 8)
+            cll.setSpacing(6)
+            cl_top = QHBoxLayout()
+            cl_title = QLabel(
+                i18n.pick("⚠ Bozuk / 0 Bayt veya Eksik Parçalı Model Dosyası", "⚠ Corrupt / 0-Byte or Missing Shard Model File")
+            )
+            cl_title.setProperty("role", "section-title")
+            cl_top.addWidget(cl_title, 1)
+
+            folder_llm = str(Path(m["path"]).parent)
+            rep_list = []
+            if m.get("corrupt"):
+                rep_list.append({"filename": Path(m["path"]).name, "path": m["path"], "format": m.get("format", "GGUF"), "quant": m.get("quant", "")})
+            for sh in (m.get("missing_shards") or []):
+                rep_list.append({"filename": sh, "path": str(Path(folder_llm) / sh), "format": m.get("format", "GGUF"), "quant": m.get("quant", "")})
+
+            rep_btn = self._make_compact_redownload_btn(
+                i18n.tr("models.btn_redownload_file", "Yeniden İndir"),
+                i18n.pick("Bozuk/eksik model dosyasını temizleyip yeniden indir", "Clean and re-download corrupt/missing model file"),
+            )
+            rep_btn.setEnabled(self.download_manager is not None and bool(rep_list))
+            rep_btn.clicked.connect(
+                lambda _c=False, its=rep_list, b=rep_btn, md=m, fdir=folder_llm: self._start_redownload_corrupt_files(its, b, md, fdir, m.get("category", "llm"))
+            )
+            cl_top.addWidget(rep_btn)
+            cll.addLayout(cl_top)
+
+            reason_lines = []
+            if m.get("corrupt"):
+                reason_lines.append(f"• {Path(m['path']).name}: {m.get('corrupt_reason') or i18n.pick('Bozuk / 0 bayt', 'Corrupt / 0 bytes')}")
+            for sh in (m.get("missing_shards") or [])[:6]:
+                reason_lines.append(f"• {sh}: {i18n.pick('Eksik bölünmüş parça', 'Missing split shard')}")
+            cl_desc = QLabel("\n".join(reason_lines))
+            cl_desc.setProperty("role", "model-meta")
+            cl_desc.setWordWrap(True)
+            cll.addWidget(cl_desc)
+            self.body_layout.addWidget(cor_llm)
+
         # 2. Aktif Model Kilit Bildirim Şeridi
         self._lock_banner = QLabel(
             i18n.pick("🔒 Bu model bellekte aktif. Yapısal ayarlar (Bellek, MTP, Draft, RoPE) kilitlidir; Örnekleme ve Sistem İstemi canlı değiştirilebilir.", "🔒 Model is loaded in memory. Structural settings (Memory, MTP, Draft, RoPE) are locked; Sampling and System Prompt remain live.")

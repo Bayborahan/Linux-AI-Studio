@@ -332,3 +332,229 @@ def verify_downloaded_file_integrity(
             return False, "sha256_error", str(e)
 
     return True, "header_ok", "Header ✓"
+
+
+_HTML_ERROR_PREFIXES = (
+    b"<!doctype html",
+    b"<html",
+    b'{"error"',
+    b"entry not found",
+    b"access to model",
+    b"invalid username or password",
+)
+
+
+def quick_check_model_file_integrity(file_path, strict_header: bool = False) -> tuple:
+    """
+    Hızlı tarama dostu (< 0.2 ms) model dosyası bütünlük denetimi:
+      - Kırık sembolik bağlantı (broken_symlink)
+      - 0 bayt boş dosya (empty_zero) — taşınma / elektrik kesintisi / yarım kopyalama
+      - HTML / JSON hata sayfası (html_error_file)
+      - Kesilmiş SafeTensors (data_offsets > dosya boyutu) veya bozuk başlık
+      - >= 1 MiB (veya strict_header=True) GGUF / SafeTensors / CMF / ONNX başlık doğrulaması
+    Dönüş: (ok: bool, code: str, detail: str)
+    """
+    p = Path(file_path)
+    try:
+        if os.path.islink(p) and not os.path.exists(p):
+            return False, "broken_symlink", "Kırık sembolik bağlantı (hedef dosya taşınmış veya silinmiş)"
+        if not p.is_file():
+            return False, "missing", "Dosya diskte bulunamadı"
+        actual_size = p.stat().st_size
+    except OSError as e:
+        return False, "io_error", str(e)
+
+    if actual_size <= 0:
+        return False, "empty_zero", "Dosya 0 bayt (taşınırken veya indirilirken bozulmuş)"
+
+    low = p.name.lower()
+    is_weight = low.endswith((".gguf", ".safetensors", ".cmf", ".onnx", ".pt", ".pth", ".bin"))
+    if not is_weight:
+        return True, "ok", ""
+
+    try:
+        with open(p, "rb") as f:
+            head = f.read(64)
+    except OSError as e:
+        return False, "io_error", str(e)
+
+    head_low = head.lstrip().lower()
+    if any(head_low.startswith(sig) for sig in _HTML_ERROR_PREFIXES):
+        return False, "html_error_file", "Model ağırlığı yerine HTML/API hata sayfası kaydedilmiş"
+
+    # Gerçek model dosyaları (>= 1 MiB) veya sıkı doğrulamada ikili başlık denetimi
+    check_magic = bool(strict_header) or (actual_size >= 1024 * 1024)
+
+    if low.endswith(".gguf"):
+        if check_magic and (actual_size < 24 or head[:4] != b"GGUF"):
+            return False, "corrupt_gguf", "GGUF ikili başlığı bozuk veya dosya kesilmiş"
+    elif low.endswith(".safetensors"):
+        if actual_size >= 16:
+            try:
+                hdr_len = struct.unpack("<Q", head[:8])[0]
+                max_hdr = min(actual_size - 8, 128 * 1024 * 1024)
+                if 2 <= hdr_len <= max_hdr:
+                    with open(p, "rb") as f:
+                        f.seek(8)
+                        raw_hdr = f.read(hdr_len)
+                    parsed = json.loads(raw_hdr.decode("utf-8"))
+                    if isinstance(parsed, dict):
+                        payload_avail = actual_size - 8 - hdr_len
+                        max_end = 0
+                        for k, v in parsed.items():
+                            if k == "__metadata__" or not isinstance(v, dict):
+                                continue
+                            offs = v.get("data_offsets")
+                            if isinstance(offs, list) and len(offs) == 2:
+                                end_o = int(offs[1] or 0)
+                                if end_o > max_end:
+                                    max_end = end_o
+                        if max_end > payload_avail:
+                            return (
+                                False,
+                                "truncated_safetensors",
+                                f"SafeTensors dosyası yarım kesilmiş ({actual_size:,} / {8 + hdr_len + max_end:,} bayt)",
+                            )
+                    elif check_magic:
+                        return False, "corrupt_safetensors", "SafeTensors JSON başlığı geçersiz"
+                elif check_magic:
+                    return False, "corrupt_safetensors", f"SafeTensors başlık uzunluğu geçersiz ({hdr_len})"
+            except Exception:
+                if check_magic:
+                    return False, "corrupt_safetensors", "SafeTensors başlığı okunamadı veya bozuk"
+        elif check_magic:
+            return False, "corrupt_safetensors", "SafeTensors dosyası kesilmiş (<16 bayt)"
+    elif low.endswith(".cmf"):
+        if check_magic and actual_size < 64:
+            return False, "corrupt_cmf", "Cortiq CMF dosyası kesilmiş"
+    elif low.endswith(".onnx"):
+        if check_magic and actual_size < 32:
+            return False, "corrupt_onnx", "ONNX dosyası kesilmiş"
+
+    return True, "ok", ""
+
+
+def resolve_file_redownload_source(
+    filename: str,
+    guessed_repo: str = "",
+    search_hint: str = "",
+    download_tasks: dict = None,
+) -> dict:
+    """
+    Bozuk / 0-bayt veya eksik bir model dosyasının orijinal Hugging Face kaynağını
+    4 kademede otomatik bulur:
+      1) Yerel indirme geçmişi (HF_DOWNLOADS_DB / download_manager.tasks)
+      2) Doğrulanmış yerleşik bileşen kataloğu (COMPANION_VARIATIONS)
+      3) Klasör adından tahmin edilen birebir HF deposu (guessed_repo)
+      4) Hugging Face API araması (search_hint veya dosya adı kökü)
+    """
+    fname = os.path.basename(str(filename or "")).strip()
+    if not fname:
+        return {"found": False, "error": "Dosya adı boş"}
+    fname_low = fname.lower()
+    ext = Path(fname).suffix.lower()
+    fmt = "GGUF" if ext == ".gguf" else ("SafeTensors" if ext == ".safetensors" else ("CMF" if ext == ".cmf" else ext.lstrip(".").upper()))
+
+    # 1) Yerel indirme geçmişi
+    for t in (download_tasks or {}).values():
+        if not isinstance(t, dict):
+            continue
+        rid = str(t.get("repo_id") or "").strip()
+        if not rid:
+            continue
+        for part in (t.get("parts") or []):
+            rp = str(part.get("rpath") or "")
+            if os.path.basename(rp).lower() == fname_low:
+                return {
+                    "found": True,
+                    "source": "history",
+                    "repo_id": rid,
+                    "rpath": rp,
+                    "size_bytes": int(part.get("size") or t.get("size_bytes") or 0),
+                    "format": t.get("format") or fmt,
+                    "quant": t.get("quant") or "",
+                }
+
+    # 2) Doğrulanmış bileşen kataloğu
+    try:
+        from core.media_bundle_analyzer import COMPANION_VARIATIONS
+        for spec in COMPANION_VARIATIONS.values():
+            for v in (spec.get("variations") or []):
+                rp = str(v.get("rpath") or "")
+                if os.path.basename(rp).lower() == fname_low and v.get("repo_id"):
+                    return {
+                        "found": True,
+                        "source": "catalog",
+                        "repo_id": v["repo_id"],
+                        "rpath": rp,
+                        "size_bytes": int(v.get("size_bytes") or 0),
+                        "format": v.get("format") or fmt,
+                        "quant": v.get("quant") or "",
+                    }
+    except Exception:
+        pass
+
+    # 3 & 4) Canlı Hugging Face API araması
+    try:
+        import requests
+        from core.hf_hub_manager import HF_API, get_hf_headers
+        headers = get_hf_headers()
+        sess = requests.Session()
+
+        def _search_repo_tree(rid: str):
+            r = sess.get(f"{HF_API}/models/{rid}/tree/main", params={"recursive": "true"}, headers=headers, timeout=14)
+            if r.status_code != 200 or not isinstance(r.json(), list):
+                return None
+            for entry in r.json():
+                if not isinstance(entry, dict) or entry.get("type") != "file":
+                    continue
+                rp = str(entry.get("path") or "")
+                if os.path.basename(rp).lower() == fname_low:
+                    lfs = entry.get("lfs") if isinstance(entry.get("lfs"), dict) else {}
+                    sz = int(lfs.get("size") or entry.get("size") or 0)
+                    return {
+                        "found": True,
+                        "source": "hf_repo",
+                        "repo_id": rid,
+                        "rpath": rp,
+                        "size_bytes": sz,
+                        "format": fmt,
+                        "quant": "",
+                    }
+            return None
+
+        if guessed_repo and "/" in guessed_repo:
+            hit = _search_repo_tree(guessed_repo.strip())
+            if hit:
+                return hit
+
+        queries = []
+        if search_hint and search_hint.strip():
+            queries.append(search_hint.strip())
+        stem = re.sub(r"-(?:Q\d[^.]*|BF16|FP16|FP8|F16|F32|\d{4,5}-of-\d{4,5})$", "", Path(fname).stem, flags=re.IGNORECASE).strip("_- ")
+        if stem and stem not in queries:
+            queries.append(stem)
+
+        checked_repos = {guessed_repo.strip().lower()} if guessed_repo else set()
+        for q in queries[:2]:
+            rs = sess.get(
+                f"{HF_API}/models",
+                params={"search": q, "sort": "downloads", "direction": "-1", "limit": "5"},
+                headers=headers,
+                timeout=14,
+            )
+            if rs.status_code != 200 or not isinstance(rs.json(), list):
+                continue
+            for item in rs.json()[:4]:
+                rid = str(item.get("id") or item.get("modelId") or "").strip()
+                if not rid or rid.lower() in checked_repos:
+                    continue
+                checked_repos.add(rid.lower())
+                hit = _search_repo_tree(rid)
+                if hit:
+                    hit["source"] = "hf_search"
+                    return hit
+    except Exception as e:
+        return {"found": False, "error": str(e)}
+
+    return {"found": False, "error": f"'{fname}' Hugging Face depolarında otomatik bulunamadı."}

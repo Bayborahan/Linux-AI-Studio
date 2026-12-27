@@ -73,7 +73,45 @@ class _YouTubeStreamProxy:
                     tok = parts[1].split(".", 1)[0]
                     return proxy_ref._get_route(tok)
 
+                def _serve_embed_page(self):
+                    parsed_p = urlparse(self.path or "")
+                    parts = [x for x in parsed_p.path.split("/") if x]
+                    vid = parts[1] if len(parts) >= 2 else ""
+                    if not _YT_ID_RE.match(vid):
+                        self.send_response(404)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    qs = parse_qs(parsed_p.query)
+                    hl = re.sub(r"[^a-zA-Z-]", "", (qs.get("hl") or ["tr"])[0])[:8] or "tr"
+                    ap = "1" if (qs.get("autoplay") or ["1"])[0] == "1" else "0"
+                    embed_src = (
+                        f"https://www.youtube.com/embed/{vid}"
+                        f"?autoplay={ap}&rel=0&modestbranding=1&playsinline=1&fs=1"
+                        f"&hl={hl}&cc_load_policy=1&iv_load_policy=3"
+                    )
+                    html = (
+                        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+                        "<meta name='referrer' content='strict-origin-when-cross-origin'>"
+                        "<style>html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;}"
+                        "iframe{border:0;width:100%;height:100%;display:block;}</style></head><body>"
+                        f"<iframe src='{embed_src}' "
+                        "referrerpolicy='strict-origin-when-cross-origin' "
+                        "allow='accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen' "
+                        "allowfullscreen></iframe></body></html>"
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(html)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(html)
+
                 def _serve(self, head_only: bool = False):
+                    if (self.path or "").startswith("/embed/"):
+                        self._serve_embed_page()
+                        return
                     entry = self._resolve_entry()
                     if not entry:
                         self.send_response(404)
@@ -176,6 +214,52 @@ def register_local_stream_proxy(upstream_url: str, headers: dict = None, ext: st
         return _LOCAL_STREAM_PROXY.register_stream(upstream_url, headers=headers, ext=ext)
     except Exception:
         return upstream_url
+
+
+def build_youtube_embed_url(url_or_id: str, lang: str = "tr", autoplay: bool = True) -> str:
+    """
+    Resmi YouTube gömülü oynatıcısını Error 153 (Referer eksikliği) olmadan yükleyen
+    yerel loopback HTTP kapsayıcı adresini (http://127.0.0.1:<port>/embed/<vid>) döndürür.
+    """
+    vid = extract_youtube_video_id(url_or_id)
+    if not vid:
+        return ""
+    safe_lang = re.sub(r"[^a-zA-Z-]", "", str(lang or "tr"))[:8] or "tr"
+    ap = "1" if autoplay else "0"
+    try:
+        port = _LOCAL_STREAM_PROXY.ensure_started()
+        return f"http://127.0.0.1:{port}/embed/{vid}?hl={safe_lang}&autoplay={ap}"
+    except Exception:
+        return (
+            f"https://www.youtube.com/embed/{vid}"
+            f"?autoplay={ap}&rel=0&modestbranding=1&playsinline=1&fs=1&hl={safe_lang}&cc_load_policy=1"
+        )
+
+
+def fetch_youtube_oembed_meta(url_or_id: str, timeout: int = 5) -> dict:
+    """Resmi YouTube oEmbed API'si ile video başlığı, kanal adı ve kapak resmini ~150 ms'de getirir."""
+    canon = canonical_youtube_url(url_or_id)
+    vid = extract_youtube_video_id(canon)
+    if not vid:
+        return {}
+    try:
+        r = requests.get(
+            "https://www.youtube.com/oembed",
+            params={"url": canon, "format": "json"},
+            headers=DEFAULT_BROWSER_HEADERS,
+            timeout=timeout,
+        )
+        if r.status_code == 200:
+            d = r.json()
+            if isinstance(d, dict):
+                return {
+                    "title": str(d.get("title") or "").strip(),
+                    "channel": str(d.get("author_name") or "").strip(),
+                    "thumbnail_url": str(d.get("thumbnail_url") or youtube_thumbnail_url(vid)).strip(),
+                }
+    except Exception:
+        pass
+    return {}
 
 
 # =====================================================================

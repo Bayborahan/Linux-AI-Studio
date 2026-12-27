@@ -9,9 +9,10 @@ import subprocess
 
 import requests
 from PyQt6.QtCore import QEvent, QSize, Qt, QThread, QUrl, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QDesktopServices, QKeyEvent, QPixmap
+from PyQt6.QtGui import QColor, QDesktopServices, QKeyEvent, QPixmap
 from PyQt6.QtWidgets import (
     QComboBox,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -19,13 +20,25 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QVBoxLayout,
+    QWidget,
 )
+try:
+    from PyQt6.QtWebEngineWidgets import QWebEngineView
+    from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
+    HAS_WEBENGINE = True
+except Exception:
+    QWebEngineView = None
+    QWebEnginePage = None
+    QWebEngineSettings = None
+    HAS_WEBENGINE = False
 
 from core.i18n import i18n
 from core.library.subtitles import lookup_cue_at, parse_srt_cues
 from core.web_search_engines import DEFAULT_BROWSER_HEADERS, is_safe_public_url
 from core.youtube_player import (
+    build_youtube_embed_url,
     canonical_youtube_url,
+    fetch_youtube_oembed_meta,
     install_yt_dlp_binary,
     resolve_youtube_stream,
     youtube_thumbnail_url,
@@ -92,10 +105,63 @@ class _YtDlpInstallWorker(QThread):
             self.finished_install.emit(res)
 
 
+class _YouTubeMetaWorker(QThread):
+    loaded = pyqtSignal(dict)
+
+    def __init__(self, url: str, parent=None):
+        super().__init__(parent)
+        self._url = url
+
+    def run(self):
+        meta = fetch_youtube_oembed_meta(self._url, timeout=5)
+        if not self.isInterruptionRequested() and meta:
+            self.loaded.emit(meta)
+
+
+if HAS_WEBENGINE:
+    class _YouTubeEmbedPage(QWebEnginePage):
+        """Gömülü YouTube oynatıcısından açılan dış linkleri sistem tarayıcısına yönlendirir."""
+
+        def createWindow(self, _wtype):
+            tmp = QWebEnginePage(self.profile(), self)
+
+            def _open_ext(url: QUrl, p=tmp):
+                if url.isValid() and url.scheme() in ("http", "https"):
+                    QDesktopServices.openUrl(url)
+                p.deleteLater()
+
+            tmp.urlChanged.connect(_open_ext)
+            return tmp
+
+
+class _WebFullscreenDialog(QDialog):
+    """QWebEngineView YouTube oynatıcısını kesintisiz tam ekrana taşıyan diyalog."""
+    exited = pyqtSignal()
+
+    def __init__(self, web_view, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
+        self.setStyleSheet("background: #000000;")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(web_view)
+
+    def keyPressEvent(self, event: QKeyEvent):
+        if event.key() in (Qt.Key.Key_Escape, Qt.Key.Key_F):
+            self.close()
+            return
+        super().keyPressEvent(event)
+
+    def closeEvent(self, event):
+        self.exited.emit()
+        super().closeEvent(event)
+
+
 class InlineYouTubeVideoCard(QFrame):
     """
-    YouTube videolarını Chromium şişkinliği olmadan doğrudan sohbet içinde
-    reklamsız, tam ekran destekli ve canlı altyazılı oynatan etkileşimli kart.
+    YouTube videolarını doğrudan kendi resmi gömülü HTML5 oynatıcısı (QtWebEngine)
+    veya yedek QtMultimedia akışıyla sohbet içinde oynatan etkileşimli kart.
     """
     summarize_requested = pyqtSignal(str, str)  # (url, title)
 
@@ -108,6 +174,7 @@ class InlineYouTubeVideoCard(QFrame):
         quality: str = "720p",
         auto_resolve: bool = True,
         autoplay: bool = True,
+        use_webengine: bool = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -123,8 +190,13 @@ class InlineYouTubeVideoCard(QFrame):
         self.target_lang = (target_lang or i18n.current_lang or "tr").lower()
         self._quality = str(quality or "720p")
         self._autoplay = bool(autoplay)
+        if use_webengine is None:
+            self._use_webengine = bool(HAS_WEBENGINE and os.environ.get("QT_QPA_PLATFORM") != "offscreen")
+        else:
+            self._use_webengine = bool(use_webengine and HAS_WEBENGINE)
 
         self._stream_url = ""
+        self._embed_url = ""
         self._subtitle_path = ""
         self._cues = []
         self._cc_enabled = True
@@ -138,14 +210,22 @@ class InlineYouTubeVideoCard(QFrame):
         self._player = None
         self._audio_out = None
         self._fs_dialog = None
+        self._web_fs_dialog = None
+        self.web_view = None
+        self._web_host_layout = None
         self._resolve_worker = None
         self._thumb_worker = None
+        self._meta_worker = None
         self._install_worker = None
 
         self._init_ui()
         if auto_resolve:
-            self._start_thumb_fetch()
-            self.start_resolve()
+            if self._use_webengine:
+                self._start_webengine_embed()
+                self._start_meta_fetch()
+            else:
+                self._start_thumb_fetch()
+                self.start_resolve()
 
     def _init_ui(self):
         lay = QVBoxLayout(self)
@@ -192,6 +272,32 @@ class InlineYouTubeVideoCard(QFrame):
         hdr.addWidget(self.fullscreen_btn)
         lay.addLayout(hdr)
 
+        # ---- Resmi Gömülü YouTube HTML5 Oynatıcı (QtWebEngine) ----
+        self._web_host = QWidget(self)
+        self._web_host_layout = QVBoxLayout(self._web_host)
+        self._web_host_layout.setContentsMargins(0, 0, 0, 0)
+        self._web_host_layout.setSpacing(0)
+        if self._use_webengine and HAS_WEBENGINE:
+            self.web_view = QWebEngineView(self._web_host)
+            page = _YouTubeEmbedPage(self.web_view)
+            page.setBackgroundColor(QColor("#000000"))
+            self.web_view.setPage(page)
+            st = self.web_view.settings()
+            st.setAttribute(QWebEngineSettings.WebAttribute.FullScreenSupportEnabled, True)
+            st.setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, False)
+            st.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, True)
+            st.setAttribute(QWebEngineSettings.WebAttribute.PluginsEnabled, True)
+            st.setAttribute(QWebEngineSettings.WebAttribute.FocusOnNavigationEnabled, False)
+            page.fullScreenRequested.connect(self._on_web_fullscreen_requested)
+            self.web_view.setMinimumHeight(340)
+            self.web_view.setMaximumHeight(440)
+            self.web_view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            self._web_host_layout.addWidget(self.web_view)
+            self._web_host.setVisible(True)
+        else:
+            self._web_host.setVisible(False)
+        lay.addWidget(self._web_host)
+
         # ---- Yükleme / Önizleme Afişi ----
         self.poster_lbl = QLabel(i18n.tr("chat.yt_loading_stream", "YouTube video akışı hazırlanıyor..."))
         self.poster_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -200,11 +306,12 @@ class InlineYouTubeVideoCard(QFrame):
         self.poster_lbl.setStyleSheet(
             "background: #0b1120; color: #cbd5e1; border-radius: 8px; font-size: 13px;"
         )
+        self.poster_lbl.setVisible(not self._use_webengine)
         lay.addWidget(self.poster_lbl)
 
-        # ---- Gömülü QtMultimedia Video Alanı ----
+        # ---- Gömülü QtMultimedia Video Alanı (Yalnızca WebEngine yoksa) ----
         self.video_widget = None
-        if HAS_VIDEO:
+        if HAS_VIDEO and not self._use_webengine:
             self.video_widget = QVideoWidget(self)
             self.video_widget.setMinimumHeight(240)
             self.video_widget.setMaximumHeight(380)
@@ -357,7 +464,90 @@ class InlineYouTubeVideoCard(QFrame):
         row2.addWidget(self.browser_btn)
         lay.addLayout(row2)
 
+        # WebEngine resmi YouTube oynatıcısı kendi kontrollerini içerdiği için mükerrer çubukları gizle
+        if self._use_webengine:
+            self.sub_badge.setVisible(False)
+            self.quality_combo.setVisible(False)
+            for w_hide in (
+                self.skip_back_btn,
+                self.play_btn,
+                self.skip_fwd_btn,
+                self.seek_slider,
+                self.time_lbl,
+                self.mute_btn,
+                self.vol_slider,
+                self.speed_combo,
+                self.cc_toggle_btn,
+            ):
+                w_hide.setVisible(False)
+            self.status_lbl.setText(
+                i18n.pick("✓ Resmi YouTube oynatıcısı (sohbet içi)", "✓ Official YouTube player (embedded)")
+            )
+
         self.destroyed.connect(self._cleanup_workers)
+
+    # ---- Resmi YouTube Gömülü Oynatıcı (QtWebEngine) Yardımcıları ----
+    def _start_webengine_embed(self):
+        if not self.web_view:
+            return
+        self._embed_url = build_youtube_embed_url(self.url, lang=self.target_lang, autoplay=self._autoplay)
+        if self._embed_url:
+            self.web_view.setUrl(QUrl(self._embed_url))
+
+    def _start_meta_fetch(self):
+        w = _YouTubeMetaWorker(self.url)
+        self._meta_worker = w
+        _ACTIVE_YT_WORKERS.add(w)
+        w.loaded.connect(self._on_meta_loaded)
+        w.finished.connect(lambda wk=w: (_ACTIVE_YT_WORKERS.discard(wk), wk.deleteLater()))
+        w.start()
+
+    @pyqtSlot(dict)
+    def _on_meta_loaded(self, meta: dict):
+        if not isinstance(meta, dict):
+            return
+        t = str(meta.get("title") or "").strip()
+        ch = str(meta.get("channel") or "").strip()
+        if t:
+            self.title = t
+            self.video_path = t
+            self.title_lbl.setText(f"{t}  •  {ch}" if ch else t)
+
+    def _on_web_fullscreen_requested(self, request):
+        try:
+            request.accept()
+            if request.toggleOn():
+                self._enter_web_fullscreen()
+            else:
+                self._exit_web_fullscreen()
+        except Exception:
+            pass
+
+    def _enter_web_fullscreen(self):
+        if not self.web_view or self._web_fs_dialog is not None:
+            return
+        self._web_host_layout.removeWidget(self.web_view)
+        self.web_view.setMinimumHeight(0)
+        self.web_view.setMaximumHeight(16777215)
+        dlg = _WebFullscreenDialog(self.web_view, parent=self.window())
+        self._web_fs_dialog = dlg
+        dlg.exited.connect(self._exit_web_fullscreen)
+        dlg.showFullScreen()
+
+    def _exit_web_fullscreen(self):
+        dlg = self._web_fs_dialog
+        if dlg is None:
+            return
+        self._web_fs_dialog = None
+        if self.web_view is not None and self._web_host_layout is not None:
+            self.web_view.setMinimumHeight(340)
+            self.web_view.setMaximumHeight(440)
+            self._web_host_layout.addWidget(self.web_view)
+        try:
+            if dlg.isVisible():
+                dlg.close()
+        except RuntimeError:
+            pass
 
     # ---- Arka Plan Akış & Küçük Resim Çözümleme ----
     def _start_thumb_fetch(self):
@@ -606,6 +796,12 @@ class InlineYouTubeVideoCard(QFrame):
             )
 
     def toggle_fullscreen(self):
+        if self._use_webengine and self.web_view is not None:
+            if self._web_fs_dialog is not None:
+                self._exit_web_fullscreen()
+            else:
+                self._enter_web_fullscreen()
+            return
         if self._fs_dialog is not None:
             self._fs_dialog.close()
             return
@@ -651,6 +847,13 @@ class InlineYouTubeVideoCard(QFrame):
             subprocess.Popen([mpv, self.url], start_new_session=True)
 
     def stop_media(self):
+        if self._web_fs_dialog is not None:
+            self._exit_web_fullscreen()
+        if self.web_view is not None:
+            try:
+                self.web_view.setUrl(QUrl("about:blank"))
+            except Exception:
+                pass
         if self._fs_dialog is not None:
             self._fs_dialog.close()
         if self._player:
@@ -660,7 +863,7 @@ class InlineYouTubeVideoCard(QFrame):
                 pass
 
     def _cleanup_workers(self):
-        for w in (self._resolve_worker, self._thumb_worker, self._install_worker):
+        for w in (self._resolve_worker, self._thumb_worker, self._meta_worker, self._install_worker):
             if w is not None:
                 try:
                     w.requestInterruption()

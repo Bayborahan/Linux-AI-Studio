@@ -50,7 +50,17 @@ class MissingComponentsDialog(QDialog):
         root.setSpacing(10)
 
         missing = self.bundle.get("missing_components") or []
-        hdr = QLabel(i18n.pick(f"⚠ '{self.bundle.get('name', 'Model')}' paketinde {len(missing)} zorunlu bileşen eksik", f"⚠ '{self.bundle.get('name', 'Model')}' is missing {len(missing)} required component(s)"))
+        corrupt = self.bundle.get("corrupt_files") or []
+        miss_shards = self.bundle.get("missing_shards") or []
+        hdr_parts = []
+        if missing:
+            hdr_parts.append(i18n.pick(f"{len(missing)} zorunlu bileşen eksik", f"{len(missing)} required component(s) missing"))
+        if corrupt:
+            hdr_parts.append(i18n.pick(f"{len(corrupt)} bozuk/0-bayt dosya var", f"{len(corrupt)} corrupt/0-byte file(s)"))
+        if miss_shards:
+            hdr_parts.append(i18n.pick(f"{len(miss_shards)} eksik parça var", f"{len(miss_shards)} missing shard(s)"))
+        hdr_txt = ", ".join(hdr_parts) or i18n.pick("eksik veya bozuk dosya tespit edildi", "missing or corrupt file detected")
+        hdr = QLabel(f"⚠ '{self.bundle.get('name', 'Model')}' — {hdr_txt}")
         hdr.setProperty("role", "section-title")
         hdr.setWordWrap(True)
         root.addWidget(hdr)
@@ -81,6 +91,31 @@ class MissingComponentsDialog(QDialog):
         il = QVBoxLayout(inner)
         il.setContentsMargins(0, 0, 4, 0)
         il.setSpacing(8)
+
+        if corrupt or miss_shards:
+            cor_box = QFrame()
+            cor_box.setProperty("class", "missing-warn-card")
+            cbl = QVBoxLayout(cor_box)
+            cbl.setContentsMargins(10, 8, 10, 8)
+            cbl.setSpacing(4)
+            ct_hdr = QLabel(i18n.pick(
+                f"✖ Bütünlüğü Bozuk / 0-Bayt Dosyalar ({len(corrupt) + len(miss_shards)}) — Modeller sekmesinden tek tıkla yeniden indirebilirsiniz:",
+                f"✖ Corrupt / 0-Byte Files ({len(corrupt) + len(miss_shards)}) — Re-download in 1 click from the Models tab:",
+            ))
+            ct_hdr.setProperty("role", "section-title")
+            ct_hdr.setWordWrap(True)
+            cbl.addWidget(ct_hdr)
+            for cf in corrupt:
+                clbl = QLabel(f"• <b>{cf.get('filename', '')}</b> — {cf.get('corrupt_reason', '')}")
+                clbl.setProperty("role", "model-meta")
+                clbl.setWordWrap(True)
+                cbl.addWidget(clbl)
+            for sh in miss_shards:
+                slbl = QLabel(f"• <b>{sh}</b> — {i18n.pick('Eksik bölünmüş parça', 'Missing split shard')}")
+                slbl.setProperty("role", "model-meta")
+                slbl.setWordWrap(True)
+                cbl.addWidget(slbl)
+            il.addWidget(cor_box)
 
         incompat = self.bundle.get("incompatible_files") or []
         if incompat:

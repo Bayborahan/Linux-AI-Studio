@@ -2,11 +2,12 @@
 import os
 import subprocess
 from pathlib import Path
-from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QPushButton, QMessageBox
-from PyQt6.QtCore import Qt, pyqtSlot
+from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QPushButton, QMessageBox, QSizePolicy
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, pyqtSlot
 from core.i18n import i18n
 from core.hardware_detector import HardwareDetector
 from core.gguf_metadata import analyze_model_file
+from core.hf.smart_helper import resolve_file_redownload_source
 from core.media_bundle_analyzer import HFBundleCompanionWorker, get_recommended_companions_for_repo
 from core.component_pool import (
     build_slot_status_matrix,
@@ -15,9 +16,52 @@ from core.component_pool import (
     link_component_to_bundle,
 )
 from ui.widgets.models.cards import _format_ctx, _format_chip_spec
+from ui.widgets.music.icons import load_svg_icon
+
+
+class FileRedownloadResolverWorker(QThread):
+    """Bozuk / 0-bayt / eksik parça dosyalarının orijinal HF kaynağını arka planda bulur."""
+    resolved = pyqtSignal(list)  # list of {"item": dict, "res": dict}
+
+    def __init__(self, items: list, guessed_repo: str = "", search_hint: str = "", download_tasks: dict = None, parent=None):
+        super().__init__(parent)
+        self._items = list(items or [])
+        self._guessed_repo = guessed_repo or ""
+        self._search_hint = search_hint or ""
+        self._download_tasks = dict(download_tasks or {})
+
+    def run(self):
+        out = []
+        for it in self._items:
+            fn = it.get("filename") or os.path.basename(str(it.get("path") or ""))
+            res = resolve_file_redownload_source(
+                fn,
+                guessed_repo=self._guessed_repo,
+                search_hint=self._search_hint,
+                download_tasks=self._download_tasks,
+            )
+            out.append({"item": it, "res": res})
+        self.resolved.emit(out)
 
 
 class MediaDrawerMixin:
+    @staticmethod
+    def _make_compact_redownload_btn(text: str, tip: str = "") -> QPushButton:
+        b = QPushButton(text)
+        b.setIcon(load_svg_icon("ui_refresh.svg", "#ffffff", 11))
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setFixedHeight(22)
+        b.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        b.setStyleSheet(
+            "QPushButton { background: #2563eb; color: #ffffff; border: 1px solid #3b82f6; "
+            "border-radius: 5px; padding: 1px 8px; font-size: 11px; font-weight: 600; }"
+            "QPushButton:hover { background: #1d4ed8; }"
+            "QPushButton:disabled { background: #334155; color: #94a3b8; border-color: #475569; }"
+        )
+        if tip:
+            b.setToolTip(tip)
+        return b
+
     def set_all_media_bundles(self, bundles: list):
         self._all_media_bundles = list(bundles or [])
 
@@ -88,11 +132,14 @@ class MediaDrawerMixin:
         if is_comp_pack:
             rdy = QLabel(i18n.pick("🧩 Tekil Bileşen Paketi", "🧩 Companion Pack"))
             rdy.setProperty("class", "cap-chip-tech")
-        elif m.get("is_ready", True):
+        elif m.get("is_ready", True) and not (m.get("corrupt_files") or m.get("missing_shards")):
             rdy = QLabel(i18n.pick("✓ Hazır", "✓ Ready"))
             rdy.setProperty("class", "badge-live")
+        elif m.get("corrupt_count", 0) > 0:
+            rdy = QLabel(f"✖ {m.get('corrupt_count', 0)} {i18n.pick('Bozuk', 'Corrupt')}")
+            rdy.setProperty("class", "cap-chip-audio")
         else:
-            rdy = QLabel(f"⚠ {m.get('missing_count', 0)} {i18n.pick('Eksik', 'Missing')}")
+            rdy = QLabel(f"⚠ {m.get('missing_count', 0) or len(m.get('missing_shards') or [])} {i18n.pick('Eksik', 'Missing')}")
             rdy.setProperty("class", "cap-chip-audio")
         chip_row.addWidget(rdy)
         chip_row.addStretch()
@@ -235,6 +282,13 @@ class MediaDrawerMixin:
                             f"Diskte başka klasörde var: {dm0['filename']} ({dm0.get('source_bundle', '')})",
                             f"Found on disk: {dm0['filename']} ({dm0.get('source_bundle', '')})",
                         )
+                    elif st == "corrupt":
+                        icon_s = "❌"
+                        cf0 = (sl.get("corrupt_files") or [{}])[0]
+                        detail_s = i18n.pick(
+                            f"Bozuk / 0 bayt dosya ({cf0.get('filename', '')}) — yeniden indirilmeli",
+                            f"Corrupt / 0-byte file ({cf0.get('filename', '')}) — re-download required",
+                        )
                     elif st == "incompatible":
                         icon_s = "❌"
                         detail_s = i18n.pick(
@@ -261,6 +315,81 @@ class MediaDrawerMixin:
                         srow.addWidget(qlink)
                     sml.addLayout(srow)
                 il.addWidget(sm_box)
+
+        # A-Corrupt) Bozuk / 0-Bayt Dosyalar ve Eksik Parçalar (Tek Tıkla Yeniden İndirme)
+        corrupt_files = list(m.get("corrupt_files") or [])
+        missing_shards = list(m.get("missing_shards") or [])
+        if corrupt_files or missing_shards:
+            cor_box = QFrame()
+            cor_box.setProperty("class", "missing-warn-card")
+            cbl = QVBoxLayout(cor_box)
+            cbl.setContentsMargins(10, 8, 10, 8)
+            cbl.setSpacing(6)
+
+            ch_top = QHBoxLayout()
+            tot_bad = len(corrupt_files) + len(missing_shards)
+            ct_lbl = QLabel(i18n.tr(
+                "models.corrupt_banner_title",
+                f"⚠ Bütünlüğü Bozuk / Eksik Dosyalar Tespit Edildi ({tot_bad})",
+            ).replace("{count}", str(tot_bad)))
+            ct_lbl.setProperty("role", "section-title")
+            ch_top.addWidget(ct_lbl, 1)
+
+            repair_items = list(corrupt_files) + [
+                {"filename": sh, "path": str(Path(folder_p) / sh), "is_missing_shard": True}
+                for sh in missing_shards
+            ]
+            repair_all_btn = self._make_compact_redownload_btn(
+                i18n.tr("models.btn_redownload_all_corrupt", "Yeniden İndir (Tümü)"),
+                i18n.pick("Tüm bozuk ve eksik dosyaları temizleyip yeniden indir", "Clean and re-download all corrupt/missing files"),
+            )
+            repair_all_btn.setEnabled(self.download_manager is not None)
+            repair_all_btn.clicked.connect(
+                lambda _c=False, its=repair_items, b=repair_all_btn, md=m, fdir=folder_p, ccat=cat: self._start_redownload_corrupt_files(its, b, md, fdir, ccat)
+            )
+            ch_top.addWidget(repair_all_btn)
+            cbl.addLayout(ch_top)
+
+            c_sub = QLabel(i18n.pick(
+                "Aşağıdaki dosyalar 0 bayt, yarım kesilmiş, kırık bağlantı veya eksik parça durumunda. 'Yeniden İndir' bozuk dosyayı temizleyip orijinal Hugging Face kaynağından 4x hızla doğrudan bu klasöre indirir:",
+                "The files below are 0 bytes, truncated, broken symlinks, or missing split shards. 'Re-Download' removes the corrupt file and fetches a fresh copy directly into this folder (4x):",
+            ))
+            c_sub.setProperty("role", "model-meta")
+            c_sub.setWordWrap(True)
+            cbl.addWidget(c_sub)
+
+            for cf in corrupt_files:
+                cr = QHBoxLayout()
+                cr.setSpacing(6)
+                clb = QLabel(f"✖ <b>{cf['filename']}</b> — {cf.get('corrupt_reason') or i18n.pick('Bozuk / 0 bayt', 'Corrupt / 0 bytes')}")
+                clb.setProperty("role", "model-meta")
+                clb.setWordWrap(True)
+                cr.addWidget(clb, 1)
+                rb = self._make_compact_redownload_btn(i18n.tr("models.btn_redownload_file", "Yeniden İndir"))
+                rb.setEnabled(self.download_manager is not None)
+                rb.clicked.connect(
+                    lambda _c=False, it=cf, b=rb, md=m, fdir=folder_p, ccat=cat: self._start_redownload_corrupt_files([it], b, md, fdir, ccat)
+                )
+                cr.addWidget(rb)
+                cbl.addLayout(cr)
+
+            for sh in missing_shards:
+                sr_row = QHBoxLayout()
+                sr_row.setSpacing(6)
+                slb = QLabel(f"✖ <b>{sh}</b> — {i18n.pick('Eksik bölünmüş model parçası', 'Missing split model shard')}")
+                slb.setProperty("role", "model-meta")
+                slb.setWordWrap(True)
+                sr_row.addWidget(slb, 1)
+                sh_item = {"filename": sh, "path": str(Path(folder_p) / sh), "is_missing_shard": True}
+                srb = self._make_compact_redownload_btn(i18n.tr("models.btn_redownload_file", "Yeniden İndir"))
+                srb.setEnabled(self.download_manager is not None)
+                srb.clicked.connect(
+                    lambda _c=False, it=sh_item, b=srb, md=m, fdir=folder_p, ccat=cat: self._start_redownload_corrupt_files([it], b, md, fdir, ccat)
+                )
+                sr_row.addWidget(srb)
+                cbl.addLayout(sr_row)
+
+            il.addWidget(cor_box)
 
         # A) Eksik Bileşenler & Tamamlama Varyasyonları
         missing_list = m.get("missing_components") or []
@@ -440,12 +569,25 @@ class MediaDrawerMixin:
                 qc = QLabel(f_item["quant"])
                 qc.setProperty("class", "cap-chip-tech")
                 role_row.addWidget(qc)
+            if f_item.get("corrupt"):
+                cor_c = QLabel(i18n.pick("✖ Bozuk / 0 B", "✖ Corrupt / 0 B") if int(f_item.get("size_bytes") or 0) == 0 else i18n.pick("✖ Bozuk Dosya", "✖ Corrupt File"))
+                cor_c.setProperty("class", "cap-chip-audio")
+                role_row.addWidget(cor_c)
             if f_item.get("compatible") is False:
                 ic_c = QLabel(i18n.pick("⚠ Uyumsuz", "⚠ Incompatible"))
                 ic_c.setProperty("class", "cap-chip-audio")
                 role_row.addWidget(ic_c)
             role_row.addStretch()
-            if f_item.get("is_primary"):
+            if f_item.get("corrupt") and self.download_manager is not None:
+                redl_f_btn = self._make_compact_redownload_btn(
+                    i18n.tr("models.btn_redownload_file", "Yeniden İndir"),
+                    i18n.pick(f"Bozuk dosyayı temizleyip yeniden indir: {f_item['filename']}", f"Clean and re-download: {f_item['filename']}"),
+                )
+                redl_f_btn.clicked.connect(
+                    lambda _c=False, it=f_item, b=redl_f_btn, md=m, fdir=folder_p, ccat=cat: self._start_redownload_corrupt_files([it], b, md, fdir, ccat)
+                )
+                role_row.addWidget(redl_f_btn)
+            if f_item.get("is_primary") and not f_item.get("corrupt"):
                 use_q_btn = QPushButton(i18n.pick("▶ Bu Quant ile Aç", "▶ Open with Quant"))
                 use_q_btn.setProperty("class", "mini-btn")
                 use_q_btn.setToolTip(i18n.pick(f"Stüdyoda doğrudan bu quant dosyasını seç: {f_item['filename']}", f"Open this quant directly in Studio: {f_item['filename']}"))
@@ -454,13 +596,20 @@ class MediaDrawerMixin:
                 )
                 role_row.addWidget(use_q_btn)
 
-            del_f_btn = QPushButton(i18n.pick("🗑 Sil", "🗑 Delete"))
+            del_f_btn = QPushButton()
+            del_f_btn.setFixedSize(24, 22)
+            del_f_btn.setIcon(load_svg_icon("music_trash.svg", "#f87171", 12))
             del_f_btn.setProperty("class", "mini-btn")
             del_f_btn.setToolTip(i18n.pick(f"Bu dosyayı diskten sil: {f_item['filename']}", f"Delete this file from disk: {f_item['filename']}"))
             del_f_btn.clicked.connect(lambda _c, fi_del=f_item: self._delete_bundle_files([fi_del]))
             role_row.addWidget(del_f_btn)
             fv.addLayout(role_row)
 
+            if f_item.get("corrupt") and f_item.get("corrupt_reason"):
+                cor_r = QLabel(f"✖ {f_item['corrupt_reason']}")
+                cor_r.setProperty("class", "lock-banner")
+                cor_r.setWordWrap(True)
+                fv.addWidget(cor_r)
             if f_item.get("compatible") is False and f_item.get("compat_reason"):
                 inc_r = QLabel(f"⚠ {f_item['compat_reason']}")
                 inc_r.setProperty("class", "lock-banner")
@@ -475,7 +624,12 @@ class MediaDrawerMixin:
         il.addWidget(files_box)
 
         # B2) Dosyalar Tam Olsa Bile: Uyumlu Dil Kodlayıcı / VAE / LoRA Varyasyonları (Farklı Quant & Sansürsüz)
-        existing_lower = {str(fi.get("filename") or "").lower() for fi in (m.get("files") or [])}
+        # Bozuk / 0-bayt dosyalar "Yüklü" sayılmaz ki tek tıkla yeniden indirilebilsin!
+        existing_lower = {
+            str(fi.get("filename") or "").lower()
+            for fi in (m.get("files") or [])
+            if not fi.get("corrupt") and ("size_bytes" not in fi or int(fi.get("size_bytes") or 0) > 0)
+        }
         rec_info = get_recommended_companions_for_repo(
             m.get("guessed_repo") or m.get("name", ""),
             cat,
@@ -696,10 +850,105 @@ class MediaDrawerMixin:
             self.bundle_files_changed.emit()
         return deleted
 
+    def _start_redownload_corrupt_files(self, items: list, btn: QPushButton, model_info: dict, target_folder: str, category: str):
+        if self.download_manager is None or not items:
+            return
+        if btn is not None:
+            btn.setEnabled(False)
+            btn.setText(i18n.pick("🔍 Kaynak Aranıyor...", "🔍 Locating Source..."))
+
+        tasks = getattr(self.download_manager, "tasks", None) or {}
+        guessed = model_info.get("guessed_repo") or ""
+        hint = model_info.get("name") or ""
+        w = FileRedownloadResolverWorker(
+            items=items,
+            guessed_repo=guessed,
+            search_hint=hint,
+            download_tasks=tasks,
+            parent=self,
+        )
+        self._redownload_worker = w
+        w.resolved.connect(
+            lambda results, b=btn, fdir=target_folder, ccat=category: self._on_redownload_resolved(results, b, fdir, ccat),
+            Qt.ConnectionType.QueuedConnection,
+        )
+        w.start()
+
+    def _on_redownload_resolved(self, results: list, btn: QPushButton, target_folder: str, category: str):
+        queued = 0
+        not_found = []
+        for entry in (results or []):
+            it = entry.get("item") or {}
+            res = entry.get("res") or {}
+            fn = it.get("filename") or os.path.basename(str(it.get("path") or ""))
+            if not res.get("found"):
+                not_found.append(f"{fn}: {res.get('error', '')}")
+                continue
+
+            # Önce bozuk 0-bayt/kesilmiş dosyayı ve artık .part dosyalarını temizle
+            fp = str(it.get("path") or "")
+            dst_dir = str(Path(fp).parent) if (fp and Path(fp).parent.is_dir()) else target_folder
+            for cand in (fp, f"{fp}.part", f"{fp}.part.meta.json"):
+                if cand and os.path.lexists(cand):
+                    try:
+                        os.unlink(cand)
+                    except OSError:
+                        pass
+
+            f_info = {
+                "display_name": fn,
+                "format": res.get("format") or it.get("format") or "GGUF",
+                "quant": res.get("quant") or it.get("quant") or "",
+                "size_bytes": int(res.get("size_bytes") or 0),
+                "parts": [{"rpath": res["rpath"], "size": int(res.get("size_bytes") or 0)}],
+                "parts_count": 1,
+            }
+            self.download_manager.enqueue_download(res["repo_id"], category, f_info, custom_target_dir=dst_dir)
+            queued += 1
+
+        if btn is not None:
+            try:
+                if queued > 0:
+                    btn.setText(i18n.pick(f"⏳ Kuyruğa Eklendi ({queued})", f"⏳ Queued ({queued})"))
+                    btn.setEnabled(False)
+                else:
+                    btn.setText(i18n.tr("models.btn_redownload_file", "Yeniden İndir"))
+                    btn.setEnabled(True)
+            except RuntimeError:
+                pass
+
+        if queued > 0:
+            if hasattr(self, "goto_dl_btn"):
+                self.goto_dl_btn.setVisible(True)
+            if hasattr(self, "bundle_files_changed"):
+                self.bundle_files_changed.emit()
+
+        if not_found:
+            QMessageBox.warning(
+                self,
+                i18n.pick("Otomatik Kaynak Bulunamadı", "Auto Source Not Found"),
+                i18n.pick(
+                    "Bazı dosyalar Hugging Face'te otomatik eşleştirilemedi. Aşağıdaki 'Diğer Quant'ları Tara' veya Hugging Face sekmesinden manuel indirebilirsiniz:\n\n",
+                    "Some files could not be automatically matched on Hugging Face. Use 'Scan Other Quants' below or the Hugging Face tab:\n\n",
+                ) + "\n".join(f"• {x}" for x in not_found[:8]),
+            )
+
     def _trigger_companion_download(self, var: dict, btn: QPushButton, target_folder: str, category: str):
         if self.download_manager is None:
             return
         fname = os.path.basename(var["rpath"])
+        # Hedef klasörde aynı isimde 0-bayt / bozuk bir dosya varsa önce temizle
+        dst_f = Path(target_folder) / fname
+        if dst_f.is_symlink() and not dst_f.exists():
+            try:
+                dst_f.unlink()
+            except OSError:
+                pass
+        elif dst_f.is_file() and dst_f.stat().st_size == 0:
+            try:
+                dst_f.unlink()
+            except OSError:
+                pass
         f_info = {
             "display_name": fname,
             "format": var.get("format", "SafeTensors"),
@@ -724,7 +973,12 @@ class MediaDrawerMixin:
             if it.widget():
                 it.widget().deleteLater()
 
-        existing = {f["filename"] for f in (m.get("files") or [])}
+        # Bozuk / 0-bayt dosyaları hariç tut ki HF taramasında yeniden indirilebilir çıksınlar!
+        existing = {
+            f["filename"]
+            for f in (m.get("files") or [])
+            if not f.get("corrupt") and ("size_bytes" not in f or int(f.get("size_bytes") or 0) > 0)
+        }
         folder_p = m.get("folder_path") or str(Path(m["path"]).parent)
         self._companion_worker = HFBundleCompanionWorker(
             folder_path=folder_p,

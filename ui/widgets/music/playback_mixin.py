@@ -21,6 +21,7 @@ from core.i18n import i18n
 from core.music.audio_utils import extract_waveform_and_duration
 from core.music.stem_mixer import LiveStemMixer
 from ui.widgets.music.mastering_dialog import MusicMasteringDialog
+from ui.widgets.music.studio_tools_dialogs import SeamlessLoopAndMixDialog, MusicVideoExportDialog
 from ui.widgets.music_widgets import load_svg_icon, fmt_mmss, MusicTrackCard
 
 
@@ -73,6 +74,8 @@ class MusicPlaybackMixin:
             card.rename_requested.connect(self.library.rename_track)
             card.mastering_requested.connect(self._open_mastering_dialog)
             card.analyze_requested.connect(self._open_audio_analyzer)
+            card.loop_mix_requested.connect(self._open_loop_mix_dialog)
+            card.video_export_requested.connect(self._open_video_export_dialog)
             card.stem_mix_changed.connect(self._on_card_stem_mix_changed)
             card.stem_bounce_requested.connect(self._on_card_stem_bounce)
 
@@ -232,6 +235,10 @@ class MusicPlaybackMixin:
         card = self._track_cards.get(self._current_track_id)
         if card:
             card.set_playback_progress(pos_ms, dur_ms)
+        if not self._using_stem_mixer and hasattr(self, "spectrum_monitor"):
+            t = self._find_track(self._current_track_id)
+            is_pl = bool(self.player and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
+            self.spectrum_monitor.update_from_audio_position((t or {}).get("path", ""), pos_ms, is_pl)
 
     def _on_player_duration(self, dur_ms: int):
         self.deck_time_lbl.setText(f"00:00 / {fmt_mmss(dur_ms / 1000)}")
@@ -255,6 +262,12 @@ class MusicPlaybackMixin:
         for tid, card in self._track_cards.items():
             is_cur = (tid == self._current_track_id)
             card.set_playing_state(is_cur and is_playing, is_cur)
+        if not is_playing:
+            if hasattr(self, "spectrum_monitor"):
+                self.spectrum_monitor.reset()
+            cur_card = self._track_cards.get(self._current_track_id)
+            if cur_card and hasattr(cur_card, "set_stem_channel_levels"):
+                cur_card.set_stem_channel_levels({})
 
     @pyqtSlot(str, str, bool)
     def _on_card_export_format(self, tid: str, target_fmt: str, normalize: bool):
@@ -445,6 +458,40 @@ class MusicPlaybackMixin:
         dlg = MusicMasteringDialog(track, ab_bounds_sec=ab_sec, parent=self)
         dlg.track_created.connect(self._on_track_generated)
         dlg.exec()
+
+    def _open_loop_mix_dialog(self, tid: str = "", initial_tab: int = 0):
+        t = self._find_track(tid) if tid else (self._find_track(self._current_track_id) if self._current_track_id else {})
+        if not t and self.library.tracks:
+            t = self.library.tracks[0]
+        ab_sec = None
+        if self._ab_bounds and t and t.get("id") == self._current_track_id:
+            ab_sec = (self._ab_bounds[0] / 1000.0, self._ab_bounds[1] / 1000.0)
+        dlg = SeamlessLoopAndMixDialog(
+            active_track=t if t else None,
+            all_tracks=list(self.library.tracks),
+            ab_bounds_sec=ab_sec,
+            initial_tab=initial_tab,
+            parent=self,
+        )
+        dlg.track_created.connect(self._on_track_generated)
+        dlg.exec()
+
+    @pyqtSlot(str)
+    def _open_video_export_dialog(self, tid: str):
+        t = self._find_track(tid)
+        if not t or not os.path.isfile(t.get("path", "")):
+            return
+        dlg = MusicVideoExportDialog(t, parent=self)
+        dlg.generate_ai_cover_requested.connect(self.generate_album_cover_requested.emit)
+        dlg.exec()
+
+    @pyqtSlot(dict)
+    def _on_stem_mixer_telemetry(self, tel: dict):
+        if hasattr(self, "spectrum_monitor"):
+            self.spectrum_monitor.update_telemetry(tel)
+        card = self._track_cards.get(self._current_track_id)
+        if card and hasattr(card, "set_stem_channel_levels"):
+            card.set_stem_channel_levels(tel.get("channel_levels") or {})
 
     def _on_volume_changed(self, v: int):
         vol = v / 100.0

@@ -123,6 +123,17 @@ class ModelCard(QFrame):
         self.act_lbl.setProperty("class", "badge-live")
         self.act_lbl.setVisible(bool(is_active))
         top_row.addWidget(self.act_lbl)
+        if self.info.get("corrupt"):
+            c_lbl = QLabel(i18n.pick("⚠ Bozuk / 0 Byte", "⚠ Corrupt / 0 Byte"))
+            c_lbl.setProperty("class", "cap-chip-audio")
+            c_lbl.setToolTip(self.info.get("corrupt_reason") or i18n.pick("Model dosyası bozuk veya 0 bayt. Kartı açıp yeniden indirebilirsiniz.", "Model file is corrupt or 0 bytes. Open card to re-download."))
+            top_row.addWidget(c_lbl)
+        if self.info.get("missing_shards"):
+            ms_n = len(self.info.get("missing_shards") or [])
+            ms_lbl = QLabel(f"⚠ {ms_n} {i18n.pick('Eksik Parça', 'Missing Shard')}")
+            ms_lbl.setProperty("class", "cap-chip-audio")
+            ms_lbl.setToolTip("\n".join((self.info.get("missing_shards") or [])[:6]))
+            top_row.addWidget(ms_lbl)
         if on_delete_callback is not None:
             self.delete_btn = _make_card_delete_btn(on_delete_callback, self.info)
             top_row.addWidget(self.delete_btn)
@@ -225,6 +236,8 @@ class MediaBundleCard(QFrame):
             top_row.addWidget(pub_lbl)
 
         is_comp_pack = bool(bundle.get("is_companion_pack")) or (bundle.get("has_main_model") is False)
+        corrupt_cnt = int(bundle.get("corrupt_count") or 0)
+        miss_shards = list(bundle.get("missing_shards") or [])
         if is_comp_pack:
             st_lbl = QLabel(i18n.pick("🧩 Tekil Bileşen", "🧩 Companion Pack"))
             st_lbl.setProperty("class", "cap-chip-tech")
@@ -232,13 +245,32 @@ class MediaBundleCard(QFrame):
                 "Bu klasörde ana model dosyası yok — yalnızca Dil Kodlayıcı, VAE veya LoRA içerir. Kartı açıp uyumlu ana modellere tek tıkla bağlayabilirsiniz.",
                 "No primary model in this folder — contains standalone Encoder, VAE, or LoRA. Open card to link to compatible models in 1 click.",
             ))
-        elif bundle.get("is_ready", True):
+        elif bundle.get("is_ready", True) and corrupt_cnt == 0 and not miss_shards:
             st_lbl = QLabel(i18n.pick("✓ Hazır", "✓ Ready"))
             st_lbl.setProperty("class", "badge-live")
-        else:
+        elif int(bundle.get("missing_count") or 0) > 0:
             st_lbl = QLabel(f"⚠ {bundle.get('missing_count', 0)} {i18n.pick('Eksik', 'Missing')}")
             st_lbl.setProperty("class", "cap-chip-audio")
+        elif corrupt_cnt > 0:
+            st_lbl = QLabel(f"✖ {corrupt_cnt} {i18n.pick('Bozuk', 'Corrupt')}")
+            st_lbl.setProperty("class", "cap-chip-audio")
+        else:
+            st_lbl = QLabel(f"⚠ {len(miss_shards)} {i18n.pick('Eksik Parça', 'Missing Shards')}")
+            st_lbl.setProperty("class", "cap-chip-audio")
         top_row.addWidget(st_lbl)
+        if corrupt_cnt > 0 and (is_comp_pack or int(bundle.get("missing_count") or 0) > 0):
+            cor_lbl = QLabel(f"✖ {corrupt_cnt} {i18n.pick('Bozuk', 'Corrupt')}")
+            cor_lbl.setProperty("class", "cap-chip-audio")
+            cor_lbl.setToolTip(i18n.pick(
+                "Klasörde 0 bayt veya bütünlüğü bozulmuş dosya(lar) var. Kartı açıp tek tıkla yeniden indirebilirsiniz.",
+                "Folder contains 0-byte or corrupted file(s). Open card to re-download in 1 click.",
+            ))
+            top_row.addWidget(cor_lbl)
+        if miss_shards and (int(bundle.get("missing_count") or 0) > 0 or corrupt_cnt > 0):
+            sh_lbl = QLabel(f"⚠ {len(miss_shards)} {i18n.pick('Eksik Parça', 'Missing Shards')}")
+            sh_lbl.setProperty("class", "cap-chip-audio")
+            sh_lbl.setToolTip("\n".join(miss_shards[:6]))
+            top_row.addWidget(sh_lbl)
         inc_cnt = int(bundle.get("incompatible_count") or 0)
         if inc_cnt > 0:
             inc_lbl = QLabel(f"✖ {inc_cnt} {i18n.pick('Uyumsuz', 'Incompatible')}")

@@ -51,7 +51,9 @@ _MISSING_KEY_TO_ROLE = {
     "sdxl_vae": "vae",
     "wan_vae": "vae",
     "hunyuan_vae": "vae",
+    "ltx_vae": "vae",
     "ace_music_decoder": "audio_codec",
+    "ace_step_dit": "main_model",
     "ace_step_vae": "audio_codec",
     "yue2_vae": "audio_codec",
     "music_codec": "audio_codec",
@@ -181,6 +183,8 @@ def collect_disk_companions_from_bundles(all_bundles: Sequence[dict], category: 
         b_name = str(b.get("name") or Path(b.get("folder_path") or "").name)
         b_folder = str(b.get("folder_path") or "")
         for f in (b.get("files") or []):
+            if f.get("corrupt") or int(f.get("size_bytes") or 0) <= 0:
+                continue
             rk = str(f.get("role_key") or "")
             if rk not in COMPANION_ROLE_KEYS:
                 continue
@@ -371,7 +375,8 @@ def build_slot_status_matrix(bundle: dict, all_bundles: Sequence[dict]) -> List[
     slots: List[dict] = []
 
     # 1) Ana Model Slotu
-    main_ok = [f for f in files if f.get("role_key") in MAIN_ROLE_KEYS]
+    main_ok = [f for f in files if f.get("role_key") in MAIN_ROLE_KEYS and not f.get("corrupt", False)]
+    main_corrupt = [f for f in files if f.get("role_key") in MAIN_ROLE_KEYS and f.get("corrupt", False)]
     if has_main and main_ok:
         slots.append({
             "role_key": "main_model",
@@ -379,6 +384,18 @@ def build_slot_status_matrix(bundle: dict, all_bundles: Sequence[dict]) -> List[
             "state": "ready",
             "local_files": main_ok,
             "incompatible_files": [],
+            "corrupt_files": main_corrupt,
+            "disk_matches": [],
+            "missing_spec": None,
+        })
+    elif main_corrupt:
+        slots.append({
+            "role_key": "main_model",
+            "role_label": slot_label("main_model"),
+            "state": "corrupt",
+            "local_files": [],
+            "incompatible_files": [],
+            "corrupt_files": main_corrupt,
             "disk_matches": [],
             "missing_spec": None,
         })
@@ -389,6 +406,7 @@ def build_slot_status_matrix(bundle: dict, all_bundles: Sequence[dict]) -> List[
             "state": "missing",
             "local_files": [],
             "incompatible_files": [],
+            "corrupt_files": [],
             "disk_matches": [],
             "missing_spec": None,
         })
@@ -400,9 +418,10 @@ def build_slot_status_matrix(bundle: dict, all_bundles: Sequence[dict]) -> List[
     handled_roles = set()
     # Önce klasördeki bileşen rollerini grupla
     for rk in ("vlm_encoder", "t5", "clip_l", "clip_g", "clip_vision", "mmproj", "vae", "audio_codec", "text_embedding", "music_lm"):
-        ok_list = [f for f in files if f.get("role_key") == rk and f.get("compatible", True)]
-        bad_list = [f for f in files if f.get("role_key") == rk and not f.get("compatible", True)]
-        if not ok_list and not bad_list:
+        ok_list = [f for f in files if f.get("role_key") == rk and f.get("compatible", True) and not f.get("corrupt", False)]
+        corrupt_list = [f for f in files if f.get("role_key") == rk and f.get("corrupt", False)]
+        bad_list = [f for f in files if f.get("role_key") == rk and not f.get("compatible", True) and not f.get("corrupt", False)]
+        if not ok_list and not bad_list and not corrupt_list:
             continue
         handled_roles.add(rk)
         if ok_list:
@@ -412,7 +431,20 @@ def build_slot_status_matrix(bundle: dict, all_bundles: Sequence[dict]) -> List[
                 "state": "ready",
                 "local_files": ok_list,
                 "incompatible_files": bad_list,
+                "corrupt_files": corrupt_list,
                 "disk_matches": [],
+                "missing_spec": None,
+            })
+        elif corrupt_list and not bad_list:
+            disk_m = find_compatible_disk_components(bundle, rk, all_bundles)
+            slots.append({
+                "role_key": rk,
+                "role_label": slot_label(rk),
+                "state": "corrupt",
+                "local_files": [],
+                "incompatible_files": [],
+                "corrupt_files": corrupt_list,
+                "disk_matches": disk_m,
                 "missing_spec": None,
             })
         else:
@@ -423,6 +455,7 @@ def build_slot_status_matrix(bundle: dict, all_bundles: Sequence[dict]) -> List[
                 "state": "incompatible",
                 "local_files": [],
                 "incompatible_files": bad_list,
+                "corrupt_files": corrupt_list,
                 "disk_matches": disk_m,
                 "missing_spec": None,
             })

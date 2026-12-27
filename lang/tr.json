@@ -7,6 +7,7 @@
     "music": "Müzik Studio",
     "photo": "Görsel Studio",
     "video": "Video Studio",
+    "agents": "Ajan Studio",
     "models": "Modeller",
     "hf": "Hugging Face",
     "server": "Sunucu",
@@ -373,7 +374,9 @@
     "card_fav_tip": "Favori",
     "card_stems_tip": "Enstrüman Kanalları (Stems) & MIDI Piano Roll Panelini Aç/Kapat",
     "card_info_tip": "Prompt & Söz Detaylarını Göster/Gizle",
-    "card_master_tip": "Stüdyo Mastering, 3-Bant EQ & Kırpma (Trim)",
+    "card_master_tip": "Stüdyo Mastering, 3-Bant EQ, Pitch Shift & Kırpma",
+    "card_loop_tip": "Kusursuz Döngü (Loop) & DJ Crossfade Mixtape",
+    "card_clip_tip": "Albüm Kapağı & Müzik Klibi (Visualizer MP4)",
     "card_analyze_tip": "Bu Parçadan Nota (ABC/MIDI), Söz & Stil Çıkar",
     "card_remix_tip": "Ayarları Sol Panele Yükle (Remix)",
     "card_ref_tip": "Cover / Extend Referans Sesi Yap",
@@ -392,7 +395,19 @@
     "stems_bounce_tip": "Geçerli Solo/Mute/Ses dengesini yeni parça olarak kütüphaneye ekle",
     "stems_mode_6": "6 Kanal (Pro)",
     "stems_mode_4": "4 Kanal (Hızlı)",
-    "stems_midi_dl": ".mid İndir"
+    "stems_midi_dl": ".mid İndir",
+    "btn_mixtape": "DJ Mixtape",
+    "btn_mixtape_tip": "Birden fazla parçayı DJ crossfade geçişiyle tek set halinde birleştir",
+    "spectrum_tip": "Canlı 24-Bant FFT Frekans Spektrumu & Stereo VU Monitör",
+    "loop_mix_title": "Kusursuz Döngü (Loop) & DJ Mixtape Stüdyosu",
+    "btn_create_loop": "Kusursuz Loop WAV Oluştur",
+    "tab_seamless_loop": "Kusursuz Döngü (Loop)",
+    "btn_merge_mix": "Crossfade ile Birleştir ve Kütüphaneye Ekle",
+    "tab_dj_mix": "DJ Crossfade Mixtape",
+    "video_export_title": "Albüm Kapağı & Müzik Klibi (Visualizer MP4)",
+    "btn_ai_cover": "Görsel Studio'da AI Kapak Üret",
+    "btn_embed_cover": "Kapağı Ses Dosyasına Göm (ID3/FLAC)",
+    "btn_render_mp4": "MP4 Klip Oluştur"
   },
   "video": {
     "title": "Video Studio",
@@ -430,7 +445,10 @@
     "tab_video": "Video Modelleri",
     "tab_music": "Müzik / TTS Modelleri",
     "empty_msg": "Bu kategoride henüz model dosyası bulunamadı.",
-    "tab_cortiq": "Cortiq (.cmf)"
+    "tab_cortiq": "Cortiq (.cmf)",
+    "corrupt_banner_title": "⚠ Bütünlüğü Bozuk / Eksik Dosyalar Tespit Edildi ({count})",
+    "btn_redownload_all_corrupt": "Yeniden İndir (Tümü)",
+    "btn_redownload_file": "Yeniden İndir"
   },
   "hf": {
     "title": "Hugging Face Model Keşfi",
@@ -1031,5 +1049,24 @@
     "sort_recent": "En Yeni",
     "no_items_in_cat": "Bu kategoride henüz indekslenmiş dosya yok.",
     "browse_hdr": "📂 Bu kategoride {n} dosya listeleniyor:"
+  },
+  "agents": {
+    "title": "Ajan Studio — Görsel Akışlar & Jarvis",
+    "open_jarvis_bar": "Jarvis Çubuğu (Ctrl+Shift+Space)",
+    "tab_flows": "Akış Stüdyosu",
+    "tab_jarvis": "Jarvis Ses & Ekran",
+    "tab_brain": "İkinci Beyin (RAG)",
+    "tab_bridges": "Telegram & Yönetmen",
+    "btn_new_flow": "Yeni Akış",
+    "btn_save_flow": "Kaydet",
+    "chk_auto_bg": "Arka Planda Otomatik",
+    "btn_run_flow": "Akışı Çalıştır",
+    "btn_jarvis_listen": "Jarvis'i Dinle (Konuş)",
+    "btn_screen_vision": "Ekranı Gör & Analiz Et",
+    "btn_add_brain_folder": "Klasör Ekle (Obsidian / Notlar / Kod)",
+    "tg_title": "Telegram Uzaktan Jarvis Köprüsü",
+    "btn_tg_start": "Köprüyü Başlat",
+    "dir_title": "AI Klip & Kısa Film Yönetmeni",
+    "btn_dir_plan": "Sahne & Müzik Planı Üret"
   }
 }
